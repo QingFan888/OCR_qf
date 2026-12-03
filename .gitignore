@@ -1,2 +1,10 @@
 # Visual Studio 工作区缓存（含被独占锁定的 .vsidx 文件）
 .vs/
+
+# 构建产物（含部署到 exe 旁的 308MB 内置资源副本，不入库）
+build/
+out/
+
+# Python 缓存
+__pycache__/
+*.pyc
