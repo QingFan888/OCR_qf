@@ -8,3 +8,6 @@ out/
 # Python 缓存
 __pycache__/
 *.pyc
+
+# 内置轻量运行时（由 tools/build_runtime.py 生成，体积较大，不入库）
+runtime/

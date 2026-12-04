@@ -188,7 +188,9 @@ bool TinyEngine::start(const AppConfig& cfg) {
     CloseHandle(pi.hThread); CloseHandle(rin); CloseHandle(wout);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     running_ = true;
-    if (!sendLine("{\"cmd\":\"init\",\"config\":{\"device\":\"gpu:0\"}}")) { stop(); return false; }
+    // 内置轻量运行时为 CPU 版 PaddlePaddle（无 CUDA），固定走 CPU。
+    // 如需 GPU 加速，把 config.ini 的 venv_python 指向外部 GPU venv 即可。
+    if (!sendLine("{\"cmd\":\"init\",\"config\":{\"device\":\"cpu\"}}")) { stop(); return false; }
     if (jsonCode(readLine()) != 100) { stop(); return false; }
     return true;
 }

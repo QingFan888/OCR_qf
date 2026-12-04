@@ -16,8 +16,12 @@ from sys import platform as sys_platform
 from .tiny_config import globalOptions, localOptions
 
 
-# 外部 Python 3.13 虚拟环境解释器（内含 paddleocr 3.7 / paddlepaddle-gpu 3.3）
-VENV_PYTHON = r"E:\Functional\ppocr_venv\Scripts\python.exe"
+# 优先使用项目内置轻量运行时（CPU PaddlePaddle，tools/build_runtime.py 生成）。
+# 如需 GPU 速度，可在此改为外部 GPU venv 的 python.exe。
+VENV_PYTHON = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
+                 "runtime", "python", "Scripts", "python.exe")
+)
 # 工作进程脚本，与本文件同目录
 WORKER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worker.py")
 

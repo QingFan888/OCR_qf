@@ -4,10 +4,12 @@
 #include "core/translator.hpp"
 #include "core/types.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <thread>
+#include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <windows.h>
@@ -18,84 +20,144 @@ struct AppState {
     std::string status;
     std::string originalText;
     std::string translatedText;
-    bool busy;
-    int inputSource;
+    bool busy = false;
+    int inputSource = 0;
     std::vector<ocr_qf::OcrBlock> blocks;
     ocr_qf::AppConfig cfg;
 };
 
-static std::atomic<bool> g_busy{false};
-static bool g_configLoaded = false;
-static bool g_refreshStarted = false;
+namespace {
 
-static std::string exeDir() {
+const char* kEngineNames[] = {"tiny", "paddle", "ai"};
+const char* kBackendNames[] = {"mymemory", "onlineapi", "localhttp", "llamacpp"};
+const char* kSourceNames[] = {"截图", "剪贴板图", "剪贴板文字"};
+const char* kAiProviderNames[] = {"OpenAiCompatible", "Doubao", "Kimi", "Zhipu", "Ollama"};
+
+std::atomic<bool> g_busy{false};
+bool g_configLoaded = false;
+bool g_refreshStarted = false;
+
+std::string exeDir() {
     char buf[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, buf, MAX_PATH);
     std::string s(buf);
-    auto p = s.find_last_of('\\');
+    auto p = s.find_last_of("\\/");
     return (p != std::string::npos) ? s.substr(0, p + 1) : std::string();
 }
 
-static void loadConfig(AppState& st) {
-    std::string path = exeDir() + "config.ini";
+// 相对路径统一按 exe 目录解析，避免从别处启动时找不到内置引擎。
+std::string resolvePath(const std::string& base, const std::string& value) {
+    if (value.empty()) return value;
+    if (value[0] == '/' || value[0] == '\\') return value;
+    if (value.size() > 1 && value[1] == ':') return value;
+    return base + value;
+}
+
+bool exists(const std::string& path) {
+    return !path.empty() && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+void loadConfig(AppState& st) {
+    const std::string base = exeDir();
     ocr_qf::AppConfig cfg;
-    if (!ocr_qf::loadConfig(path, cfg)) {
+    if (!ocr_qf::loadConfig(base + "config.ini", cfg)) {
         cfg = ocr_qf::defaultConfig();
-        cfg.venv_python   = "E:/Functional/ppocr_venv/Scripts/python.exe";
-        cfg.tiny_worker   = "engines/tiny_worker/worker.py";
-        cfg.paddle_exe    = "engines/paddle/PaddleOCR-json.exe";
+        cfg.tiny_worker = "engines/tiny_worker/worker.py";
+        cfg.tiny_model_dir = "assets/models/PP-OCRv6_tiny";
+        cfg.paddle_exe = "engines/paddle/PaddleOCR-json.exe";
         cfg.paddle_model_dir = "engines/paddle/models";
+        cfg.venv_python = "runtime/python/Scripts/python.exe";
     }
+
+    // 内置轻量运行时优先，外部 3GB venv 作为兼容回退。
+    const std::string bundledPython = base + "runtime/python/Scripts/python.exe";
+    cfg.venv_python = exists(bundledPython)
+        ? bundledPython
+        : "E:/Functional/ppocr_venv/Scripts/python.exe";
+
+    cfg.venv_python = resolvePath(base, cfg.venv_python);
+    cfg.tiny_worker = resolvePath(base, cfg.tiny_worker);
+    cfg.tiny_model_dir = resolvePath(base, cfg.tiny_model_dir);
+    cfg.paddle_exe = resolvePath(base, cfg.paddle_exe);
+    cfg.paddle_model_dir = resolvePath(base, cfg.paddle_model_dir);
+
     st.cfg = cfg;
     st.busy = false;
     st.inputSource = 0;
-    st.status = "就绪 | 引擎:tiny | 后端:mymemory | 源:截图";
+    st.status = std::string("就绪 | 引擎:") + kEngineNames[static_cast<int>(cfg.engine)]
+              + " | 后端:" + kBackendNames[static_cast<int>(cfg.translate_backend)]
+              + " | 源:" + kSourceNames[st.inputSource];
 }
 
-static void startRefreshThread() {
+void startRefreshThread() {
     if (g_refreshStarted) return;
     g_refreshStarted = true;
     std::thread([] {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            if (g_busy.load(std::memory_order_relaxed)) {
-                app::requestUpdate();
-            }
+            if (g_busy.load(std::memory_order_relaxed)) app::requestUpdate();
         }
     }).detach();
 }
 
-static std::vector<unsigned char> clipBmp() {
+// ---- 剪贴板 / 截图辅助 ----
+
+std::vector<unsigned char> clipBmp() {
     if (!IsClipboardFormatAvailable(CF_DIB)) return {};
+    if (!OpenClipboard(nullptr)) return {};
+
     HANDLE h = GetClipboardData(CF_DIB);
-    if (!h) return {};
+    if (!h) { CloseClipboard(); return {}; }
+
     const unsigned char* p = static_cast<const unsigned char*>(GlobalLock(h));
-    if (!p) { GlobalUnlock(h); return {}; }
-    size_t n = GlobalSize(h);
-    GlobalUnlock(h);
+    if (!p) { CloseClipboard(); return {}; }
+    const size_t n = GlobalSize(h);
+
     std::vector<unsigned char> bmp;
     bmp.reserve(n + 14);
-    unsigned int total = static_cast<unsigned int>(n + 14);
+    const unsigned int total = static_cast<unsigned int>(n + 14);
     bmp.push_back('B'); bmp.push_back('M');
-    bmp.push_back(total & 0xFF);
-    bmp.push_back((total >> 8) & 0xFF);
-    bmp.push_back((total >> 16) & 0xFF);
-    bmp.push_back((total >> 24) & 0xFF);
+    bmp.push_back(static_cast<unsigned char>(total));
+    bmp.push_back(static_cast<unsigned char>(total >> 8));
+    bmp.push_back(static_cast<unsigned char>(total >> 16));
+    bmp.push_back(static_cast<unsigned char>(total >> 24));
     bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
     bmp.push_back(14); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
     bmp.insert(bmp.end(), p, p + n);
+
+    GlobalUnlock(h);
+    CloseClipboard();
     return bmp;
 }
 
-static std::string clipText() {
+std::vector<unsigned char> waitClipBmp(DWORD timeoutMs) {
+    const DWORD t0 = GetTickCount();
+    for (;;) {
+        std::vector<unsigned char> bmp = clipBmp();
+        if (!bmp.empty()) return bmp;
+        if (GetTickCount() - t0 > timeoutMs) return {};
+        Sleep(200);
+    }
+}
+
+std::string clipText() {
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return {};
+    if (!OpenClipboard(nullptr)) return {};
+
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
-    if (!h) return {};
+    if (!h) { CloseClipboard(); return {}; }
+
     const wchar_t* p = static_cast<const wchar_t*>(GlobalLock(h));
-    if (!p) { GlobalUnlock(h); return {}; }
-    size_t len = GlobalSize(h) / sizeof(wchar_t);
-    std::wstring w(p, len);
+    if (!p) { CloseClipboard(); return {}; }
+    const size_t capacity = GlobalSize(h) / sizeof(wchar_t);
+    std::wstring w(p, capacity);
     GlobalUnlock(h);
+    CloseClipboard();
+
+    // CF_UNICODETEXT 以 NUL 结尾，转换时不能把 NUL 也送进翻译接口。
+    const size_t nul = w.find(L'\0');
+    if (nul != std::wstring::npos) w.resize(nul);
+
     int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
                                 nullptr, 0, nullptr, nullptr);
     std::string utf8(static_cast<size_t>(n), '\0');
@@ -104,8 +166,51 @@ static std::string clipText() {
     return utf8;
 }
 
-static void doWork(AppState& st) {
+void setClipboardText(const std::string& utf8) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                                nullptr, 0);
+    if (n <= 0) return;
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                        &w[0], n);
+
+    if (!OpenClipboard(nullptr)) return;
+    EmptyClipboard();
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
+    if (mem) {
+        wchar_t* dst = static_cast<wchar_t*>(GlobalLock(mem));
+        if (dst) {
+            std::memcpy(dst, w.c_str(), w.size() * sizeof(wchar_t));
+            dst[w.size()] = L'\0';
+            GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT, mem);
+        }
+    }
+    CloseClipboard();
+}
+
+// 调用系统截图快捷键 Win+Shift+S，用户框选后图片进入剪贴板。
+void sendScreenshotHotkey() {
+    keybd_event(VK_LWIN, 0, 0, 0);
+    keybd_event(VK_SHIFT, 0, 0, 0);
+    keybd_event('S', 0, 0, 0);
+    keybd_event('S', 0, KEYEVENTF_KEYUP, 0);
+    keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
+    keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
+}
+
+void doWork(AppState& st) {
+    // 把「忙碌标志复位 + 刷新界面」收口，避免任何提前返回把按钮永久锁死。
+    auto finish = [&]() {
+        g_busy.store(false, std::memory_order_relaxed);
+        st.busy = false;
+        app::requestUpdate();
+    };
+
     st.busy = true;
+    st.originalText.clear();
+    st.translatedText.clear();
+    st.blocks.clear();
     st.status = "处理中...";
     app::requestUpdate();
 
@@ -115,13 +220,13 @@ static void doWork(AppState& st) {
 
         switch (st.inputSource) {
             case 0: {
-                st.status = "截图模式：请确保剪贴板中已有图片（Win+Shift+S）";
+                st.status = "已发送截图快捷键，请在 15 秒内完成框选...";
                 app::requestUpdate();
-                img = clipBmp();
+                sendScreenshotHotkey();
+                img = waitClipBmp(15000);
                 if (img.empty()) {
-                    st.status = "错误：剪贴板中无图片 (CF_DIB)";
-                    st.busy = false;
-                    app::requestUpdate();
+                    st.status = "错误：未检测到截图，或剪贴板中无图片";
+                    finish();
                     return;
                 }
                 break;
@@ -130,8 +235,7 @@ static void doWork(AppState& st) {
                 img = clipBmp();
                 if (img.empty()) {
                     st.status = "错误：剪贴板中无图片 (CF_DIB)";
-                    st.busy = false;
-                    app::requestUpdate();
+                    finish();
                     return;
                 }
                 break;
@@ -140,35 +244,33 @@ static void doWork(AppState& st) {
                 txt = clipText();
                 if (txt.empty()) {
                     st.status = "错误：剪贴板中无文字 (CF_UNICODETEXT)";
-                    st.busy = false;
-                    app::requestUpdate();
+                    finish();
                     return;
                 }
                 break;
             }
+            default:
+                break;
         }
 
         if (!img.empty()) {
             auto engine = createOcrEngine(st.cfg);
             if (!engine->start(st.cfg)) {
                 st.status = "错误：OCR 引擎启动失败 (" + engine->name() + ")";
-                st.busy = false;
-                app::requestUpdate();
+                finish();
                 return;
             }
             ocr_qf::OcrResult r = engine->recognize(img);
             engine->stop();
             if (!r.ok) {
                 st.status = "OCR 失败: " + r.error;
-                st.busy = false;
-                app::requestUpdate();
+                finish();
                 return;
             }
             st.originalText = r.fullText();
             st.blocks = r.blocks;
         } else {
             st.originalText = txt;
-            st.blocks.clear();
         }
 
         if (!st.originalText.empty() && !st.cfg.target_lang.empty()) {
@@ -182,22 +284,21 @@ static void doWork(AppState& st) {
                 st.translatedText = "翻译器启动失败";
             }
         } else {
-            st.translatedText = (st.originalText.empty())
+            st.translatedText = st.originalText.empty()
                 ? "(无输入)" : "(目标语言为空，跳过翻译)";
         }
 
-        const char* srcNames[] = {"截图", "剪贴板图", "剪贴板文字"};
-        st.status = std::string("完成 | ")
-                   + std::to_string(static_cast<int>(st.cfg.engine))
-                   + " | 后端:" + std::to_string(static_cast<int>(st.cfg.translate_backend))
-                   + " | 源:" + srcNames[st.inputSource];
+        st.status = std::string("完成 | 引擎:") + kEngineNames[static_cast<int>(st.cfg.engine)]
+                  + " | 后端:" + kBackendNames[static_cast<int>(st.cfg.translate_backend)]
+                  + " | 源:" + kSourceNames[st.inputSource];
     } catch (const std::exception& e) {
         st.status = std::string("异常: ") + e.what();
     }
 
-    st.busy = false;
-    app::requestUpdate();
+    finish();
 }
+
+} // namespace
 
 const DslAppConfig& dslAppConfig() {
     static DslAppConfig cfg;
@@ -217,75 +318,178 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
         startRefreshThread();
     }
 
+    const auto th = components::theme::dark();
+    const float viewW = std::max(320.0f, screen.width - 24.0f);
+    const float viewH = std::max(240.0f, screen.height - 64.0f);
+    const float innerW = std::max(200.0f, viewW - 28.0f);
 
-    auto root = ui.column().gap(10.0f).padding(16.0f);
+    auto root = ui.column("root")
+                  .size(screen.width, screen.height)
+                  .padding(12.0f)
+                  .gap(8.0f)
+                  .content([&] {
+        auto scroll = components::scrollView(ui, "main_scroll");
+        scroll.size(viewW, viewH)
+              .gap(10.0f)
+              .theme(th)
+              .content([&](eui::Ui& ui2, float contentW, float) {
+            const float w = std::max(200.0f, contentW - 28.0f);
 
-    // ── Row 1: OCR engine ──
-    auto segEngine = components::segmented(ui, "seg_engine");
-    segEngine.items({"tiny", "paddle", "ai"});
-    segEngine.selected(static_cast<int>(st.cfg.engine));
-    segEngine.onChange([&](int idx) {
-        st.cfg.engine = static_cast<ocr_qf::EngineType>(idx);
-        ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-        app::requestUpdate();
+            auto header = [&](const char* id, const char* text) {
+                ui2.text(id).text(text).fontSize(16.0f)
+                   .fontWeight(700).color(th.primary).build();
+            };
+            auto hint = [&](const char* id, const char* text) {
+                ui2.text(id).text(text).fontSize(12.0f)
+                   .color(components::theme::withOpacity(th.text, 0.62f)).build();
+            };
+            auto addInput = [&](const char* id, const char* label, std::string& field) {
+                ui2.text(std::string(id) + ".label")
+                    .text(label).fontSize(12.0f)
+                    .color(components::theme::withOpacity(th.text, 0.72f)).build();
+                auto in = components::input(ui2, id);
+                in.size(w, 32.0f).fontSize(13.0f).value(field).placeholder(label).theme(th);
+                in.onChange([&st, &field](const std::string& v) {
+                    field = v;
+                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                });
+                in.build();
+            };
+
+            // ── 基础开关 ──
+            header("hdr_engine", "OCR 引擎");
+            auto segEngine = components::segmented(ui2, "seg_engine");
+            segEngine.items({"tiny", "paddle", "ai"})
+                      .selected(static_cast<int>(st.cfg.engine))
+                      .size(w, 36.0f).theme(th);
+            segEngine.onChange([&st](int idx) {
+                st.cfg.engine = static_cast<ocr_qf::EngineType>(idx);
+                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                app::requestUpdate();
+            });
+            segEngine.build();
+
+            header("hdr_backend", "翻译后端");
+            auto segTrans = components::segmented(ui2, "seg_trans");
+            segTrans.items({"mymemory", "onlineapi", "localhttp", "llamacpp"})
+                     .selected(static_cast<int>(st.cfg.translate_backend))
+                     .size(w, 36.0f).theme(th);
+            segTrans.onChange([&st](int idx) {
+                st.cfg.translate_backend = static_cast<ocr_qf::TranslateBackend>(idx);
+                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                app::requestUpdate();
+            });
+            segTrans.build();
+
+            header("hdr_source", "输入源");
+            auto segInput = components::segmented(ui2, "seg_input");
+            segInput.items({"截图", "剪贴板图", "剪贴板文字"})
+                     .selected(st.inputSource)
+                     .size(w, 36.0f).theme(th);
+            segInput.onChange([&st](int idx) {
+                st.inputSource = idx;
+                app::requestUpdate();
+            });
+            segInput.build();
+
+            addInput("input_src_lang", "源语言（auto 表示自动检测）", st.cfg.source_lang);
+            addInput("input_target_lang", "目标语言（如 zh-CN）", st.cfg.target_lang);
+
+            auto btnShot = components::button(ui2, "btn_shot");
+            btnShot.text("① 截图到剪贴板（Win+Shift+S）")
+                   .size(w, 38.0f).theme(th, false);
+            btnShot.onClick([&st]() {
+                sendScreenshotHotkey();
+                st.status = "已发送截图快捷键，框选后点「开始识别并翻译」";
+                app::requestUpdate();
+            });
+            btnShot.build();
+
+            auto btnStart = components::button(ui2, "btn_start");
+            btnStart.text("② 开始识别并翻译")
+                    .size(w, 44.0f).theme(th, true);
+            btnStart.onClick([&st]() {
+                if (g_busy.exchange(true, std::memory_order_relaxed)) return;
+                std::thread([](AppState* s) { doWork(*s); }, &st).detach();
+            });
+            btnStart.build();
+
+            header("hdr_result", "结果");
+            ui2.text("lbl_orig").text("── 原文 ──").fontSize(13.0f)
+               .color(th.text).build();
+            ui2.text("txt_orig")
+               .text(st.originalText.empty() ? "(无)" : st.originalText)
+               .fontSize(13.0f).width(w).maxLines(0).wrap(true)
+               .color(th.text).build();
+
+            ui2.text("lbl_trans").text("── 译文 ──").fontSize(13.0f)
+               .color(th.text).build();
+            ui2.text("txt_trans")
+               .text(st.translatedText.empty() ? "(无)" : st.translatedText)
+               .fontSize(13.0f).width(w).maxLines(0).wrap(true)
+               .color(th.text).build();
+
+            auto btnCopy = components::button(ui2, "btn_copy");
+            btnCopy.text("复制译文到剪贴板")
+                   .size(w, 36.0f).theme(th, false);
+            btnCopy.onClick([&st]() {
+                if (!st.translatedText.empty()) {
+                    setClipboardText(st.translatedText);
+                    st.status = "译文已复制到剪贴板";
+                    app::requestUpdate();
+                }
+            });
+            btnCopy.build();
+
+            // ── 设置 ──
+            header("hdr_settings", "设置（修改后自动保存到 config.ini）");
+            hint("hint_settings", "tiny 引擎使用内置轻量运行时；如未生成，回退到外部 venv。");
+
+            header("hdr_ai_provider", "AI 识别服务商");
+            auto segAi = components::segmented(ui2, "seg_ai_provider");
+            segAi.items({"OpenAiCompatible", "Doubao", "Kimi", "Zhipu", "Ollama"})
+                  .selected(static_cast<int>(st.cfg.ai_provider))
+                  .size(w, 36.0f).theme(th);
+            segAi.onChange([&st](int idx) {
+                st.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
+                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                app::requestUpdate();
+            });
+            segAi.build();
+
+            addInput("set_venv", "Python 解释器 / 轻量运行时", st.cfg.venv_python);
+            addInput("set_tiny_worker", "tiny worker 脚本", st.cfg.tiny_worker);
+            addInput("set_tiny_model", "tiny 模型目录", st.cfg.tiny_model_dir);
+            addInput("set_paddle_exe", "PaddleOCR-json.exe", st.cfg.paddle_exe);
+            addInput("set_paddle_model", "PaddleOCR 模型目录", st.cfg.paddle_model_dir);
+
+            header("hdr_translate_settings", "翻译参数");
+            addInput("set_myemail", "MyMemory 邮箱（可选）", st.cfg.mymemory_email);
+            addInput("set_online_url", "在线 API URL", st.cfg.online_api_url);
+            addInput("set_online_key", "在线 API Key", st.cfg.online_api_key);
+            addInput("set_local_url", "本地 HTTP URL", st.cfg.local_http_url);
+            addInput("set_local_model", "本地 HTTP 模型名", st.cfg.local_http_model);
+            addInput("set_llama_exe", "llama.cpp 可执行文件", st.cfg.llamacpp_exe);
+            addInput("set_llama_model", "llama.cpp GGUF 模型", st.cfg.llamacpp_model);
+
+            header("hdr_ai_settings", "AI 识别参数");
+            addInput("set_ai_url", "AI API URL", st.cfg.ai_api_url);
+            addInput("set_ai_key", "AI API Key", st.cfg.ai_api_key);
+            addInput("set_ai_model", "AI 模型名", st.cfg.ai_model);
+
+            hint("hint_tail", "提示：截图模式会发送 Win+Shift+S；框选完成后再点开始按钮。");
+        });
+        scroll.build();
+
+        ui.text("status_line")
+           .text(st.status)
+           .fontSize(13.0f)
+           .color(components::theme::withOpacity(th.text, 0.85f))
+           .overflow(core::overflow::Ellipsis)
+           .align(eui::Align::CENTER, eui::Align::CENTER)
+           .build();
     });
-
-    // ── Row 2: Translate backend ──
-    auto segTrans = components::segmented(ui, "seg_trans");
-    segTrans.items({"mymemory", "onlineapi", "localhttp", "llamacpp"});
-    segTrans.selected(static_cast<int>(st.cfg.translate_backend));
-    segTrans.onChange([&](int idx) {
-        st.cfg.translate_backend = static_cast<ocr_qf::TranslateBackend>(idx);
-        ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-        app::requestUpdate();
-    });
-
-    // ── Row 3: Input source ──
-    auto segInput = components::segmented(ui, "seg_input");
-    segInput.items({"截图", "剪贴板图", "剪贴板文字"});
-    segInput.selected(st.inputSource);
-    segInput.onChange([&](int idx) {
-        st.inputSource = idx;
-        app::requestUpdate();
-    });
-
-    // ── Target language ──
-    auto inTarget = components::input(ui, "input_target");
-    inTarget.placeholder("目标语言 (如 zh-CN)");
-    inTarget.value(st.cfg.target_lang);
-    inTarget.onChange([&](const std::string& v) {
-        st.cfg.target_lang = v;
-        ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-    });
-
-    // ── Action button ──
-    auto btn = components::button(ui, "btn_start");
-    btn.text("开始识别并翻译");
-    btn.size(screen.width - 32.0f, 44.0f);
-    btn.onClick([&]() {
-        if (g_busy.exchange(true, std::memory_order_relaxed)) return;
-        std::thread([](AppState* s) {
-            doWork(*s);
-        }, &st).detach();
-    });
-
-    // ── Result area (scrollView) ──
-    auto scroll = components::scrollView(ui, "scroll_result");
-    scroll.size(screen.width - 32.0f, 260.0f);
-    scroll.content([&](eui::Ui& ui2, float contentWidth, float) {
-        auto col = ui2.column("result_col").gap(8.0f).padding(8.0f).width(contentWidth);
-        ui2.text("lbl_orig").text("── 原文 ──").fontSize(15.0f);
-        ui2.text("txt_orig").text(st.originalText.empty() ? "(无)" : st.originalText)
-            .fontSize(14.0f).maxLines(0).wrap(true);
-        ui2.text("lbl_trans").text("── 译文 ──").fontSize(15.0f);
-        ui2.text("txt_trans").text(st.translatedText.empty() ? "(无)" : st.translatedText)
-            .fontSize(14.0f).maxLines(0).wrap(true);
-    });
-
-    // ── Status line ──
-    auto status = ui.text("status_line").text(st.status);
-    status.overflow(core::overflow::Ellipsis);
-    status.align(eui::Align::CENTER, eui::Align::CENTER);
+    root.build();
 }
 
 } // namespace app

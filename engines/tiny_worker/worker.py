@@ -29,6 +29,31 @@ sys.stdout = sys.stderr
 from paddleocr import PaddleOCR
 
 
+def _patch_disable_mkldnn_cpu():
+    """CPU 下强制走 paddle native 推理路径（禁用 oneDNN/mkldnn）。
+
+    原因：CPU 版 PaddlePaddle 3.3.x 在 oneDNN + PIR 新 IR 下加载 PP-OCRv6 模型
+    会抛 `ConvertPirAttribute2RuntimeAttribute not support [ArrayAttribute<DoubleAttribute>]`，
+    导致识别失败；GPU 版走 CUDA 后端不受影响。native 路径（disable_mkldnn）可正常识别，
+    代价是 CPU 上略慢于 oneDNN，但 tiny 模型本身极快，影响可忽略。
+    """
+    try:
+        import paddlex.inference.models.runners.paddle_static.runner as _runner
+        if getattr(_runner, "_qf_patched", False):
+            return
+        orig_create = _runner.PaddleStaticRunner._create
+
+        def _patched(self):
+            self._config["run_mode"] = "paddle"
+            return orig_create(self)
+
+        _runner.PaddleStaticRunner._create = _patched
+        _runner._qf_patched = True
+    except Exception:
+        # 补丁失败不影响 GPU 路径，仅 CPU 会回退到默认（可能触发 oneDNN bug）
+        pass
+
+
 # 模型目录已内置到项目 assets/models/PP-OCRv6_tiny 下，按本文件位置相对定位。
 # 通过显式路径加载，不依赖 paddlex 默认用户缓存；项目整体搬移时无需改动。
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -72,6 +97,9 @@ def _init_ocr(config):
         thresh = float(config.get("text_rec_score_thresh", 0.0))
     except (TypeError, ValueError):
         thresh = 0.0
+
+    # CPU 下强制 native 路径，规避 CPU oneDNN+PIR 的 PIR 属性转换 bug
+    _patch_disable_mkldnn_cpu()
 
     # 只开「检测 + 识别」两段；关掉方向分类与曲面矫正，追求最快速度
     # 用 *_model_dir 显式指定模型路径，避免依赖 paddlex 默认缓存位置
