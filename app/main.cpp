@@ -302,6 +302,207 @@ void setClipboardText(const std::string& utf8) {
     CloseClipboard();
 }
 
+// ── 识别成功提示弹窗（Win32 独立窗口）──
+// 300×64 像素，屏幕底部居中。两行文字：
+//   第一行："已复制到剪贴板 HH:MM:SS"（字号 = fontSizeLine1）
+//   第二行：识别文本（字号 = fontSizeLine2，超出窗口宽度时省略号截断）
+// 交互约束：文字不可选中（Win32 窗口天然无文本选择）；双击 → 打开主窗口。
+// 渐隐：显示 durationSec 秒后，最后 500ms 线性渐隐至透明，销毁窗口。
+// 本函数在独立线程内创建窗口并跑专属消息循环（模态阻塞），不阻塞 GLFW 主线程。
+void showToast(const std::string& text, float durationSec,
+               float fontSizeLine1, float fontSizeLine2) {
+    if (durationSec <= 0.0f || text.empty()) return;
+
+    const int TW = 300;
+    // 弹窗高度随两行字号自适应，避免字号调大后被固定 64px 高度截断。
+    // 默认 11/12px 时 TH≈63，与原先 64px 观感基本一致。
+    const int line1Px = static_cast<int>(fontSizeLine1);
+    const int line2Px = static_cast<int>(fontSizeLine2);
+    const int line1H = line1Px + 16;              // 第一行行高（含上下留白）
+    const int line2H = line2Px + 16;              // 第二行行高（含上下留白）
+    const int TH = line1H + line2H + 8;           // 上下各 4px 外边距
+    const int screenW = GetSystemMetrics(SM_CXSCREEN);
+    const int screenH = GetSystemMetrics(SM_CYSCREEN);
+    const int x = (screenW - TW) / 2;
+    const int y = screenH - TH - 60;  // 距屏幕底部 60px，位置上移，避免贴底
+
+    // ── 注册窗口类（仅一次）──
+    static bool s_clsRegistered = false;
+    if (!s_clsRegistered) {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = [](HWND h, UINT m, WPARAM w, LPARAM l) -> LRESULT {
+            switch (m) {
+                case WM_SETCURSOR:
+                    // 悬停时强制系统默认箭头，杜绝 busy/wait 光标（WS_EX_NOACTIVATE 工具窗口
+                    // 在默认 DefWindowProc 下偶尔继承调用方的忙碌光标）。
+                    SetCursor(LoadCursor(nullptr, IDC_ARROW));
+                    return TRUE;
+                case WM_LBUTTONDBLCLK: {
+                    // 双击弹窗 → 打开并置顶主窗口（软件主页面）
+                    HWND main = FindWindowW(nullptr, L"OCR QF");
+                    if (main) { ShowWindow(main, SW_SHOW); SetForegroundWindow(main); }
+                } break;
+                case WM_DESTROY:
+                    PostQuitMessage(0);
+                    break;
+                default:
+                    return DefWindowProcW(h, m, w, l);
+            }
+            return 0;
+        };
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW); // 显式箭头，避免继承忙碌光标
+        wc.lpszClassName = L"OCrqfToast";
+        wc.hbrBackground = nullptr;
+        LONG r = RegisterClassW(&wc);
+        // 首次注册成功（r!=0）；若已存在（ERROR_CLASS_EXISTS）也视为可用。
+        if (r == 0) return;
+        s_clsRegistered = true;
+    }
+
+    HWND hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        L"OCrqfToast", L"", WS_POPUP,
+        x, y, TW, TH, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!hwnd) return;
+
+    // ── 准备 32-bit BGRA DIB（在兼容 DC 上绘制）──
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = TW;
+    bmi.bmiHeader.biHeight = TH;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC screenDC = GetDC(nullptr);
+    HDC hdc = CreateCompatibleDC(screenDC);
+    HBITMAP bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp) { ReleaseDC(nullptr, screenDC); DeleteDC(hdc); DestroyWindow(hwnd); return; }
+    HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
+
+    // 深色背景（FillRect 取 RECT* 参数）
+    RECT full = {0, 0, TW, TH};
+    HBRUSH bgBrush = CreateSolidBrush(RGB(30, 30, 30));
+    FillRect(hdc, &full, bgBrush);
+    DeleteObject(bgBrush);
+
+    // 关键修复：DrawTextW 默认以 OPAQUE 背景模式、白色背景色绘制，
+    // 会先用纯白填满文字矩形——白字画在白底上就成了"看不清的白色实心块"。
+    // 设为 TRANSPARENT 后文字直接叠在深色背景上，字形清晰可见。
+    SetBkMode(hdc, TRANSPARENT);
+
+    // 第一行字体（用户可配置字号）
+    HFONT font1 = CreateFontW(line1Px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+    // 第二行字体（用户可配置字号）
+    HFONT font2 = CreateFontW(line2Px, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei");
+
+    // 第一行：已复制到剪贴板 + 当前时间
+    // 用 UTF-8→UTF-16 转换构造中文字符串，避免宽字面量转义出错。
+    SYSTEMTIME stm;
+    GetLocalTime(&stm);
+    wchar_t timeBuf[32];
+    swprintf(timeBuf, 32, L"%02d:%02d:%02d", stm.wHour, stm.wMinute, stm.wSecond);
+    const char* copyLabel = "\xE5\xB7\xB2\xE5\xA4\x8D\xE5\x88\xB6\xE5\x88\xB0\xE5\x89\xAA\xE8\xB4\xB4\xE6\x9D\xBF ";
+    int cwLen = MultiByteToWideChar(CP_UTF8, 0, copyLabel, static_cast<int>(strlen(copyLabel)), nullptr, 0);
+    std::wstring copyLabelW(static_cast<size_t>(cwLen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, copyLabel, static_cast<int>(strlen(copyLabel)), &copyLabelW[0], cwLen);
+    std::wstring line1 = copyLabelW + timeBuf;
+
+    // 第二行：识别文本（UTF-8 → UTF-16，超出宽度时省略号截断）
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring line2(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &line2[0], wlen);
+
+    // 绘制第一行
+    SetTextColor(hdc, RGB(200, 200, 200));
+    SelectObject(hdc, font1);
+    RECT r1 = {8, 4, TW - 8, 4 + line1H};
+    DrawTextW(hdc, line1.c_str(), -1, &r1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // 绘制第二行（超出窗口宽度时省略号截断）
+    SetTextColor(hdc, RGB(255, 255, 255));
+    SelectObject(hdc, font2);
+    std::wstring line2c = line2;
+    SIZE sz{};
+    const int maxW = TW - 16;
+    if (!line2c.empty()) {
+        GetTextExtentPoint32W(hdc, line2c.c_str(), static_cast<int>(line2c.size()), &sz);
+        while (!line2c.empty() && sz.cx > maxW - 20) {
+            line2c.pop_back();
+            GetTextExtentPoint32W(hdc, line2c.c_str(), static_cast<int>(line2c.size()), &sz);
+        }
+        line2c += L"\x2026";
+    }
+    RECT r2 = {8, 4 + line1H, TW - 8, TH - 4};
+    DrawTextW(hdc, line2c.c_str(), -1, &r2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    DeleteObject(font1);
+    DeleteObject(font2);
+
+    // ── 用 UpdateLayeredWindow（新版 9 参，HDC-based）设置窗口内容 ──
+    // AlphaFormat=0：整窗统一用 SourceConstantAlpha 控制透明度（渐隐用），
+    // 不受像素级 alpha 影响（FillRect 未写 alpha 通道）。
+    POINT ptDst = {x, y};
+    POINT ptSrc = {0, 0};
+    SIZE size = {TW, TH};
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = 0;
+
+    UpdateLayeredWindow(hwnd, screenDC, &ptDst, &size, hdc, &ptSrc, 0, &bf, 0);
+    ShowWindow(hwnd, SW_SHOW);
+    {
+        char durBuf[32];
+        std::snprintf(durBuf, sizeof(durBuf), "%.1f", durationSec);
+        diag::log("toast: shown, text len=" + std::to_string(text.size()) + ", dur=" + durBuf + "s, fs1=" + std::to_string(fontSizeLine1) + ", fs2=" + std::to_string(fontSizeLine2));
+    }
+
+    // ── 消息循环 + 渐隐定时器 ──
+    // 显示 durationSec 秒（可含 0.5 秒粒度），最后 500ms 线性渐隐至透明后销毁窗口。
+    const int totalMs = static_cast<int>(durationSec * 1000.0f);
+    const int fadeMs = 500;
+    const int tick = 100;
+    int elapsed = 0;
+    SetTimer(hwnd, 1, tick, nullptr);
+
+    MSG msg{};
+    while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == WM_TIMER) {
+            elapsed += tick;
+            if (elapsed >= totalMs) {
+                KillTimer(hwnd, 1);
+                DestroyWindow(hwnd);
+                diag::log("toast: done");
+                break;
+            }
+            int alpha = 255;
+            if (elapsed >= totalMs - fadeMs) {
+                int fadeElapsed = elapsed - (totalMs - fadeMs);
+                alpha = 255 - (255 * fadeElapsed) / fadeMs;
+                if (alpha < 0) alpha = 0;
+            }
+            bf.SourceConstantAlpha = static_cast<BYTE>(alpha);
+            UpdateLayeredWindow(hwnd, screenDC, &ptDst, &size, hdc, &ptSrc, 0, &bf, 0);
+        } else {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+        }
+    }
+
+    // ── 清理 ──
+    SelectObject(hdc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(hdc);
+    ReleaseDC(nullptr, screenDC);
+}
+
 // 毫秒 -> "1.234 s" / "456 ms"，便于阅读
 std::string fmtMs(double ms) {
     char buf[64];
@@ -512,12 +713,25 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
 
         // ── 识别后自动复制 ──
         // 开启时：翻译有效则复制译文，否则复制原始识别文本；关闭时不复制。
+        // 识别成功提示弹窗：仅在「识别后自动复制」开启且为 OCR 源（非文字粘贴）时弹出——
+        // 第一行"已复制到剪贴板"只有真实发生复制后才成立；durationSec <= 0 表示不弹。
         if (cfg.auto_copy && !originalText.empty()) {
             const bool useTranslation = cfg.enable_translate && translationOk;
             const std::string& copyText = useTranslation ? translatedText : originalText;
             setClipboardText(copyText);
             status += std::string(" | 已自动复制") + (useTranslation ? "（译文）" : "（原文）");
             diag::log(std::string("auto_copy: copied ") + (useTranslation ? "translation" : "original") + " len=" + std::to_string(copyText.size()));
+
+            // ── 识别成功提示弹窗（OCR 源，非文字粘贴）──
+            // 弹窗文本取本次实际复制到剪贴板的文本；在独立线程弹出
+            //（showToast 内部创建 Win32 窗口 + 专属阻塞消息循环，不阻塞 GLFW 主线程）。
+            if (inputSource != 2 && cfg.toast_duration_sec > 0) {
+                const std::string toastText = copyText;
+                std::thread([t = std::move(toastText), dur = cfg.toast_duration_sec,
+                             fs1 = cfg.toast_font_size_line1, fs2 = cfg.toast_font_size]() {
+                    showToast(t, dur, fs1, fs2);
+                }).detach();
+            }
         }
     } catch (const std::exception& e) {
         status = std::string("异常: ") + e.what();
@@ -570,7 +784,10 @@ void runFlow(AppState& st, int source) {
 const DslAppConfig& dslAppConfig() {
     static DslAppConfig cfg;
     cfg.title("OCR QF");
-    cfg.windowSize(900, 640);
+    // 布局优化：窗口高度由 640 降至 560。
+    // 原 640 时卡片内容只占约 560，底部出现大片留白、视觉重心偏下。
+    // 缩到 560 让内容区填满窗口，整体重心上移并居中偏上。
+    cfg.windowSize(900, 560);
     cfg.centerWindow();
     cfg.fonts("assets/YouSheBiaoTiHei-2.ttf", "assets/Font Awesome 7 Free-Solid-900.otf");
     return cfg;
@@ -592,6 +809,11 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
     RenderState rs = snapshotState(st);
 
     const auto th = components::theme::dark();
+    // ── 文字强调色：比 primary 蓝更亮的蓝色，专门用于「文字」强调（卡片标题、指标数值、品牌图标）。
+    //    primary 蓝 (56,113,224) 在深底上对比度仅 ~3.3:1，不满足 WCAG AA（需 ≥4.5:1）。
+    //    提亮到 (110,170,255) 后，在 surface 上达 6.31:1、在背景上达 7.35:1，均达标。
+    //    primary 仍保留用于填充/按钮等非文字强调，避免改变整体配色。
+    const auto thAccent = components::theme::color(110.0f / 255.0f, 170.0f / 255.0f, 1.0f);
 
     // ── 全局基准字号：所有文本按 13.0 为基准等比缩放 ──
     const float fs = rs.cfg.font_size;          // 用户可调基准字号
@@ -635,7 +857,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                     ui.row("sidebar.brand").gap(8.0f).alignItems(core::Align::CENTER)
                        .content([&] {
                         ui.text("sidebar.brand.icon")
-                           .icon(0xF002).fontSize(font(18.0f)).color(th.primary).build();
+                           .icon(0xF002).fontSize(font(18.0f)).color(thAccent).build();
                         ui.text("sidebar.brand.title")
                            .text("OCR QF").fontSize(font(17.0f)).fontWeight(700)
                            .color(th.text).build();
@@ -698,7 +920,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                 ui2.text(std::string(id) + ".title")
                                     .text(title).fontSize(font(14.0f)).fontWeight(700)
                                     .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
-                                    .color(th.primary)
+                                    .color(thAccent)
                                     .horizontalAlign(core::HorizontalAlign::Left).build();
                                 auto bodyCol = ui2.column(std::string(id) + ".body")
                                     .width(core::SizeValue::fill()).gap(8.0f)
@@ -872,7 +1094,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                         ui2.text(id + ".value")
                                            .text(value).fontSize(font(15.0f)).fontWeight(700)
                                            .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
-                                           .color(emphasize ? th.text : th.primary)
+                                           .color(emphasize ? th.text : thAccent)
                                            .horizontalAlign(core::HorizontalAlign::Center).build();
                                     });
                                 });
@@ -921,6 +1143,67 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                 app::requestUpdate();
                             });
                             fsSlider.build();
+
+                            // ── 识别成功提示弹窗配置 ──
+                            char toastDurLabel[64];
+                            std::snprintf(toastDurLabel, sizeof(toastDurLabel),
+                                          "提示弹窗持续时长：%g 秒（最小 0.5 秒，0 = 不弹）", rs.cfg.toast_duration_sec);
+                            ui2.text("toast_dur_label").text(toastDurLabel).fontSize(font(12.0f))
+                               .width(core::SizeValue::fill()).wrap(true)
+                               .color(components::theme::withOpacity(th.text, 0.72f))
+                               .horizontalAlign(core::HorizontalAlign::Left).build();
+                            auto toastDurSlider = components::slider(ui2, "slider_toast_dur");
+                            toastDurSlider.value(rs.cfg.toast_duration_sec)
+                                    .range(0.0f, 10.0f)
+                                    .step(0.5f)
+                                    .size(inW, 28.0f).theme(th);
+                            toastDurSlider.onChange([&st](float v) {
+                                std::lock_guard<std::mutex> lock(g_stateMtx);
+                                st.cfg.toast_duration_sec = v;
+                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                app::requestUpdate();
+                            });
+                            toastDurSlider.build();
+
+                            char toastFs1Label[64];
+                            std::snprintf(toastFs1Label, sizeof(toastFs1Label),
+                                          "提示弹窗第一行字号：%g px（已复制提示）", rs.cfg.toast_font_size_line1);
+                            ui2.text("toast_fs1_label").text(toastFs1Label).fontSize(font(12.0f))
+                               .width(core::SizeValue::fill()).wrap(true)
+                               .color(components::theme::withOpacity(th.text, 0.72f))
+                               .horizontalAlign(core::HorizontalAlign::Left).build();
+                            auto toastFs1Slider = components::slider(ui2, "slider_toast_fs1");
+                            toastFs1Slider.value(rs.cfg.toast_font_size_line1)
+                                    .range(8.0f, 48.0f)
+                                    .step(1.0f)
+                                    .size(inW, 28.0f).theme(th);
+                            toastFs1Slider.onChange([&st](float v) {
+                                std::lock_guard<std::mutex> lock(g_stateMtx);
+                                st.cfg.toast_font_size_line1 = v;
+                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                app::requestUpdate();
+                            });
+                            toastFs1Slider.build();
+
+                            char toastFsLabel[64];
+                            std::snprintf(toastFsLabel, sizeof(toastFsLabel),
+                                          "提示弹窗第二行字号：%g px（识别文本）", rs.cfg.toast_font_size);
+                            ui2.text("toast_fs_label").text(toastFsLabel).fontSize(font(12.0f))
+                               .width(core::SizeValue::fill()).wrap(true)
+                               .color(components::theme::withOpacity(th.text, 0.72f))
+                               .horizontalAlign(core::HorizontalAlign::Left).build();
+                            auto toastFsSlider = components::slider(ui2, "slider_toast_fs");
+                            toastFsSlider.value(rs.cfg.toast_font_size)
+                                    .range(8.0f, 48.0f)
+                                    .step(1.0f)
+                                    .size(inW, 28.0f).theme(th);
+                            toastFsSlider.onChange([&st](float v) {
+                                std::lock_guard<std::mutex> lock(g_stateMtx);
+                                st.cfg.toast_font_size = v;
+                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                app::requestUpdate();
+                            });
+                            toastFsSlider.build();
                         });
 
                         addCard("card_ai", "AI 识别", [&]() {

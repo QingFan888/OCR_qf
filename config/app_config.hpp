@@ -16,6 +16,12 @@ struct AppConfig {
     // 识别后自动复制：开启后 OCR 完成时自动把结果写入剪贴板
     //（翻译有效则复制译文，否则复制原始识别文本）；关闭则不复制。
     bool auto_copy = false;
+    // 识别成功提示弹窗：持续时长（秒，最小单位 0.5 秒），0 表示不弹
+    float toast_duration_sec = 3.0f;
+    // 识别成功提示弹窗：第一行（"已复制到剪贴板 时间"）字号
+    float toast_font_size_line1 = 11.0f;
+    // 识别成功提示弹窗：第二行（识别文本）字号
+    float toast_font_size = 12.0f;
     std::string source_lang = "auto";
     std::string target_lang = "zh-CN";
     // 结果文本字号（逻辑像素），可在「设置」页用滑块调整，自动保存到 config.ini
