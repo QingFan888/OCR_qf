@@ -12,6 +12,7 @@ find_package(EuiNeo CONFIG REQUIRED PATHS "${EUI_NEO_DIR}" NO_DEFAULT_PATH)
 
 add_executable(OCR_qf
     app/main.cpp
+    app/screen_capture.cpp
     config/app_config.cpp
     core/ocr_engine.cpp
     core/translator.cpp
@@ -30,3 +31,23 @@ eui_neo_configure_app(OCR_qf)
 target_link_libraries(OCR_qf PRIVATE winhttp)
 
 # 右键菜单无需管理员权限（uac manifest 由 SDK 处理）
+
+# 截图管线独立测试（无 EUI-NEO）：验证「独立线程 + 覆盖窗 + 阻塞消息循环」管线。
+add_executable(capture_test
+    app/screen_capture.cpp
+    app/capture_test.cpp
+)
+target_include_directories(capture_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(capture_test PRIVATE /utf-8)
+target_compile_definitions(capture_test PRIVATE NOMINMAX)
+target_link_libraries(capture_test PRIVATE user32 gdi32)
+
+# 物理点击复现（SendInput，真实输入路径）：验证覆盖窗能否收到「真实物理点击」。
+add_executable(capture_phys_test
+    app/screen_capture.cpp
+    app/capture_phys_test.cpp
+)
+target_include_directories(capture_phys_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(capture_phys_test PRIVATE /utf-8)
+target_compile_definitions(capture_phys_test PRIVATE NOMINMAX)
+target_link_libraries(capture_phys_test PRIVATE user32 gdi32)

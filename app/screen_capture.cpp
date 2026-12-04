@@ -1,0 +1,410 @@
+#include "screen_capture.hpp"
+
+#include <windows.h>
+#include <windowsx.h>
+#include <cstring>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include "diag_log.hpp"
+
+namespace ocr_qf {
+
+namespace {
+// 调试开关：由 capture_test 通过环境变量 OCRQF_DBG=1 打开（终端输出）。
+bool dbg() { static bool b = (std::getenv("OCRQF_DBG") != nullptr); return b; }
+void dlog(const std::string& m) {
+    diag::log(m);                       // 始终写文件（定位用）
+    if (dbg()) { fprintf(stderr, "[dbg] %s\n", m.c_str()); fflush(stderr); }  // 终端仅调试时
+}
+
+// ── 一次截图会话的共享状态 ──
+std::vector<unsigned char> g_screenBmp;  // 24 位 DIB 裸像素（自上而下），供裁剪与暗化
+int g_screenW = 0;
+int g_screenH = 0;
+
+RECT g_selRect = {};
+bool g_selValid = false;
+
+// 交互阶段：0 = 按下未移动（等待判定单击/拖拽），1 = 拖拽框选中。
+int g_phase = 0;
+POINT g_dragStart = {0, 0};
+
+// 结束标志：用户完成选择（单击/拖拽/右键/Esc）后置位，让消息循环退出。
+bool g_overlayDone = false;
+
+// 覆盖窗口与它的透明位图资源。
+HWND g_overlay = nullptr;
+HDC g_ovDC = nullptr;
+HBITMAP g_ovBmp = nullptr;
+unsigned int* g_ovBuf = nullptr;   // 32 位 ARGB 像素缓冲
+int g_ovW = 0;
+int g_ovH = 0;
+
+// 暗化系数（0..255）。越小越暗，选区外区域按此系数压暗（Snipaste/Greenshot 的“变暗”效果）。
+constexpr int kDim = 100;  // ≈ 0.39 亮度
+
+// 把屏幕区域（24 位 DIB 像素）编码成 BMP 文件字节。
+std::vector<unsigned char> regionToBmp(int x, int y, int w, int h) {
+    std::vector<unsigned char> bmp;
+    if (w <= 0 || h <= 0) return bmp;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x + w > g_screenW) w = g_screenW - x;
+    if (y + h > g_screenH) h = g_screenH - y;
+    if (w <= 0 || h <= 0) return bmp;
+
+    const int rowBytes = w * 3;
+    const int paddedRow = (rowBytes + 3) & ~3;
+    std::vector<unsigned char> rows((size_t)paddedRow * h);
+    for (int row = 0; row < h; ++row) {
+        const unsigned char* src = g_screenBmp.data() + (size_t)(y + row) * g_screenW * 3 + (size_t)x * 3;
+        std::memcpy(rows.data() + (size_t)row * paddedRow, src, rowBytes);
+    }
+
+    const unsigned int fileSize = 14 + 40 + paddedRow * h;
+    bmp.reserve(fileSize);
+    bmp.push_back('B'); bmp.push_back('M');
+    bmp.push_back(fileSize & 0xFF); bmp.push_back((fileSize >> 8) & 0xFF);
+    bmp.push_back((fileSize >> 16) & 0xFF); bmp.push_back((fileSize >> 24) & 0xFF);
+    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
+    bmp.push_back(14); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
+
+    bmp.push_back(w & 0xFF); bmp.push_back((w >> 8) & 0xFF); bmp.push_back((w >> 16) & 0xFF); bmp.push_back((w >> 24) & 0xFF);
+    bmp.push_back(h & 0xFF); bmp.push_back((h >> 8) & 0xFF); bmp.push_back((h >> 16) & 0xFF); bmp.push_back((h >> 24) & 0xFF);
+    bmp.push_back(1); bmp.push_back(0);
+    bmp.push_back(24); bmp.push_back(0);
+    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
+    bmp.push_back((paddedRow * h) & 0xFF); bmp.push_back(((paddedRow * h) >> 8) & 0xFF);
+    bmp.push_back(((paddedRow * h) >> 16) & 0xFF); bmp.push_back(((paddedRow * h) >> 24) & 0xFF);
+    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
+    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
+    bmp.push_back(255); bmp.push_back(255); bmp.push_back(255); bmp.push_back(0);
+    bmp.insert(bmp.end(), rows.begin(), rows.end());
+    return bmp;
+}
+
+// 抓取整个屏幕为 24 位 DIB 裸像素（自上而下）。
+bool grabScreen(int& w, int& h) {
+    HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+
+    w = GetSystemMetrics(SM_CXSCREEN);
+    h = GetSystemMetrics(SM_CYSCREEN);
+    g_screenW = w;   // 记录真实屏幕尺寸，供 regionToBmp 裁剪时做边界钳制。
+    g_screenH = h;
+
+    HBITMAP bmp = CreateCompatibleBitmap(screen, w, h);
+    if (!bmp) { ReleaseDC(nullptr, screen); return false; }
+    HDC mem = CreateCompatibleDC(screen);
+    if (!mem) { DeleteObject(bmp); ReleaseDC(nullptr, screen); return false; }
+    HBITMAP old = (HBITMAP)SelectObject(mem, bmp);
+
+    BOOL ok = BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY);
+
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;   // 负高度 = 自上而下
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 24;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    std::vector<unsigned char> buf((size_t)w * h * 3);
+    int got = GetDIBits(mem, bmp, 0, h, buf.data(), &bi, 0);
+
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    DeleteObject(bmp);
+    ReleaseDC(nullptr, screen);
+
+    if (!ok || got == 0) return false;
+    g_screenBmp = std::move(buf);
+    return true;
+}
+
+// 单击：取该点下最顶层窗口/元素的边界矩形；桌面则取点周围小块。
+bool pickWindowRect(POINT pt, RECT& out) {
+    HWND hwnd = WindowFromPoint(pt);
+    if (hwnd && hwnd != GetDesktopWindow()) {
+        RECT r;
+        if (GetWindowRect(hwnd, &r)) {
+            int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+            int l = std::max((int)r.left, 0), t = std::max((int)r.top, 0);
+            int rr = std::min((int)r.right, w), b = std::min((int)r.bottom, h);
+            if (rr > l && b > t) { out = {l, t, rr, b}; return true; }
+        }
+    }
+    // 桌面 / 无窗口：取点击点周围 40×40 小块（居中）。
+    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    int l = pt.x - 20, t = pt.y - 20, rr = pt.x + 20, b = pt.y + 20;
+    if (l < 0) l = 0; if (t < 0) t = 0;
+    if (rr > w) rr = w; if (b > h) b = h;
+    out = {l, t, rr, b};
+    return true;
+}
+
+// 把当前 32 位 ARGB 缓冲推给覆盖窗口。
+// 关键：覆盖窗是普通不透明置顶窗（非 WS_EX_LAYERED），用 BitBlt 把暗化位图画到窗口 DC。
+// 原因：WS_EX_LAYERED 分层窗的鼠标命中测试不可靠——即使 topmost+foreground，
+// WindowFromPoint/真实物理点击仍被路由到其后方窗口，导致「点击无效果、无后续」。
+// Greenshot/Snipaste 用的就是普通不透明置顶窗 + GDI 绘制，命中测试稳定。
+void pushOverlay() {
+    if (!g_overlay || !g_ovBuf) return;
+    HDC winDC = GetWindowDC(g_overlay);
+    BitBlt(winDC, 0, 0, g_ovW, g_ovH, g_ovDC, 0, 0, SRCCOPY);
+    ReleaseDC(g_overlay, winDC);
+}
+
+// 重绘覆盖层：整屏铺暗化背景 → 选区内还原原图（bright punch-through）→ 描边。
+// 覆盖层位于 (0,0) 且全屏，故覆盖层像素坐标 == 屏幕坐标。
+void drawOverlay(int x1, int y1, int x2, int y2) {
+    if (!g_ovBuf) return;
+
+    // 1) 整屏铺暗化背景（选区外变暗）。
+    for (int y = 0; y < g_ovH; ++y) {
+        for (int x = 0; x < g_ovW; ++x) {
+            const unsigned char* px = g_screenBmp.data() + (size_t)(y * g_ovW + x) * 3;
+            unsigned int r = (unsigned int)(px[2] * kDim / 255);
+            unsigned int g = (unsigned int)(px[1] * kDim / 255);
+            unsigned int b = (unsigned int)(px[0] * kDim / 255);
+            g_ovBuf[(size_t)y * g_ovW + x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+        }
+    }
+
+    // 2) 选区内还原原图（bright punch-through，所见即所得）。
+    for (int y = y1; y < y2; ++y) {
+        if (y < 0 || y >= g_ovH) continue;
+        for (int x = x1; x < x2; ++x) {
+            if (x < 0 || x >= g_ovW) continue;
+            const unsigned char* px = g_screenBmp.data() + (size_t)(y * g_ovW + x) * 3;
+            g_ovBuf[(size_t)y * g_ovW + x] = 0xFF000000u | (px[0] << 16) | (px[1] << 8) | px[2];
+        }
+    }
+
+    // 3) 描边（2px，亮蓝）。
+    const unsigned int border = 0xFF0000FF;
+    auto line = [&](int ax, int ay, int bx, int by) {
+        for (int d = 0; d <= std::abs(bx - ax); ++d) {
+            int px = ax + (bx > ax ? d : -d);
+            int py = ay;
+            if (px >= 0 && px < g_ovW && py >= 0 && py < g_ovH) {
+                g_ovBuf[(size_t)py * g_ovW + px] = border;
+                g_ovBuf[(size_t)std::min(py + 1, g_ovH - 1) * g_ovW + px] = border;
+            }
+        }
+        for (int d = 0; d <= std::abs(by - ay); ++d) {
+            int px = ax;
+            int py = ay + (by > ay ? d : -d);
+            if (px >= 0 && px < g_ovW && py >= 0 && py < g_ovH) {
+                g_ovBuf[(size_t)py * g_ovW + px] = border;
+                g_ovBuf[(size_t)py * g_ovW + std::min(px + 1, g_ovW - 1)] = border;
+            }
+        }
+    };
+    line(x1, y1, x2, y1);
+    line(x1, y1, x1, y2);
+    line(x2, y1, x2, y2);
+    line(x1, y2, x2, y2);
+
+    pushOverlay();
+}
+
+LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_LBUTTONDOWN: {
+            // 覆盖层位于 (0,0) 全屏，客户坐标 == 屏幕坐标。
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            g_phase = 0;
+            g_dragStart = pt;
+            SetCapture(hwnd);
+            dlog("WM_LBUTTONDOWN received");
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            if (g_phase == 0) {
+                int dx = pt.x - g_dragStart.x;
+                int dy = pt.y - g_dragStart.y;
+                if (std::abs(dx) > 8 || std::abs(dy) > 8) g_phase = 1;  // 超过阈值 → 拖拽框选
+            }
+            if (g_phase == 1) {
+                int x1 = std::min(g_dragStart.x, pt.x);
+                int y1 = std::min(g_dragStart.y, pt.y);
+                int x2 = std::max(g_dragStart.x, pt.x);
+                int y2 = std::max(g_dragStart.y, pt.y);
+                if (x2 - x1 > 4 && y2 - y1 > 4) {
+                    g_selRect = {x1, y1, x2, y2};
+                    g_selValid = true;
+                    drawOverlay(x1, y1, x2, y2);
+                }
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            ReleaseCapture();
+            dlog("WM_LBUTTONUP received, g_phase=" + std::to_string(g_phase));
+            if (g_phase == 0) {
+                // 单击：临时隐藏覆盖层，取该点下真实窗口/元素矩形。
+                POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                ShowWindow(hwnd, SW_HIDE);
+                RECT r;
+                if (pickWindowRect(pt, r)) {
+                    g_selRect = r;
+                    g_selValid = true;
+                    drawOverlay(r.left, r.top, r.right, r.bottom);
+                }
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            g_overlayDone = true;   // 结束选择（单击 / 拖拽框选都走这里）。
+            return 0;
+        }
+        case WM_RBUTTONDOWN:
+            g_overlayDone = true;
+            return 0;
+        case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE) g_overlayDone = true;
+            return 0;
+        default:
+            return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+}
+
+} // namespace
+
+// 必须在独立线程上调用：覆盖窗口由调用线程创建，并由该线程自己的消息循环泵送。
+// 这与 Greenshot / Snipaste 的线程模型一致（覆盖窗口 + 专属 GetMessage 阻塞循环）。
+std::vector<unsigned char> captureScreenRegion() {
+    g_selValid = false;
+    g_phase = 0;
+    g_overlayDone = false;
+
+    const int w = GetSystemMetrics(SM_CXSCREEN);
+    const int h = GetSystemMetrics(SM_CYSCREEN);
+    dlog("captureScreenRegion entry on tid=" + std::to_string((int)GetCurrentThreadId())
+         + " screen=" + std::to_string(w) + "x" + std::to_string(h));
+
+    // 1) 先抓桌面（覆盖窗口尚未创建，不会拍到自身）。
+    int gw = 0, gh = 0;
+    if (!grabScreen(gw, gh)) { dlog("grabScreen FAILED"); return {}; }
+    dlog("grabScreen ok, got " + std::to_string(gw * gh * 3) + " bytes");
+
+    // 2) 准备覆盖位图（32 位 ARGB）。
+    g_ovW = w; g_ovH = h;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    void** ppvBits = &bits;
+    g_ovBmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, ppvBits, nullptr, 0);
+    if (!g_ovBmp) return {};
+    g_ovDC = CreateCompatibleDC(nullptr);
+    if (!g_ovDC) { DeleteObject(g_ovBmp); return {}; }
+    HBITMAP old = (HBITMAP)SelectObject(g_ovDC, g_ovBmp);
+    g_ovBuf = static_cast<unsigned int*>(bits);
+
+    // 3) 创建顶层覆盖窗口（置顶 + 工具窗，普通不透明窗）。
+    // 不用 WS_EX_LAYERED：分层窗命中测试不可靠（真实点击被路由到后方窗口）。
+    WNDCLASSEX wc = {};
+    wc.cbSize = sizeof(WNDCLASSEX);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = overlayProc;
+    wc.hInstance = GetModuleHandle(nullptr);
+    wc.hCursor = LoadCursor(nullptr, IDC_CROSS);
+    wc.lpszClassName = "OCRQfCaptureOverlay";
+    RegisterClassEx(&wc);
+
+    g_overlay = CreateWindowEx(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        wc.lpszClassName, "截图选择",
+        WS_POPUP, 0, 0, w, h,
+        nullptr, nullptr, wc.hInstance, nullptr);
+    if (!g_overlay) {
+        SelectObject(g_ovDC, old);
+        DeleteDC(g_ovDC); DeleteObject(g_ovBmp);
+        g_ovDC = nullptr; g_ovBmp = nullptr; g_ovBuf = nullptr;
+        return {};
+    }
+
+    // 4) 首次绘制：整屏铺暗化背景 → 显示，让覆盖层立即可见（屏幕变暗）。
+    drawOverlay(0, 0, 0, 0);
+    ShowWindow(g_overlay, SW_SHOW);
+
+    // 关键：覆盖窗必须在物理点击时被命中测试选中（最顶层 + 已激活）。
+    // worker 线程创建窗口时 SetForegroundWindow 常被「前景锁」拒绝（返回 FALSE），
+    // 导致覆盖窗虽 topmost 但未激活 → 真实点击被路由到其它窗口（PostMessage 不受影响）。
+    // 做法：AllowSetForegroundWindow 解除前景锁 + 强制 HWND_TOPMOST 提升 Z 序 + 再设前景。
+    AllowSetForegroundWindow(0);
+    BOOL fg = SetForegroundWindow(g_overlay);
+    SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+    SetForegroundWindow(g_overlay);
+
+    // 诊断：物理点击走命中测试（取点下最顶层窗口）。若这里解析出的不是覆盖窗，
+    // 说明真实点击不会路由到覆盖窗（PostMessage 不受影响，故自测仍 PASS）。
+    POINT midPt = {w / 2, h / 2};
+    HWND hit = WindowFromPoint(midPt);
+    HWND fgWin = GetForegroundWindow();
+    char clsOv[256] = {}, clsHit[256] = {}, clsFg[256] = {};
+    GetClassNameA(g_overlay, clsOv, 256);
+    if (hit) GetClassNameA(hit, clsHit, 256);
+    if (fgWin) GetClassNameA(fgWin, clsFg, 256);
+    const LONG ovStyle = GetWindowLong(g_overlay, GWL_EXSTYLE);
+    RECT ovR = {};
+    GetWindowRect(g_overlay, &ovR);
+    int vxs = GetSystemMetrics(SM_XVIRTUALSCREEN), vys = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vsw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vsh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    dlog("overlay shown, SetForegroundWindow(first)=" + std::to_string(fg)
+         + " overlay=" + std::to_string((int)g_overlay) + " cls=" + clsOv
+         + " topmost=" + std::to_string((ovStyle & WS_EX_TOPMOST) ? 1 : 0)
+         + " GetWindowRect=(" + std::to_string(ovR.left) + "," + std::to_string(ovR.top)
+         + "," + std::to_string(ovR.right) + "," + std::to_string(ovR.bottom) + ")"
+         + " virtualScreen=(" + std::to_string(vxs) + "," + std::to_string(vys)
+         + "," + std::to_string(vsw) + "," + std::to_string(vsh) + ")"
+         + " WindowFromPoint(center)=" + std::to_string((int)hit) + " cls=" + clsHit
+         + " GetForegroundWindow=" + std::to_string((int)fgWin) + " cls=" + clsFg
+         + (hit == g_overlay ? " [hit==overlay ✓]" : " [hit!=overlay ✗ 物理点击不会到达覆盖窗]"));
+
+    // 5) 专属阻塞消息循环：GetMessage 等待消息，直到用户完成选择。
+    // 可选超时（OCRQF_CAPTURE_TIMEOUT 秒，0=无超时）：用于自测/防挂死。
+    const int timeoutSec = [&] {
+        const char* e = std::getenv("OCRQF_CAPTURE_TIMEOUT");
+        if (!e) return 0;
+        int v = std::atoi(e);
+        return v > 0 ? v : 0;
+    }();
+    const DWORD startTick = GetTickCount();
+    MSG m;
+    int loopIters = 0;
+    while (!g_overlayDone && GetMessage(&m, nullptr, 0, 0)) {
+        if (dbg() && loopIters++ < 20) dlog("msg=" + std::to_string((int)m.message) + " hwnd=" + std::to_string((int)m.hwnd));
+        TranslateMessage(&m);
+        DispatchMessage(&m);
+        if (timeoutSec > 0 && (GetTickCount() - startTick) >= (DWORD)(timeoutSec * 1000)) {
+            dlog("overlay timeout (" + std::to_string(timeoutSec) + "s) -> abort");
+            g_overlayDone = true;
+        }
+    }
+    dlog("message loop exited, g_overlayDone=" + std::to_string((int)g_overlayDone) + " iters=" + std::to_string(loopIters));
+
+    // 6) 销毁覆盖窗口与资源。
+    DestroyWindow(g_overlay);
+    g_overlay = nullptr;
+    SelectObject(g_ovDC, old);
+    DeleteDC(g_ovDC);
+    DeleteObject(g_ovBmp);
+    g_ovDC = nullptr; g_ovBmp = nullptr; g_ovBuf = nullptr;
+
+    dlog("final: g_selValid=" + std::to_string((int)g_selValid)
+         + " selRect=(" + std::to_string(g_selRect.left) + "," + std::to_string(g_selRect.top)
+         + "," + std::to_string(g_selRect.right) + "," + std::to_string(g_selRect.bottom) + ")");
+    if (!g_selValid) return {};
+    return regionToBmp(g_selRect.left, g_selRect.top,
+                       g_selRect.right - g_selRect.left, g_selRect.bottom - g_selRect.top);
+}
+
+} // namespace ocr_qf

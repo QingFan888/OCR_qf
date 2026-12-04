@@ -3,6 +3,8 @@
 #include "core/ocr_engine.hpp"
 #include "core/translator.hpp"
 #include "core/types.hpp"
+#include "screen_capture.hpp"
+#include "diag_log.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -119,6 +121,55 @@ void startRefreshThread() {
     }).detach();
 }
 
+// ── 自测：复现「真实 App（GLFW 主窗口活跃）+ 独立线程覆盖窗」的截图路径 ──
+// 由环境变量 OCRQF_SELFTEST=1 触发（App 首次 compose 时启动）。
+// 与 capture_test 的差异：主线程正在跑 GLFW 消息泵，覆盖窗在独立线程创建。
+// 用 PostMessage 注入单击（沙箱安全，不移动真实鼠标），验证活跃 GLFW 环境是否破坏覆盖窗。
+void runSelfTest() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    if (std::getenv("OCRQF_SELFTEST") == nullptr) return;
+
+    diag::log("SELFTEST: start (main thread tid=" + std::to_string((int)GetCurrentThreadId()) + ", GLFW window active)");
+
+    std::thread([mainTid = GetCurrentThreadId()] {
+        diag::log("SELFTEST: worker thread tid=" + std::to_string((int)GetCurrentThreadId()) + " (main=" + std::to_string((int)mainTid) + ")");
+
+        // 注入线程：等覆盖窗出现，再 PostMessage 模拟单击（中心点）。
+        std::thread injector([] {
+            HWND target = nullptr;
+            for (int i = 0; i < 400; ++i) {
+                target = FindWindow(nullptr, "截图选择");
+                if (target) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            if (!target) { diag::log("SELFTEST: overlay NOT found (timeout)"); return; }
+            diag::log("SELFTEST: overlay found hwnd=" + std::to_string((int)target));
+            Sleep(400);
+            int x = GetSystemMetrics(SM_CXSCREEN) / 2;
+            int y = GetSystemMetrics(SM_CYSCREEN) / 2;
+            PostMessage(target, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+            Sleep(50);
+            PostMessage(target, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+            diag::log("SELFTEST: posted LBUTTONDOWN/UP at (" + std::to_string(x) + "," + std::to_string(y) + ")");
+        });
+
+        auto shot = ocr_qf::captureScreenRegion();
+        diag::log("SELFTEST: captureScreenRegion returned size=" + std::to_string(shot.size()));
+        if (!shot.empty()) {
+            diag::log("SELFTEST: PASS - 覆盖窗在活跃 GLFW 环境下正常完成选择");
+        } else {
+            diag::log("SELFTEST: FAIL - 覆盖窗在活跃 GLFW 环境下未能完成选择（复现真实失败）");
+        }
+        injector.join();
+        // 自测结束：关闭 App，使进程退出（便于无头运行读取日志）。
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        diag::log("SELFTEST: calling app::shutdown() to exit");
+        app::shutdown();
+    }).detach();
+}
+
 // ---- 剪贴板 / 截图辅助 ----
 
 std::vector<unsigned char> clipBmp() {
@@ -149,15 +200,6 @@ std::vector<unsigned char> clipBmp() {
     return bmp;
 }
 
-std::vector<unsigned char> waitClipBmp(DWORD timeoutMs) {
-    const DWORD t0 = GetTickCount();
-    for (;;) {
-        std::vector<unsigned char> bmp = clipBmp();
-        if (!bmp.empty()) return bmp;
-        if (GetTickCount() - t0 > timeoutMs) return {};
-        Sleep(200);
-    }
-}
 
 std::string clipText() {
     if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return {};
@@ -226,22 +268,15 @@ std::string fmtConfidence(const AppState& st) {
     return buf;
 }
 
-// 调用系统截图快捷键 Win+Shift+S，用户框选后图片进入剪贴板。
-void sendScreenshotHotkey() {
-    keybd_event(VK_LWIN, 0, 0, 0);
-    keybd_event(VK_SHIFT, 0, 0, 0);
-    keybd_event('S', 0, 0, 0);
-    keybd_event('S', 0, KEYEVENTF_KEYUP, 0);
-    keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
-    keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
-}
-
-void doWork(AppState& st) {
+// doWork 在后台线程执行 OCR/翻译。
+// 截图（模态覆盖窗口）已在 UI 主线程完成，结果通过 shot 传入，避免跨线程创建 Win32 窗口。
+void doWork(AppState& st, std::vector<unsigned char> shot) {
     // 把「忙碌标志复位 + 刷新界面」收口，避免任何提前返回把按钮永久锁死。
-    auto finish = [&]() {
+        auto finish = [&]() {
         g_busy.store(false, std::memory_order_relaxed);
         st.busy = false;
         app::requestUpdate();
+        diag::log("doWork finish: status=\"" + st.status + "\" originalText len=" + std::to_string(st.originalText.size()));
     };
 
     st.busy = true;
@@ -262,14 +297,14 @@ void doWork(AppState& st) {
         std::vector<unsigned char> img;
         std::string txt;
 
+        diag::log("doWork start, inputSource=" + std::to_string(st.inputSource) + ", shot size=" + std::to_string(shot.size()));
         switch (st.inputSource) {
             case 0: {
-                st.status = "已发送截图快捷键，请在 15 秒内完成框选...";
-                app::requestUpdate();
-                sendScreenshotHotkey();
-                img = waitClipBmp(15000);
+                // 截图已由 worker 线程完成并通过 shot 传入；这里直接使用。
+                img = std::move(shot);
                 if (img.empty()) {
-                    st.status = "错误：未检测到截图，或剪贴板中无图片";
+                    diag::log("doWork: shot EMPTY -> 截图被取消/未选中区域");
+                    st.status = "错误：截图被取消或未选中区域";
                     finish();
                     return;
                 }
@@ -311,6 +346,7 @@ void doWork(AppState& st) {
             const bool sameEngine = (g_engine != nullptr) && (g_engineIdx == idx)
                                     && (g_engineModel == modelPath) && (g_enginePython == pythonPath);
 
+            diag::log("doWork: sameEngine=" + std::to_string(sameEngine ? 1 : 0) + " engineIdx=" + std::to_string(idx));
             if (!sameEngine) {
                 // 引擎类型/模型/解释器变化：先关闭旧引擎（计时），再创建并启动新引擎
                 if (g_engine) {
@@ -337,6 +373,7 @@ void doWork(AppState& st) {
 
             const auto tOcr = std::chrono::steady_clock::now();
             ocr_qf::OcrResult r = g_engine->recognize(img);
+            diag::log("doWork: recognize done, ok=" + std::to_string(r.ok ? 1 : 0) + " error=\"" + r.error + "\" blocks=" + std::to_string(r.blocks.size()));
             const auto tOcrEnd = std::chrono::steady_clock::now();
             st.ocrMs = std::chrono::duration<double, std::milli>(tOcrEnd - tOcr).count();
             // 识别完成后不 stop，引擎常驻供下次复用（第二次起引擎启动≈0）。
@@ -412,6 +449,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
         loadConfig(st);
         g_configLoaded = true;
         startRefreshThread();
+        if (std::getenv("OCRQF_SELFTEST") != nullptr) runSelfTest();  // 自测：复现真实 App 环境下的截图路径
     }
 
     const auto th = components::theme::dark();
@@ -592,26 +630,36 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
 
                         // ── 卡片 2：执行 ──
                         addCard("card_run", "执行", [&]() {
-                            auto btnShot = components::button(ui2, "btn_shot");
-                            btnShot.icon(0xF08E).text("① 截图到剪贴板（Win+Shift+S）")
-                                   .size(inW, 40.0f).fontSize(font(15.0f)).theme(th, false);
-                            btnShot.onClick([&st]() {
-                                sendScreenshotHotkey();
-                                st.status = "已发送截图快捷键，框选后点「开始识别并翻译」";
-                                app::requestUpdate();
-                            });
-                            btnShot.build();
-
                             auto btnStart = components::button(ui2, "btn_start");
-                            btnStart.icon(0xF061).text("② 开始识别并翻译")
+                            btnStart.icon(0xF061).text("开始识别并翻译")
                                     .size(inW, 48.0f).fontSize(font(16.0f)).theme(th, true);
                             btnStart.onClick([&st]() {
                                 if (g_busy.exchange(true, std::memory_order_relaxed)) return;
-                                std::thread([](AppState* s) { doWork(*s); }, &st).detach();
+
+                                st.status = "正在准备截图...";
+                                app::requestUpdate();
+                                diag::log("btn_start clicked, inputSource=" + std::to_string(st.inputSource));
+
+                                // 关键：覆盖窗口必须在「独立线程 + 专属阻塞消息循环」里创建与泵送，
+                                // 不能在 EUI-NEO（GLFW）的主线程 onClick 内嵌套跑消息循环，
+                                // 否则会与主窗口的消息泵互相干扰，表现为「无效果、无后续」。
+                                // 与 Greenshot/Snipaste 的线程模型一致：独立线程创建覆盖窗，
+                                // GetMessage 阻塞到用户完成选择，随后在同一线程上跑 OCR/翻译。
+                                std::thread([s = &st]() {
+                                    std::vector<unsigned char> shot;
+                                    if (s->inputSource == 0) {
+                                        s->status = "请在屏幕上左键单击（取窗口/元素）或长按拖拽框选...";
+                                        app::requestUpdate();
+                                        diag::log("worker thread: calling captureScreenRegion");
+                                        shot = ocr_qf::captureScreenRegion();
+                                        diag::log("worker thread: captureScreenRegion returned, shot size=" + std::to_string(shot.size()));
+                                    }
+                                    doWork(*s, shot);
+                                }).detach();
                             });
                             btnStart.build();
 
-                            hint("hint_rec", "提示：截图模式会发送 Win+Shift+S；框选完成后再点开始按钮。");
+                            hint("hint_rec", "截图模式：点开始后弹出全屏选择层，左键单击取窗口/元素，左键长按拖拽框选，Esc/右键取消。");
                         });
 
                         // ── 卡片 3：结果 ──
