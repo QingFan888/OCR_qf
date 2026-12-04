@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,9 +28,11 @@ struct AppState {
     std::vector<ocr_qf::OcrBlock> blocks;
     ocr_qf::AppConfig cfg;
     // 上一次运行的耗时与可信度（毫秒 / [0,1]）
-    double ocrMs = 0.0;
-    double translateMs = 0.0;
-    double totalMs = 0.0;
+    double engineStartMs = 0.0;  // 引擎启动（首次含模型加载，常驻后≈0）
+    double ocrMs = 0.0;          // OCR 识别
+    double engineStopMs = 0.0;   // 引擎关闭（常驻后通常为 0，仅切换引擎时出现）
+    double translateMs = 0.0;    // 翻译
+    double totalMs = 0.0;        // 拿到输入后的总耗时
     double confidence = 0.0;   // 块置信度均值
     bool hasConfidence = false; // 文字输入源无块，无可信度
 };
@@ -44,6 +47,14 @@ const char* kAiProviderNames[] = {"OpenAiCompatible", "Doubao", "Kimi", "Zhipu",
 std::atomic<bool> g_busy{false};
 bool g_configLoaded = false;
 bool g_refreshStarted = false;
+
+// ── 常驻 OCR 引擎 ──
+// 引擎类型 + 模型路径 + venv 一致时复用同一进程，避免每次识别都重新
+// 拉起 Python worker 并加载 PP-OCR 模型（秒级开销）。仅当配置变化时重建。
+std::unique_ptr<ocr_qf::IOcrEngine> g_engine;
+int g_engineIdx = -1;          // 当前常驻引擎类型索引（-1 表示尚未创建）
+std::string g_engineModel;      // 当前常驻引擎的模型路径
+std::string g_enginePython;     // 当前常驻引擎的 Python 解释器路径
 
 std::string exeDir() {
     char buf[MAX_PATH] = {};
@@ -237,15 +248,15 @@ void doWork(AppState& st) {
     st.originalText.clear();
     st.translatedText.clear();
     st.blocks.clear();
+    st.engineStartMs = 0.0;
     st.ocrMs = 0.0;
+    st.engineStopMs = 0.0;
     st.translateMs = 0.0;
     st.totalMs = 0.0;
     st.confidence = 0.0;
     st.hasConfidence = false;
     st.status = "处理中...";
     app::requestUpdate();
-
-    const auto tStart = std::chrono::steady_clock::now();
 
     try {
         std::vector<unsigned char> img;
@@ -286,18 +297,49 @@ void doWork(AppState& st) {
                 break;
         }
 
+        // 计时起点：拿到输入（截图/剪贴板文字）之后才开始算，
+        // 不把「用户框选截图」的等待时间计入总耗时。
+        const auto tStart = std::chrono::steady_clock::now();
+
         if (!img.empty()) {
-            auto engine = createOcrEngine(st.cfg);
-            if (!engine->start(st.cfg)) {
-                st.status = "错误：OCR 引擎启动失败 (" + engine->name() + ")";
-                finish();
-                return;
+            // ── 常驻引擎：复用同一 worker 进程，省掉每次的模型加载与进程等待 ──
+            const int idx = static_cast<int>(st.cfg.engine);
+            const std::string modelPath =
+                (idx == static_cast<int>(ocr_qf::EngineType::Tiny)) ? st.cfg.tiny_model_dir
+                                                                     : st.cfg.paddle_model_dir;
+            const std::string pythonPath = st.cfg.venv_python;
+            const bool sameEngine = (g_engine != nullptr) && (g_engineIdx == idx)
+                                    && (g_engineModel == modelPath) && (g_enginePython == pythonPath);
+
+            if (!sameEngine) {
+                // 引擎类型/模型/解释器变化：先关闭旧引擎（计时），再创建并启动新引擎
+                if (g_engine) {
+                    const auto tStop0 = std::chrono::steady_clock::now();
+                    g_engine->stop();
+                    st.engineStopMs += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tStop0).count();
+                }
+                g_engine = ocr_qf::createOcrEngine(st.cfg);
+                const auto tStart = std::chrono::steady_clock::now();
+                if (!g_engine->start(st.cfg)) {
+                    st.status = "错误：OCR 引擎启动失败 (" + g_engine->name() + ")";
+                    g_engine.reset();
+                    g_engineIdx = -1;
+                    finish();
+                    return;
+                }
+                st.engineStartMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tStart).count();
+                g_engineIdx = idx;
+                g_engineModel = modelPath;
+                g_enginePython = pythonPath;
             }
+
             const auto tOcr = std::chrono::steady_clock::now();
-            ocr_qf::OcrResult r = engine->recognize(img);
+            ocr_qf::OcrResult r = g_engine->recognize(img);
             const auto tOcrEnd = std::chrono::steady_clock::now();
             st.ocrMs = std::chrono::duration<double, std::milli>(tOcrEnd - tOcr).count();
-            engine->stop();
+            // 识别完成后不 stop，引擎常驻供下次复用（第二次起引擎启动≈0）。
             if (!r.ok) {
                 st.status = "OCR 失败: " + r.error;
                 finish();
@@ -610,11 +652,11 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                         // ── 卡片 4：性能指标（2×2 磁贴）──
                         addCard("card_metrics", "性能指标", [&]() {
                             const float gap = 10.0f;
-                            const float half = (inW - gap) * 0.5f;
+                            const float third = (inW - 2.0f * gap) / 3.0f;
                             auto tile = [&](const std::string& id, const char* label,
                                             const std::string& value, bool emphasize) {
                                 auto t = ui2.stack(id)
-                                    .width(half).height(52.0f);
+                                    .width(third).height(52.0f);
                                 t.content([&] {
                                     ui2.rect(id + ".bg")
                                        .size(core::SizeValue::fill(), core::SizeValue::fill())
@@ -638,14 +680,19 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             };
                             ui2.row("mgrid").width(inW).gap(gap).alignItems(core::Align::CENTER)
                                .content([&] {
-                                ui2.column("mcol_l").width(half).gap(gap)
+                                ui2.column("mcol_1").width(third).gap(gap)
                                    .alignItems(core::Align::CENTER).content([&] {
-                                        tile("m_ocr", "OCR 耗时", fmtMs(st.ocrMs), false);
+                                        tile("m_start", "引擎启动", fmtMs(st.engineStartMs), false);
                                         tile("m_conf", "可信度", fmtConfidence(st), false);
                                     });
-                                ui2.column("mcol_r").width(half).gap(gap)
+                                ui2.column("mcol_2").width(third).gap(gap)
                                    .alignItems(core::Align::CENTER).content([&] {
+                                        tile("m_ocr", "OCR 耗时", fmtMs(st.ocrMs), false);
                                         tile("m_trans", "翻译耗时", fmtMs(st.translateMs), false);
+                                    });
+                                ui2.column("mcol_3").width(third).gap(gap)
+                                   .alignItems(core::Align::CENTER).content([&] {
+                                        tile("m_stop", "引擎关闭", fmtMs(st.engineStopMs), false);
                                         tile("m_total", "总耗时", fmtMs(st.totalMs), true);
                                     });
                             });
