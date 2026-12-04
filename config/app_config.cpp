@@ -101,6 +101,8 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.source_lang = val;
         } else if (key == "translate.target_lang") {
             cfg.target_lang = val;
+        } else if (key == "ui.font_size") {
+            try { cfg.font_size = std::stof(val); } catch (...) {}
         } else if (key == "paths.venv_python") {
             cfg.venv_python = val;
         } else if (key == "paths.tiny_worker") {
@@ -146,6 +148,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "translate.backend=" << translateBackendToStr(cfg.translate_backend) << "\n";
     fout << "translate.source_lang=" << cfg.source_lang << "\n";
     fout << "translate.target_lang=" << cfg.target_lang << "\n";
+    fout << "ui.font_size=" << cfg.font_size << "\n";
     fout << "paths.venv_python=" << cfg.venv_python << "\n";
     fout << "paths.tiny_worker=" << cfg.tiny_worker << "\n";
     fout << "paths.tiny_model_dir=" << cfg.tiny_model_dir << "\n";

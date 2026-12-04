@@ -13,6 +13,8 @@ struct AppConfig {
     TranslateBackend translate_backend = TranslateBackend::MyMemory;
     std::string source_lang = "auto";
     std::string target_lang = "zh-CN";
+    // 结果文本字号（逻辑像素），可在「设置」页用滑块调整，自动保存到 config.ini
+    float font_size = 13.0f;
     std::string venv_python, tiny_worker, tiny_model_dir;
     std::string paddle_exe, paddle_model_dir;
     std::string mymemory_email, online_api_url, online_api_key;
