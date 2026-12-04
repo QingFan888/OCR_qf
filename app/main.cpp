@@ -587,6 +587,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             col.content([&] {
                                 ui2.text(std::string(id) + ".title")
                                     .text(title).fontSize(font(14.0f)).fontWeight(700)
+                                    .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
                                     .color(th.primary)
                                     .horizontalAlign(core::HorizontalAlign::Left).build();
                                 auto bodyCol = ui2.column(std::string(id) + ".body")
@@ -601,11 +602,13 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
 
                     auto hint = [&](const char* id, const char* text) {
                         ui2.text(id).text(text).fontSize(font(12.0f))
+                           .width(core::SizeValue::fill()).wrap(true)
                            .color(components::theme::withOpacity(th.text, 0.62f)).build();
                     };
                     auto addInput = [&](const char* id, const char* label, std::string& field) {
                         ui2.text(std::string(id) + ".label")
                             .text(label).fontSize(font(12.0f))
+                            .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
                             .color(components::theme::withOpacity(th.text, 0.72f))
                             .horizontalAlign(core::HorizontalAlign::Left).build();
                         auto in = components::input(ui2, id);
@@ -738,10 +741,12 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                        .content([&] {
                                         ui2.text(id + ".label")
                                            .text(label).fontSize(font(11.0f))
+                                           .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
                                            .color(components::theme::withOpacity(th.text, 0.72f))
                                            .horizontalAlign(core::HorizontalAlign::Center).build();
                                         ui2.text(id + ".value")
                                            .text(value).fontSize(font(15.0f)).fontWeight(700)
+                                           .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
                                            .color(emphasize ? th.text : th.primary)
                                            .horizontalAlign(core::HorizontalAlign::Center).build();
                                     });
@@ -776,6 +781,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             std::snprintf(fsLabel, sizeof(fsLabel), "当前字号：%g px（应用于全界面文本）",
                                           st.cfg.font_size);
                             ui2.text("fontsize_label").text(fsLabel).fontSize(font(12.0f))
+                               .width(core::SizeValue::fill()).wrap(true)
                                .color(components::theme::withOpacity(th.text, 0.72f))
                                .horizontalAlign(core::HorizontalAlign::Left).build();
                             auto fsSlider = components::slider(ui2, "slider_fontsize");
