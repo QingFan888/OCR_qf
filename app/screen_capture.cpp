@@ -30,6 +30,23 @@ bool g_selValid = false;
 int g_phase = 0;
 POINT g_dragStart = {0, 0};
 
+// 关键防串扰：覆盖窗刚出现时，「触发本截图的那次按钮点击」的鼠标事件可能仍被
+// 路由到覆盖窗（鼠标正压在它上）。若不拦截，会立即置 g_dragStart 并在微小移动时
+// 误画选框（用户报告：点按钮后自动在鼠标处拉框）。
+//
+// 覆盖窗出现后，按钮那次物理点击可能表现为三种残留形态：
+//   (a) 残留按下（down）
+//   (b) 残留按下+释放（down+up）
+//   (c) 无残留（点击已在覆盖窗出现前完成）
+// 统一用两道防护：
+//   1) 时间门：覆盖窗显示后的前 kLeakGateMs 内到达的 WM_LBUTTONDOWN 一律忽略
+//      （这些必然来自触发点击；用户不可能在几百毫秒内开始真正框选）。
+//   2) 孤儿释放：WM_LBUTTONUP 若没有对应的「被接受的按下」，视为残留释放，忽略，
+//      且不结束选择（避免被残留 up 误当作「单击取窗口」而提前结束）。
+bool g_pressActive = false;   // 是否有「被接受的」按下正在进行
+DWORD g_ovShownTick = 0;       // 覆盖窗 ShowWindow 时刻，用于时间门
+constexpr unsigned int kLeakGateMs = 300;
+
 // 结束标志：用户完成选择（单击/拖拽/右键/Esc）后置位，让消息循环退出。
 bool g_overlayDone = false;
 
@@ -162,23 +179,27 @@ void drawOverlay(int x1, int y1, int x2, int y2) {
     if (!g_ovBuf) return;
 
     // 1) 整屏铺暗化背景（选区外变暗）。
+    // 注意：32 位 BI_RGB DIB 的 DWORD 布局为 [7:0]=B, [15:8]=G, [23:16]=R。
+    // 24 位源像素内存序为 B,G,R（px[0]=B, px[1]=G, px[2]=R）。
+    // 暗化只是对每个通道乘以 kDim/255（等比降低亮度），不改变色彩比例。
     for (int y = 0; y < g_ovH; ++y) {
         for (int x = 0; x < g_ovW; ++x) {
             const unsigned char* px = g_screenBmp.data() + (size_t)(y * g_ovW + x) * 3;
-            unsigned int r = (unsigned int)(px[2] * kDim / 255);
-            unsigned int g = (unsigned int)(px[1] * kDim / 255);
-            unsigned int b = (unsigned int)(px[0] * kDim / 255);
-            g_ovBuf[(size_t)y * g_ovW + x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+            unsigned int r = (unsigned int)(px[2] * kDim / 255);  // R
+            unsigned int g = (unsigned int)(px[1] * kDim / 255);  // G
+            unsigned int b = (unsigned int)(px[0] * kDim / 255);  // B
+            g_ovBuf[(size_t)y * g_ovW + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
         }
     }
 
     // 2) 选区内还原原图（bright punch-through，所见即所得）。
+    // 同样按 B,G,R 通道正确填入 DWORD 的 [7:0]/[15:8]/[23:16]。
     for (int y = y1; y < y2; ++y) {
         if (y < 0 || y >= g_ovH) continue;
         for (int x = x1; x < x2; ++x) {
             if (x < 0 || x >= g_ovW) continue;
             const unsigned char* px = g_screenBmp.data() + (size_t)(y * g_ovW + x) * 3;
-            g_ovBuf[(size_t)y * g_ovW + x] = 0xFF000000u | (px[0] << 16) | (px[1] << 8) | px[2];
+            g_ovBuf[(size_t)y * g_ovW + x] = 0xFF000000u | (px[2] << 16) | (px[1] << 8) | px[0];
         }
     }
 
@@ -215,20 +236,30 @@ LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_LBUTTONDOWN: {
             // 覆盖层位于 (0,0) 全屏，客户坐标 == 屏幕坐标。
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+
+            // 防串扰（时间门）：覆盖窗刚显示后，触发本截图的按钮点击残留的「按下」
+            // 可能仍被路由到覆盖窗。忽略这些早期按下，避免在按钮坐标处误画选框。
+            const DWORD el = GetTickCount() - g_ovShownTick;
+            if (el < kLeakGateMs) {
+                dlog("WM_LBUTTONDOWN ignored (leak gate, t=" + std::to_string(el) + "ms)");
+                return 0;
+            }
             g_phase = 0;
             g_dragStart = pt;
+            g_pressActive = true;
             SetCapture(hwnd);
-            dlog("WM_LBUTTONDOWN received");
+            dlog("WM_LBUTTONDOWN accepted (fresh press, t=" + std::to_string(el) + "ms)");
             return 0;
         }
         case WM_MOUSEMOVE: {
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-            if (g_phase == 0) {
+            // 仅当「被接受的」按下正在进行时，才判定/绘制选框。
+            if (g_pressActive && g_phase == 0) {
                 int dx = pt.x - g_dragStart.x;
                 int dy = pt.y - g_dragStart.y;
                 if (std::abs(dx) > 8 || std::abs(dy) > 8) g_phase = 1;  // 超过阈值 → 拖拽框选
             }
-            if (g_phase == 1) {
+            if (g_pressActive && g_phase == 1) {
                 int x1 = std::min(g_dragStart.x, pt.x);
                 int y1 = std::min(g_dragStart.y, pt.y);
                 int x2 = std::max(g_dragStart.x, pt.x);
@@ -242,8 +273,17 @@ LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
         case WM_LBUTTONUP: {
+            // 情况 A：孤儿释放——没有对应的「被接受的按下」（触发按钮点击的残留 up）。
+            //   → 忽略，且【不】结束选择：否则残留 up 会被误当作「单击取窗口」而提前退出。
+            if (!g_pressActive) {
+                dlog("WM_LBUTTONUP ignored (orphan release, no active press)");
+                ReleaseCapture();
+                return 0;
+            }
+            // 情况 B：一次「被接受的」按下结束（单击取窗口 / 拖拽框选）。
             ReleaseCapture();
-            dlog("WM_LBUTTONUP received, g_phase=" + std::to_string(g_phase));
+            dlog("WM_LBUTTONUP (accepted press), g_phase=" + std::to_string(g_phase));
+            g_pressActive = false;
             if (g_phase == 0) {
                 // 单击：临时隐藏覆盖层，取该点下真实窗口/元素矩形。
                 POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -259,6 +299,17 @@ LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             g_overlayDone = true;   // 结束选择（单击 / 拖拽框选都走这里）。
             return 0;
         }
+        case WM_PAINT: {
+            // 关键：ShowWindow 后 Windows 会发 WM_PAINT（窗口类含 CS_HREDRAW）。
+            // 若不处理，DefWindowProc 会擦除我们手动 BitBlt 上去的暗化内容，
+            // 导致「屏幕变暗」要等到第一次 drawOverlay（按下/拖拽）才真正可见。
+            // 这里直接重画当前覆盖层内容，保证覆盖窗一显示就变暗（早于任何鼠标按下）。
+            pushOverlay();
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            // 不擦背景（避免闪烁/抹掉内容）；内容完全由 drawOverlay + WM_PAINT 管理。
+            return 1;
         case WM_RBUTTONDOWN:
             g_overlayDone = true;
             return 0;
@@ -278,6 +329,8 @@ std::vector<unsigned char> captureScreenRegion() {
     g_selValid = false;
     g_phase = 0;
     g_overlayDone = false;
+    g_pressActive = false;
+    g_ovShownTick = 0;
 
     const int w = GetSystemMetrics(SM_CXSCREEN);
     const int h = GetSystemMetrics(SM_CYSCREEN);
@@ -334,6 +387,7 @@ std::vector<unsigned char> captureScreenRegion() {
     // 4) 首次绘制：整屏铺暗化背景 → 显示，让覆盖层立即可见（屏幕变暗）。
     drawOverlay(0, 0, 0, 0);
     ShowWindow(g_overlay, SW_SHOW);
+    g_ovShownTick = GetTickCount();  // 防串扰时间门的起点：覆盖窗真正可见的时刻。
 
     // 关键：覆盖窗必须在物理点击时被命中测试选中（最顶层 + 已激活）。
     // worker 线程创建窗口时 SetForegroundWindow 常被「前景锁」拒绝（返回 FALSE），

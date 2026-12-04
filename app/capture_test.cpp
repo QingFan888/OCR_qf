@@ -32,13 +32,24 @@ int main() {
         }
         if (!target) { printf("[injector] overlay NOT found (timeout)\n"); return; }
         printf("[injector] overlay found hwnd=%p\n", (void*)target);
-        Sleep(300);
         int x = GetSystemMetrics(SM_CXSCREEN) / 2;
         int y = GetSystemMetrics(SM_CYSCREEN) / 2;
+
+        // ── 阶段 1：模拟「触发按钮点击的残留按下+释放」（落在防串扰时间门 300ms 内）──
+        // 预期：down 被时间门忽略，up 为孤儿释放被忽略（不结束选择）。
+        Sleep(80);
+        PostMessage(target, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
+        Sleep(30);
+        PostMessage(target, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
+        printf("[injector] posted LEAKED LBUTTONDOWN/UP at (%d,%d) (early, t<300ms, expect ignored)\n", x, y);
+
+        // ── 阶段 2：模拟「用户真正的全新按下」（时间门之后）──
+        // 预期：down 被接受并画选框，up 结束选择 → 返回合法 BMP。
+        Sleep(560);
         PostMessage(target, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(x, y));
         Sleep(50);
         PostMessage(target, WM_LBUTTONUP, 0, MAKELPARAM(x, y));
-        printf("[injector] posted LBUTTONDOWN/UP at (%d,%d)\n", x, y);
+        printf("[injector] posted FRESH LBUTTONDOWN/UP at (%d,%d) (t>300ms, expect accepted)\n", x, y);
     });
 
     t.join();
