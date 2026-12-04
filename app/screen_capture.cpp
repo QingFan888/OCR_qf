@@ -85,18 +85,24 @@ std::vector<unsigned char> regionToBmp(int x, int y, int w, int h) {
     bmp.push_back(fileSize & 0xFF); bmp.push_back((fileSize >> 8) & 0xFF);
     bmp.push_back((fileSize >> 16) & 0xFF); bmp.push_back((fileSize >> 24) & 0xFF);
     bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
-    bmp.push_back(14); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
+    // dataOffset = 14(文件头) + 40(DIB头) = 54，指向像素数据起点。
+    bmp.push_back(54); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
 
-    bmp.push_back(w & 0xFF); bmp.push_back((w >> 8) & 0xFF); bmp.push_back((w >> 16) & 0xFF); bmp.push_back((w >> 24) & 0xFF);
-    bmp.push_back(h & 0xFF); bmp.push_back((h >> 8) & 0xFF); bmp.push_back((h >> 16) & 0xFF); bmp.push_back((h >> 24) & 0xFF);
-    bmp.push_back(1); bmp.push_back(0);
-    bmp.push_back(24); bmp.push_back(0);
-    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
+    // BITMAPINFOHEADER（40 字节）：biSize=40 必须在首字段，否则解码器偏移错位。
+    bmp.push_back(40); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);   // biSize
+    bmp.push_back(w & 0xFF); bmp.push_back((w >> 8) & 0xFF); bmp.push_back((w >> 16) & 0xFF); bmp.push_back((w >> 24) & 0xFF);  // biWidth
+    // biHeight 写负数：像素数据自上而下（grabScreen 用 biHeight=-h），正数会被解码成上下翻转。
+    const int negH = -h;
+    bmp.push_back(negH & 0xFF); bmp.push_back((negH >> 8) & 0xFF); bmp.push_back((negH >> 16) & 0xFF); bmp.push_back((negH >> 24) & 0xFF);  // biHeight
+    bmp.push_back(1); bmp.push_back(0);                                          // biPlanes
+    bmp.push_back(24); bmp.push_back(0);                                          // biBitCount
+    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);      // biCompression (BI_RGB)
     bmp.push_back((paddedRow * h) & 0xFF); bmp.push_back(((paddedRow * h) >> 8) & 0xFF);
-    bmp.push_back(((paddedRow * h) >> 16) & 0xFF); bmp.push_back(((paddedRow * h) >> 24) & 0xFF);
-    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
-    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
-    bmp.push_back(255); bmp.push_back(255); bmp.push_back(255); bmp.push_back(0);
+    bmp.push_back(((paddedRow * h) >> 16) & 0xFF); bmp.push_back(((paddedRow * h) >> 24) & 0xFF);  // biSizeImage
+    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);      // biXPelsPerMeter
+    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);      // biYPelsPerMeter
+    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);      // biClrUsed
+    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);      // biClrImportant
     bmp.insert(bmp.end(), rows.begin(), rows.end());
     return bmp;
 }

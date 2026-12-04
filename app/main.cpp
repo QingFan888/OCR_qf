@@ -37,6 +37,7 @@ struct AppState {
     double totalMs = 0.0;        // 拿到输入后的总耗时
     double confidence = 0.0;   // 块置信度均值
     bool hasConfidence = false; // 文字输入源无块，无可信度
+    bool translationOk = false; // 本次运行翻译是否成功（用于「识别后自动复制」选择复制内容）
 };
 
 namespace {
@@ -290,6 +291,7 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
     st.totalMs = 0.0;
     st.confidence = 0.0;
     st.hasConfidence = false;
+    st.translationOk = false;
     st.status = "处理中...";
     app::requestUpdate();
 
@@ -407,6 +409,7 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 st.translateMs = std::chrono::duration<double, std::milli>(tTrEnd - tTr).count();
                 tr->stop();
                 st.translatedText = trRes.ok ? trRes.text : ("翻译失败: " + trRes.error);
+                st.translationOk = trRes.ok;
             } else {
                 st.translatedText = "翻译器启动失败";
             }
@@ -424,6 +427,16 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
         st.status = std::string("完成 | 引擎:") + kEngineNames[static_cast<int>(st.cfg.engine)]
                   + " | 后端:" + kBackendNames[static_cast<int>(st.cfg.translate_backend)]
                   + " | 源:" + kSourceNames[st.inputSource];
+
+        // ── 识别后自动复制 ──
+        // 开启时：翻译有效则复制译文，否则复制原始识别文本；关闭时不复制。
+        if (st.cfg.auto_copy && !st.originalText.empty()) {
+            const bool useTranslation = st.cfg.enable_translate && st.translationOk;
+            const std::string& copyText = useTranslation ? st.translatedText : st.originalText;
+            setClipboardText(copyText);
+            st.status += std::string(" | 已自动复制") + (useTranslation ? "（译文）" : "（原文）");
+            diag::log(std::string("auto_copy: copied ") + (useTranslation ? "translation" : "original") + " len=" + std::to_string(copyText.size()));
+        }
     } catch (const std::exception& e) {
         st.status = std::string("异常: ") + e.what();
     }
@@ -824,6 +837,16 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                         });
 
                         addCard("card_translate", "翻译参数", [&]() {
+                            auto chkAutoCopy = components::checkbox(ui2, "chk_auto_copy");
+                            chkAutoCopy.text("识别后自动复制（翻译有效则复制译文，否则复制原文）")
+                                .checked(st.cfg.auto_copy)
+                                .size(inW, 32.0f).fontSize(font(13.0f)).theme(th);
+                            chkAutoCopy.onChange([&st](bool on) {
+                                st.cfg.auto_copy = on;
+                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                app::requestUpdate();
+                            });
+                            chkAutoCopy.build();
                             auto chkTranslate = components::checkbox(ui2, "chk_translate");
                             chkTranslate.text("执行翻译（关闭后只出识别结果）")
                                 .checked(st.cfg.enable_translate)
