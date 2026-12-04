@@ -11,6 +11,8 @@ struct AppConfig {
     EngineType engine = EngineType::Tiny;
     AiProvider ai_provider = AiProvider::Ollama;
     TranslateBackend translate_backend = TranslateBackend::MyMemory;
+    // 是否执行翻译；关闭后只出识别结果，跳过翻译步骤
+    bool enable_translate = true;
     std::string source_lang = "auto";
     std::string target_lang = "zh-CN";
     // 结果文本字号（逻辑像素），可在「设置」页用滑块调整，自动保存到 config.ini

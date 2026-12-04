@@ -318,7 +318,7 @@ void doWork(AppState& st) {
             st.hasConfidence = false;
         }
 
-        if (!st.originalText.empty() && !st.cfg.target_lang.empty()) {
+        if (!st.originalText.empty() && !st.cfg.target_lang.empty() && st.cfg.enable_translate) {
             auto tr = createTranslator(st.cfg);
             if (tr->start(st.cfg)) {
                 const auto tTr = std::chrono::steady_clock::now();
@@ -331,9 +331,12 @@ void doWork(AppState& st) {
             } else {
                 st.translatedText = "翻译器启动失败";
             }
+        } else if (st.originalText.empty()) {
+            st.translatedText = "(无输入)";
+        } else if (!st.cfg.enable_translate) {
+            st.translatedText = "(已禁用翻译)";
         } else {
-            st.translatedText = st.originalText.empty()
-                ? "(无输入)" : "(目标语言为空，跳过翻译)";
+            st.translatedText = "(目标语言为空，跳过翻译)";
         }
 
         const auto tEnd = std::chrono::steady_clock::now();
@@ -568,6 +571,16 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 addInput("set_paddle_model", "PaddleOCR 模型目录", st.cfg.paddle_model_dir);
 
                 header("hdr_translate_settings", "翻译参数");
+                auto chkTranslate = components::checkbox(ui2, "chk_translate");
+                chkTranslate.text("执行翻译（关闭后只出识别结果）")
+                    .checked(st.cfg.enable_translate)
+                    .size(w, 30.0f).fontSize(font(13.0f)).theme(th);
+                chkTranslate.onChange([&st](bool on) {
+                    st.cfg.enable_translate = on;
+                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                    app::requestUpdate();
+                });
+                chkTranslate.build();
                 addInput("set_myemail", "MyMemory 邮箱（可选）", st.cfg.mymemory_email);
                 addInput("set_online_url", "在线 API URL", st.cfg.online_api_url);
                 addInput("set_online_key", "在线 API Key", st.cfg.online_api_key);

@@ -97,6 +97,8 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             if (!strToAiProvider(val, cfg.ai_provider)) return false;
         } else if (key == "translate.backend") {
             if (!strToTranslateBackend(val, cfg.translate_backend)) return false;
+        } else if (key == "translate.enabled") {
+            cfg.enable_translate = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "translate.source_lang") {
             cfg.source_lang = val;
         } else if (key == "translate.target_lang") {
@@ -146,6 +148,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "engine=" << engineToStr(cfg.engine) << "\n";
     fout << "ai.provider=" << aiProviderToStr(cfg.ai_provider) << "\n";
     fout << "translate.backend=" << translateBackendToStr(cfg.translate_backend) << "\n";
+    fout << "translate.enabled=" << (cfg.enable_translate ? "1" : "0") << "\n";
     fout << "translate.source_lang=" << cfg.source_lang << "\n";
     fout << "translate.target_lang=" << cfg.target_lang << "\n";
     fout << "ui.font_size=" << cfg.font_size << "\n";
