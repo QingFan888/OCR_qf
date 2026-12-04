@@ -23,7 +23,7 @@ struct AppState {
     std::string translatedText;
     bool busy = false;
     int inputSource = 0;
-    int currentTab = 0; // 0=识别, 1=设置
+    int currentTab = 0; // 0=识别, 1=设置（侧边栏导航选中项）
     std::vector<ocr_qf::OcrBlock> blocks;
     ocr_qf::AppConfig cfg;
     // 上一次运行的耗时与可信度（毫秒 / [0,1]）
@@ -373,239 +373,363 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
     }
 
     const auto th = components::theme::dark();
-    const float viewW = std::max(320.0f, screen.width - 24.0f);
-    const float viewH = std::max(240.0f, screen.height - 100.0f);
 
-    auto root = ui.column("root")
+    // ── 全局基准字号：所有文本按 13.0 为基准等比缩放 ──
+    const float fs = st.cfg.font_size;          // 用户可调基准字号
+    const float scale = fs / 13.0f;             // 相对默认基准 13px 的缩放比例
+    auto font = [scale](float base) { return base * scale; }; // 缩放某个基准字号
+
+    // ── 布局常量：左侧导航栏 + 右侧卡片化内容区 ──
+    const float SB_W = 188.0f;        // 侧边栏宽度
+    const float SB_PAD = 14.0f;       // 侧边栏内边距
+    const float MAIN_PAD = 18.0f;     // 主区外边距
+    const float mainW = std::max(320.0f, screen.width - SB_W);
+    const float scrollW = mainW - 2.0f * MAIN_PAD;
+    const float scrollH = std::max(240.0f, screen.height - 2.0f * MAIN_PAD - 58.0f);
+
+    auto root = ui.stack("root")
                   .size(screen.width, screen.height)
-                  .padding(12.0f)
-                  .gap(8.0f)
                   .content([&] {
-        // ── 全局基准字号：所有文本按 13.0 为基准等比缩放 ──
-        const float fs = st.cfg.font_size;      // 用户可调基准字号
-        const float scale = fs / 13.0f;         // 相对默认基准 13px 的缩放比例
-        auto font = [scale](float base) { return base * scale; }; // 缩放某个基准字号
+        // ── 整页背景 ──
+        ui.rect("root.bg")
+           .size(core::SizeValue::fill(), core::SizeValue::fill())
+           .color(th.background).build();
 
-        // ── 顶部标签导航：把「识别」与「设置」拆到两个页面 ──
-        auto tabs = components::tabs(ui, "tabs");
-        tabs.items({"识别", "设置"})
-             .selected(st.currentTab)
-             .size(viewW, 44.0f).fontSize(font(14.0f)).theme(th);
-        tabs.onChange([&st](int idx) {
-            st.currentTab = idx;
-            app::requestUpdate();
-        });
-        tabs.build();
+        // ── 横向双栏：左导航 + 右内容 ──
+        ui.row("root.row")
+           .size(core::SizeValue::fill(), core::SizeValue::fill())
+           .gap(0.0f)
+           .content([&] {
+            // ══════ 左侧导航栏 ══════
+            ui.stack("sidebar")
+               .width(SB_W).height(core::SizeValue::fill())
+               .content([&] {
+                ui.rect("sidebar.bg")
+                   .size(core::SizeValue::fill(), core::SizeValue::fill())
+                   .color(th.surface).border(1.0f, th.border).build();
 
-        auto scroll = components::scrollView(ui, "main_scroll");
-        scroll.size(viewW, viewH)
-              .gap(10.0f)
-              .theme(th)
-              .content([&](eui::Ui& ui2, float contentW, float) {
-            const float w = std::max(200.0f, contentW - 28.0f);
-            // fs / scale / font 来自 root content，作用于全界面文本
+                ui.column("sidebar.col")
+                   .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+                   .padding(SB_PAD).gap(10.0f).alignItems(core::Align::CENTER)
+                   .content([&] {
+                    // ── 品牌区 ──
+                    ui.row("sidebar.brand").gap(8.0f).alignItems(core::Align::CENTER)
+                       .content([&] {
+                        ui.text("sidebar.brand.icon")
+                           .icon(0xF002).fontSize(font(18.0f)).color(th.primary).build();
+                        ui.text("sidebar.brand.title")
+                           .text("OCR QF").fontSize(font(17.0f)).fontWeight(700)
+                           .color(th.text).build();
+                    });
+                    ui.text("sidebar.sub")
+                       .text("识别 · 翻译工作台").fontSize(font(11.0f))
+                       .color(components::theme::withOpacity(th.text, 0.55f)).build();
 
-            auto header = [&](const char* id, const char* text) {
-                ui2.text(id).text(text).fontSize(font(16.0f))
-                   .fontWeight(700).color(th.primary).build();
-            };
-            auto hint = [&](const char* id, const char* text) {
-                ui2.text(id).text(text).fontSize(font(12.0f))
-                   .color(components::theme::withOpacity(th.text, 0.62f)).build();
-            };
-            auto addInput = [&](const char* id, const char* label, std::string& field) {
-                ui2.text(std::string(id) + ".label")
-                    .text(label).fontSize(font(12.0f))
-                    .color(components::theme::withOpacity(th.text, 0.72f)).build();
-                auto in = components::input(ui2, id);
-                in.size(w, 32.0f).fontSize(font(13.0f)).value(field).placeholder(label).theme(th);
-                in.onChange([&st, &field](const std::string& v) {
-                    field = v;
-                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                });
-                in.build();
-            };
-
-            if (st.currentTab == 0) {
-                // ══════ 识别页 ══════
-                header("hdr_engine", "OCR 引擎");
-                auto segEngine = components::segmented(ui2, "seg_engine");
-                segEngine.items({"tiny", "paddle", "ai"})
-                          .selected(static_cast<int>(st.cfg.engine))
-                          .size(w, 36.0f).fontSize(font(13.0f)).theme(th);
-                segEngine.onChange([&st](int idx) {
-                    st.cfg.engine = static_cast<ocr_qf::EngineType>(idx);
-                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                    app::requestUpdate();
-                });
-                segEngine.build();
-
-                header("hdr_backend", "翻译后端");
-                auto segTrans = components::segmented(ui2, "seg_trans");
-                segTrans.items({"mymemory", "onlineapi", "localhttp", "llamacpp"})
-                         .selected(static_cast<int>(st.cfg.translate_backend))
-                         .size(w, 36.0f).fontSize(font(13.0f)).theme(th);
-                segTrans.onChange([&st](int idx) {
-                    st.cfg.translate_backend = static_cast<ocr_qf::TranslateBackend>(idx);
-                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                    app::requestUpdate();
-                });
-                segTrans.build();
-
-                header("hdr_source", "输入源");
-                auto segInput = components::segmented(ui2, "seg_input");
-                segInput.items({"截图", "剪贴板图", "剪贴板文字"})
-                         .selected(st.inputSource)
-                         .size(w, 36.0f).fontSize(font(13.0f)).theme(th);
-                segInput.onChange([&st](int idx) {
-                    st.inputSource = idx;
-                    app::requestUpdate();
-                });
-                segInput.build();
-
-                addInput("input_src_lang", "源语言（auto 表示自动检测）", st.cfg.source_lang);
-                addInput("input_target_lang", "目标语言（如 zh-CN）", st.cfg.target_lang);
-
-                auto btnShot = components::button(ui2, "btn_shot");
-                btnShot.text("① 截图到剪贴板（Win+Shift+S）")
-                       .size(w, 38.0f).fontSize(font(17.0f)).theme(th, false);
-                btnShot.onClick([&st]() {
-                    sendScreenshotHotkey();
-                    st.status = "已发送截图快捷键，框选后点「开始识别并翻译」";
-                    app::requestUpdate();
-                });
-                btnShot.build();
-
-                auto btnStart = components::button(ui2, "btn_start");
-                btnStart.text("② 开始识别并翻译")
-                        .size(w, 44.0f).fontSize(font(19.0f)).theme(th, true);
-                btnStart.onClick([&st]() {
-                    if (g_busy.exchange(true, std::memory_order_relaxed)) return;
-                    std::thread([](AppState* s) { doWork(*s); }, &st).detach();
-                });
-                btnStart.build();
-
-                header("hdr_result", "结果");
-                ui2.text("lbl_orig").text("── 原文 ──").fontSize(font(13.0f))
-                   .color(th.text).build();
-                ui2.text("txt_orig")
-                   .text(st.originalText.empty() ? "(无)" : st.originalText)
-                   .fontSize(font(13.0f)).width(w).maxLines(0).wrap(true)
-                   .color(th.text).build();
-
-                ui2.text("lbl_trans").text("── 译文 ──").fontSize(font(13.0f))
-                   .color(th.text).build();
-                ui2.text("txt_trans")
-                   .text(st.translatedText.empty() ? "(无)" : st.translatedText)
-                   .fontSize(font(13.0f)).width(w).maxLines(0).wrap(true)
-                   .color(th.text).build();
-
-                auto btnCopy = components::button(ui2, "btn_copy");
-                btnCopy.text("复制译文到剪贴板")
-                       .size(w, 36.0f).theme(th, false);
-                btnCopy.onClick([&st]() {
-                    if (!st.translatedText.empty()) {
-                        setClipboardText(st.translatedText);
-                        st.status = "译文已复制到剪贴板";
+                    // ── 导航项：识别 / 设置 ──
+                    auto navRec = components::button(ui, "nav_rec");
+                    navRec.icon(0xF002).text("识别")
+                          .size(SB_W - 2.0f * SB_PAD, 44.0f)
+                          .fontSize(font(14.0f)).theme(th, st.currentTab == 0);
+                    navRec.onClick([&st]() {
+                        st.currentTab = 0;
                         app::requestUpdate();
+                    });
+                    navRec.build();
+
+                    auto navSet = components::button(ui, "nav_set");
+                    navSet.icon(0xF013).text("设置")
+                          .size(SB_W - 2.0f * SB_PAD, 44.0f)
+                          .fontSize(font(14.0f)).theme(th, st.currentTab == 1);
+                    navSet.onClick([&st]() {
+                        st.currentTab = 1;
+                        app::requestUpdate();
+                    });
+                    navSet.build();
+                });
+            });
+
+            // ══════ 右侧内容区 ══════
+            ui.column("main")
+               .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+               .padding(MAIN_PAD).gap(12.0f)
+               .content([&] {
+                const char* pageTitle = st.currentTab == 0 ? "识别工作台" : "设置";
+                ui.text("main.title")
+                   .text(pageTitle).fontSize(font(20.0f)).fontWeight(700)
+                   .color(th.text).build();
+
+                auto scroll = components::scrollView(ui, "main_scroll");
+                scroll.size(scrollW, scrollH).gap(14.0f).theme(th)
+                    .content([&](eui::Ui& ui2, float contentW, float) {
+                    // 卡片内可用宽度（扣除卡片 inset）
+                    const float cardW = contentW;
+                    const float inW = contentW - 2.0f * th.metrics.spacing.large;
+
+                    // ── 通用卡片容器：标题 + 主体 ──
+                    auto addCard = [&](const char* id, const char* title,
+                                       std::function<void()> body) {
+                        auto c = components::card(ui2, id);
+                        c.width(cardW).padding(th.metrics.spacing.large).theme(th);
+                        c.content([&] {
+                            // 卡片内容容器是 Stack（子节点叠放）：标题与主体必须放进
+                            // 同一个 Column 才会纵向排列，否则两者会重叠在同一行。
+                            auto col = ui2.column(std::string(id) + ".col")
+                                .width(core::SizeValue::fill()).gap(10.0f);
+                            col.content([&] {
+                                ui2.text(std::string(id) + ".title")
+                                    .text(title).fontSize(font(14.0f)).fontWeight(700)
+                                    .color(th.primary)
+                                    .horizontalAlign(core::HorizontalAlign::Left).build();
+                                auto bodyCol = ui2.column(std::string(id) + ".body")
+                                    .width(core::SizeValue::fill()).gap(8.0f)
+                                    .alignItems(core::Align::CENTER);
+                                bodyCol.content(body).build();
+                            });
+                            col.build();
+                        });
+                        c.build();
+                    };
+
+                    auto hint = [&](const char* id, const char* text) {
+                        ui2.text(id).text(text).fontSize(font(12.0f))
+                           .color(components::theme::withOpacity(th.text, 0.62f)).build();
+                    };
+                    auto addInput = [&](const char* id, const char* label, std::string& field) {
+                        ui2.text(std::string(id) + ".label")
+                            .text(label).fontSize(font(12.0f))
+                            .color(components::theme::withOpacity(th.text, 0.72f))
+                            .horizontalAlign(core::HorizontalAlign::Left).build();
+                        auto in = components::input(ui2, id);
+                        in.size(inW, 34.0f).fontSize(font(13.0f))
+                          .value(field).placeholder(label).theme(th);
+                        in.onChange([&st, &field](const std::string& v) {
+                            field = v;
+                            ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                        });
+                        in.build();
+                    };
+
+                    if (st.currentTab == 0) {
+                        // ── 卡片 1：识别配置 ──
+                        addCard("card_config", "识别配置", [&]() {
+                            auto segEngine = components::segmented(ui2, "seg_engine");
+                            segEngine.items({"tiny", "paddle", "ai"})
+                                      .selected(static_cast<int>(st.cfg.engine))
+                                      .size(inW, 38.0f).fontSize(font(13.0f)).theme(th);
+                            segEngine.onChange([&st](int idx) {
+                                st.cfg.engine = static_cast<ocr_qf::EngineType>(idx);
+                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                app::requestUpdate();
+                            });
+                            segEngine.build();
+
+                            auto segTrans = components::segmented(ui2, "seg_trans");
+                            segTrans.items({"mymemory", "onlineapi", "localhttp", "llamacpp"})
+                                     .selected(static_cast<int>(st.cfg.translate_backend))
+                                     .size(inW, 38.0f).fontSize(font(13.0f)).theme(th);
+                            segTrans.onChange([&st](int idx) {
+                                st.cfg.translate_backend = static_cast<ocr_qf::TranslateBackend>(idx);
+                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                app::requestUpdate();
+                            });
+                            segTrans.build();
+
+                            auto segInput = components::segmented(ui2, "seg_input");
+                            segInput.items({"截图", "剪贴板图", "剪贴板文字"})
+                                     .selected(st.inputSource)
+                                     .size(inW, 38.0f).fontSize(font(13.0f)).theme(th);
+                            segInput.onChange([&st](int idx) {
+                                st.inputSource = idx;
+                                app::requestUpdate();
+                            });
+                            segInput.build();
+
+                            addInput("input_src_lang", "源语言（auto 表示自动检测）", st.cfg.source_lang);
+                            addInput("input_target_lang", "目标语言（如 zh-CN）", st.cfg.target_lang);
+                        });
+
+                        // ── 卡片 2：执行 ──
+                        addCard("card_run", "执行", [&]() {
+                            auto btnShot = components::button(ui2, "btn_shot");
+                            btnShot.icon(0xF08E).text("① 截图到剪贴板（Win+Shift+S）")
+                                   .size(inW, 40.0f).fontSize(font(15.0f)).theme(th, false);
+                            btnShot.onClick([&st]() {
+                                sendScreenshotHotkey();
+                                st.status = "已发送截图快捷键，框选后点「开始识别并翻译」";
+                                app::requestUpdate();
+                            });
+                            btnShot.build();
+
+                            auto btnStart = components::button(ui2, "btn_start");
+                            btnStart.icon(0xF061).text("② 开始识别并翻译")
+                                    .size(inW, 48.0f).fontSize(font(16.0f)).theme(th, true);
+                            btnStart.onClick([&st]() {
+                                if (g_busy.exchange(true, std::memory_order_relaxed)) return;
+                                std::thread([](AppState* s) { doWork(*s); }, &st).detach();
+                            });
+                            btnStart.build();
+
+                            hint("hint_rec", "提示：截图模式会发送 Win+Shift+S；框选完成后再点开始按钮。");
+                        });
+
+                        // ── 卡片 3：结果 ──
+                        addCard("card_result", "识别结果", [&]() {
+                            // 复制按钮放在卡片最上方，避免 OCR/译文很长时按钮被推到底部
+                            // 需要滚动很久才能点到。
+                            auto btnCopy = components::button(ui2, "btn_copy");
+                            btnCopy.icon(0xF0C5).text("复制译文到剪贴板")
+                                   .size(inW, 38.0f).fontSize(font(14.0f)).theme(th, false);
+                            btnCopy.onClick([&st]() {
+                                if (!st.translatedText.empty()) {
+                                    setClipboardText(st.translatedText);
+                                    st.status = "译文已复制到剪贴板";
+                                    app::requestUpdate();
+                                }
+                            });
+                            btnCopy.build();
+
+                            ui2.text("lbl_orig").text("── 原文 ──").fontSize(font(12.0f))
+                               .color(components::theme::withOpacity(th.text, 0.72f))
+                               .horizontalAlign(core::HorizontalAlign::Left).build();
+                            ui2.text("txt_orig")
+                               .text(st.originalText.empty() ? "(无)" : st.originalText)
+                               .fontSize(font(13.0f)).width(core::SizeValue::fill())
+                               .maxLines(0).wrap(true).color(th.text).build();
+
+                            ui2.text("lbl_trans").text("── 译文 ──").fontSize(font(12.0f))
+                               .color(components::theme::withOpacity(th.text, 0.72f))
+                               .horizontalAlign(core::HorizontalAlign::Left).build();
+                            ui2.text("txt_trans")
+                               .text(st.translatedText.empty() ? "(无)" : st.translatedText)
+                               .fontSize(font(13.0f)).width(core::SizeValue::fill())
+                               .maxLines(0).wrap(true).color(th.text).build();
+                        });
+
+                        // ── 卡片 4：性能指标（2×2 磁贴）──
+                        addCard("card_metrics", "性能指标", [&]() {
+                            const float gap = 10.0f;
+                            const float half = (inW - gap) * 0.5f;
+                            auto tile = [&](const std::string& id, const char* label,
+                                            const std::string& value, bool emphasize) {
+                                auto t = ui2.stack(id)
+                                    .width(half).height(52.0f);
+                                t.content([&] {
+                                    ui2.rect(id + ".bg")
+                                       .size(core::SizeValue::fill(), core::SizeValue::fill())
+                                       .color(emphasize ? th.primary : th.surface)
+                                       .radius(8.0f).build();
+                                    ui2.column(id + ".col")
+                                       .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+                                       .gap(2.0f).align(core::Align::CENTER, core::Align::CENTER)
+                                       .content([&] {
+                                        ui2.text(id + ".label")
+                                           .text(label).fontSize(font(11.0f))
+                                           .color(components::theme::withOpacity(th.text, 0.72f))
+                                           .horizontalAlign(core::HorizontalAlign::Center).build();
+                                        ui2.text(id + ".value")
+                                           .text(value).fontSize(font(15.0f)).fontWeight(700)
+                                           .color(emphasize ? th.text : th.primary)
+                                           .horizontalAlign(core::HorizontalAlign::Center).build();
+                                    });
+                                });
+                                t.build();
+                            };
+                            ui2.row("mgrid").width(inW).gap(gap).alignItems(core::Align::CENTER)
+                               .content([&] {
+                                ui2.column("mcol_l").width(half).gap(gap)
+                                   .alignItems(core::Align::CENTER).content([&] {
+                                        tile("m_ocr", "OCR 耗时", fmtMs(st.ocrMs), false);
+                                        tile("m_conf", "可信度", fmtConfidence(st), false);
+                                    });
+                                ui2.column("mcol_r").width(half).gap(gap)
+                                   .alignItems(core::Align::CENTER).content([&] {
+                                        tile("m_trans", "翻译耗时", fmtMs(st.translateMs), false);
+                                        tile("m_total", "总耗时", fmtMs(st.totalMs), true);
+                                    });
+                            });
+                        });
+                    } else {
+                        // ── 设置页：按界面 / AI / 路径 / 翻译分组 ──
+                        hint("hint_settings", "所有修改自动保存到 config.ini，下次启动自动恢复。");
+
+                        addCard("card_ui", "界面", [&]() {
+                            char fsLabel[48];
+                            std::snprintf(fsLabel, sizeof(fsLabel), "当前字号：%g px（应用于全界面文本）",
+                                          st.cfg.font_size);
+                            ui2.text("fontsize_label").text(fsLabel).fontSize(font(12.0f))
+                               .color(components::theme::withOpacity(th.text, 0.72f))
+                               .horizontalAlign(core::HorizontalAlign::Left).build();
+                            auto fsSlider = components::slider(ui2, "slider_fontsize");
+                            fsSlider.value(st.cfg.font_size)
+                                    .range(10.0f, 40.0f)
+                                    .step(1.0f)
+                                    .size(inW, 28.0f).theme(th);
+                            fsSlider.onChange([&st](float v) {
+                                st.cfg.font_size = v;
+                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                app::requestUpdate();
+                            });
+                            fsSlider.build();
+                        });
+
+                        addCard("card_ai", "AI 识别", [&]() {
+                            auto segAi = components::segmented(ui2, "seg_ai_provider");
+                            // 5 个分段，长标签（OpenAiCompatible）在大字号下会互相重叠：
+                            // 用简短名 "OpenAI" 并把字号基数降到 11，保证大字号下不溢出。
+                            segAi.items({"OpenAI", "Doubao", "Kimi", "Zhipu", "Ollama"})
+                                  .selected(static_cast<int>(st.cfg.ai_provider))
+                                  .size(inW, 38.0f).fontSize(font(11.0f)).theme(th);
+                            segAi.onChange([&st](int idx) {
+                                st.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
+                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                app::requestUpdate();
+                            });
+                            segAi.build();
+                            addInput("set_ai_url", "AI API URL", st.cfg.ai_api_url);
+                            addInput("set_ai_key", "AI API Key", st.cfg.ai_api_key);
+                            addInput("set_ai_model", "AI 模型名", st.cfg.ai_model);
+                        });
+
+                        addCard("card_paths", "引擎路径", [&]() {
+                            addInput("set_venv", "Python 解释器 / 轻量运行时", st.cfg.venv_python);
+                            addInput("set_tiny_worker", "tiny worker 脚本", st.cfg.tiny_worker);
+                            addInput("set_tiny_model", "tiny 模型目录", st.cfg.tiny_model_dir);
+                            addInput("set_paddle_exe", "PaddleOCR-json.exe", st.cfg.paddle_exe);
+                            addInput("set_paddle_model", "PaddleOCR 模型目录", st.cfg.paddle_model_dir);
+                        });
+
+                        addCard("card_translate", "翻译参数", [&]() {
+                            auto chkTranslate = components::checkbox(ui2, "chk_translate");
+                            chkTranslate.text("执行翻译（关闭后只出识别结果）")
+                                .checked(st.cfg.enable_translate)
+                                .size(inW, 32.0f).fontSize(font(13.0f)).theme(th);
+                            chkTranslate.onChange([&st](bool on) {
+                                st.cfg.enable_translate = on;
+                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                app::requestUpdate();
+                            });
+                            chkTranslate.build();
+                            addInput("set_myemail", "MyMemory 邮箱（可选）", st.cfg.mymemory_email);
+                            addInput("set_online_url", "在线 API URL", st.cfg.online_api_url);
+                            addInput("set_online_key", "在线 API Key", st.cfg.online_api_key);
+                            addInput("set_local_url", "本地 HTTP URL", st.cfg.local_http_url);
+                            addInput("set_local_model", "本地 HTTP 模型名", st.cfg.local_http_model);
+                            addInput("set_llama_exe", "llama.cpp 可执行文件", st.cfg.llamacpp_exe);
+                            addInput("set_llama_model", "llama.cpp GGUF 模型", st.cfg.llamacpp_model);
+                        });
                     }
                 });
-                btnCopy.build();
+                scroll.build();
 
-                // ── 性能指标：OCR/翻译耗时、可信度、总耗时 ──
-                header("hdr_metrics", "性能指标");
-                ui2.text("m_ocr")
-                   .text("OCR 耗时：" + fmtMs(st.ocrMs)).fontSize(font(13.0f))
-                   .color(th.text).build();
-                ui2.text("m_trans")
-                   .text("翻译耗时：" + fmtMs(st.translateMs)).fontSize(font(13.0f))
-                   .color(th.text).build();
-                ui2.text("m_conf")
-                   .text("可信度：" + fmtConfidence(st)).fontSize(font(13.0f))
-                   .color(th.text).build();
-                ui2.text("m_total")
-                   .text("总耗时：" + fmtMs(st.totalMs)).fontSize(font(14.0f))
-                   .fontWeight(700).color(th.primary).build();
-
-                hint("hint_rec", "提示：截图模式会发送 Win+Shift+S；框选完成后再点开始按钮。");
-            } else {
-                // ══════ 设置页 ══════
-                header("hdr_settings", "设置（修改后自动保存到 config.ini）");
-                hint("hint_settings", "tiny 引擎使用内置轻量运行时；如未生成，回退到外部 venv。");
-
-                header("hdr_fontsize", "界面字体大小");
-                char fsLabel[48];
-                std::snprintf(fsLabel, sizeof(fsLabel), "当前字号：%g px（应用于全界面文本）",
-                              st.cfg.font_size);
-                ui2.text("fontsize_label").text(fsLabel).fontSize(font(12.0f))
-                   .color(components::theme::withOpacity(th.text, 0.72f)).build();
-                auto fsSlider = components::slider(ui2, "slider_fontsize");
-                fsSlider.value(st.cfg.font_size)
-                        .range(10.0f, 40.0f)
-                        .step(1.0f)
-                        .size(w, 28.0f).theme(th);
-                fsSlider.onChange([&st](float v) {
-                    st.cfg.font_size = v;
-                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                    app::requestUpdate();
-                });
-                fsSlider.build();
-
-                header("hdr_ai_provider", "AI 识别服务商");
-                auto segAi = components::segmented(ui2, "seg_ai_provider");
-                segAi.items({"OpenAiCompatible", "Doubao", "Kimi", "Zhipu", "Ollama"})
-                      .selected(static_cast<int>(st.cfg.ai_provider))
-                      .size(w, 36.0f).fontSize(font(13.0f)).theme(th);
-                segAi.onChange([&st](int idx) {
-                    st.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
-                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                    app::requestUpdate();
-                });
-                segAi.build();
-
-                header("hdr_paths", "引擎路径");
-                addInput("set_venv", "Python 解释器 / 轻量运行时", st.cfg.venv_python);
-                addInput("set_tiny_worker", "tiny worker 脚本", st.cfg.tiny_worker);
-                addInput("set_tiny_model", "tiny 模型目录", st.cfg.tiny_model_dir);
-                addInput("set_paddle_exe", "PaddleOCR-json.exe", st.cfg.paddle_exe);
-                addInput("set_paddle_model", "PaddleOCR 模型目录", st.cfg.paddle_model_dir);
-
-                header("hdr_translate_settings", "翻译参数");
-                auto chkTranslate = components::checkbox(ui2, "chk_translate");
-                chkTranslate.text("执行翻译（关闭后只出识别结果）")
-                    .checked(st.cfg.enable_translate)
-                    .size(w, 30.0f).fontSize(font(13.0f)).theme(th);
-                chkTranslate.onChange([&st](bool on) {
-                    st.cfg.enable_translate = on;
-                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                    app::requestUpdate();
-                });
-                chkTranslate.build();
-                addInput("set_myemail", "MyMemory 邮箱（可选）", st.cfg.mymemory_email);
-                addInput("set_online_url", "在线 API URL", st.cfg.online_api_url);
-                addInput("set_online_key", "在线 API Key", st.cfg.online_api_key);
-                addInput("set_local_url", "本地 HTTP URL", st.cfg.local_http_url);
-                addInput("set_local_model", "本地 HTTP 模型名", st.cfg.local_http_model);
-                addInput("set_llama_exe", "llama.cpp 可执行文件", st.cfg.llamacpp_exe);
-                addInput("set_llama_model", "llama.cpp GGUF 模型", st.cfg.llamacpp_model);
-
-                header("hdr_ai_settings", "AI 识别参数");
-                addInput("set_ai_url", "AI API URL", st.cfg.ai_api_url);
-                addInput("set_ai_key", "AI API Key", st.cfg.ai_api_key);
-                addInput("set_ai_model", "AI 模型名", st.cfg.ai_model);
-
-                hint("hint_tail", "所有设置修改后自动写入 config.ini，下次启动自动恢复。");
-            }
+                ui.text("status_line")
+                   .text(st.status)
+                   .fontSize(font(13.0f))
+                   .color(components::theme::withOpacity(th.text, 0.85f))
+                   .overflow(core::overflow::Ellipsis)
+                   .align(core::Align::CENTER, core::Align::CENTER)
+                   .build();
+            });
         });
-        scroll.build();
-
-        ui.text("status_line")
-           .text(st.status)
-           .fontSize(font(13.0f))
-           .color(components::theme::withOpacity(th.text, 0.85f))
-           .overflow(core::overflow::Ellipsis)
-           .align(eui::Align::CENTER, eui::Align::CENTER)
-           .build();
     });
     root.build();
 }
