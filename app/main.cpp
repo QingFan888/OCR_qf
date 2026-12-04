@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,6 +51,56 @@ const char* kAiProviderNames[] = {"OpenAiCompatible", "Doubao", "Kimi", "Zhipu",
 std::atomic<bool> g_busy{false};
 bool g_configLoaded = false;
 bool g_refreshStarted = false;
+
+// ── AppState 跨线程保护 ──
+// doWork（worker 线程）与 compose/onClick（主 UI 线程）并发读写 AppState。
+// 所有对 AppState 的读/写（尤其 std::string、std::vector）都在 g_stateMtx 下进行，
+// 消除数据竞争（未定义行为）。规则：
+//   · 渲染：compose 开头一次性快照易变字段，后续从局部变量读；
+//   · 写：doWork 把结果累积到局部，在 finish() 里一次性加锁提交；
+//   · 交互：onClick/onChange 内对 cfg/status/文本的写加锁。
+// 绝不把锁跨 OCR/翻译等耗时调用持有（避免把 worker 阻塞锁住）。
+std::mutex g_stateMtx;
+
+// 渲染用快照：把 worker 会写的易变字段一次性锁内读入局部，供 compose 全程使用。
+struct RenderState {
+    std::string status;
+    std::string originalText;
+    std::string translatedText;
+    bool busy = false;
+    int currentTab = 0;
+    std::vector<ocr_qf::OcrBlock> blocks;
+    ocr_qf::AppConfig cfg;
+    double engineStartMs = 0.0;
+    double ocrMs = 0.0;
+    double engineStopMs = 0.0;
+    double translateMs = 0.0;
+    double totalMs = 0.0;
+    double confidence = 0.0;
+    bool hasConfidence = false;
+    bool translationOk = false;
+};
+
+RenderState snapshotState(const AppState& st) {
+    std::lock_guard<std::mutex> lock(g_stateMtx);
+    RenderState rs;
+    rs.status = st.status;
+    rs.originalText = st.originalText;
+    rs.translatedText = st.translatedText;
+    rs.busy = st.busy;
+    rs.currentTab = st.currentTab;
+    rs.blocks = st.blocks;
+    rs.cfg = st.cfg;
+    rs.engineStartMs = st.engineStartMs;
+    rs.ocrMs = st.ocrMs;
+    rs.engineStopMs = st.engineStopMs;
+    rs.translateMs = st.translateMs;
+    rs.totalMs = st.totalMs;
+    rs.confidence = st.confidence;
+    rs.hasConfidence = st.hasConfidence;
+    rs.translationOk = st.translationOk;
+    return rs;
+}
 
 // ── 常驻 OCR 引擎 ──
 // 引擎类型 + 模型路径 + venv 一致时复用同一进程，避免每次识别都重新
@@ -261,52 +312,83 @@ std::string fmtMs(double ms) {
     return buf;
 }
 
-// 可信度 [0,1] -> 百分比文本
-std::string fmtConfidence(const AppState& st) {
-    if (!st.hasConfidence) return "—";
+// 可信度 [0,1] -> 百分比文本（读渲染快照，避免跨线程竞争）
+std::string fmtConfidence(const RenderState& rs) {
+    if (!rs.hasConfidence) return "—";
     char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.1f%%", st.confidence * 100.0);
+    std::snprintf(buf, sizeof(buf), "%.1f%%", rs.confidence * 100.0);
     return buf;
 }
 
 // doWork 在后台线程执行 OCR/翻译。
 // 截图（模态覆盖窗口）已在 UI 主线程完成，结果通过 shot 传入，避免跨线程创建 Win32 窗口。
+// 跨线程安全：cfg/inputSource 在开头一次性快照；结果累积到局部变量，仅在 finish()
+// 里加锁一次性提交到 AppState，绝不把锁跨 OCR/翻译等耗时调用持有。
 void doWork(AppState& st, std::vector<unsigned char> shot) {
+    // ── 开头快照：读取 cfg / inputSource（worker 与主线程可能并发编辑 cfg）──
+    ocr_qf::AppConfig cfg;
+    int inputSource = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        cfg = st.cfg;
+        inputSource = st.inputSource;
+    }
+
+    // ── 结果累积到局部，finish() 里一次性锁内提交 ──
+    std::string status = "处理中...";
+    std::string originalText;
+    std::string translatedText;
+    std::vector<ocr_qf::OcrBlock> blocks;
+    double engineStartMs = 0.0;
+    double ocrMs = 0.0;
+    double engineStopMs = 0.0;
+    double translateMs = 0.0;
+    double totalMs = 0.0;
+    double confidence = 0.0;
+    bool hasConfidence = false;
+    bool translationOk = false;
+
     // 把「忙碌标志复位 + 刷新界面」收口，避免任何提前返回把按钮永久锁死。
-        auto finish = [&]() {
+    auto finish = [&]() {
+        {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            st.busy = false;
+            st.status = status;
+            st.originalText = std::move(originalText);
+            st.translatedText = std::move(translatedText);
+            st.blocks = std::move(blocks);
+            st.engineStartMs = engineStartMs;
+            st.ocrMs = ocrMs;
+            st.engineStopMs = engineStopMs;
+            st.translateMs = translateMs;
+            st.totalMs = totalMs;
+            st.confidence = confidence;
+            st.hasConfidence = hasConfidence;
+            st.translationOk = translationOk;
+        }
         g_busy.store(false, std::memory_order_relaxed);
-        st.busy = false;
         app::requestUpdate();
-        diag::log("doWork finish: status=\"" + st.status + "\" originalText len=" + std::to_string(st.originalText.size()));
+        diag::log("doWork finish: status=\"" + status + "\" originalText len=" + std::to_string(originalText.size()));
     };
 
-    st.busy = true;
-    st.originalText.clear();
-    st.translatedText.clear();
-    st.blocks.clear();
-    st.engineStartMs = 0.0;
-    st.ocrMs = 0.0;
-    st.engineStopMs = 0.0;
-    st.translateMs = 0.0;
-    st.totalMs = 0.0;
-    st.confidence = 0.0;
-    st.hasConfidence = false;
-    st.translationOk = false;
-    st.status = "处理中...";
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        st.busy = true;
+    }
     app::requestUpdate();
 
     try {
         std::vector<unsigned char> img;
         std::string txt;
 
-        diag::log("doWork start, inputSource=" + std::to_string(st.inputSource) + ", shot size=" + std::to_string(shot.size()));
-        switch (st.inputSource) {
+        diag::log("doWork start, inputSource=" + std::to_string(inputSource) + ", shot size=" + std::to_string(shot.size()));
+        switch (inputSource) {
             case 0: {
                 // 截图已由 worker 线程完成并通过 shot 传入；这里直接使用。
                 img = std::move(shot);
                 if (img.empty()) {
                     diag::log("doWork: shot EMPTY -> 截图被取消/未选中区域");
-                    st.status = "错误：截图被取消或未选中区域";
+                    status = "错误：截图被取消或未选中区域";
                     finish();
                     return;
                 }
@@ -315,7 +397,7 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             case 1: {
                 img = clipBmp();
                 if (img.empty()) {
-                    st.status = "错误：剪贴板中无图片 (CF_DIB)";
+                    status = "错误：剪贴板中无图片 (CF_DIB)";
                     finish();
                     return;
                 }
@@ -324,7 +406,7 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             case 2: {
                 txt = clipText();
                 if (txt.empty()) {
-                    st.status = "错误：剪贴板中无文字 (CF_UNICODETEXT)";
+                    status = "错误：剪贴板中无文字 (CF_UNICODETEXT)";
                     finish();
                     return;
                 }
@@ -340,11 +422,11 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
 
         if (!img.empty()) {
             // ── 常驻引擎：复用同一 worker 进程，省掉每次的模型加载与进程等待 ──
-            const int idx = static_cast<int>(st.cfg.engine);
+            const int idx = static_cast<int>(cfg.engine);
             const std::string modelPath =
-                (idx == static_cast<int>(ocr_qf::EngineType::Tiny)) ? st.cfg.tiny_model_dir
-                                                                     : st.cfg.paddle_model_dir;
-            const std::string pythonPath = st.cfg.venv_python;
+                (idx == static_cast<int>(ocr_qf::EngineType::Tiny)) ? cfg.tiny_model_dir
+                                                                     : cfg.paddle_model_dir;
+            const std::string pythonPath = cfg.venv_python;
             const bool sameEngine = (g_engine != nullptr) && (g_engineIdx == idx)
                                     && (g_engineModel == modelPath) && (g_enginePython == pythonPath);
 
@@ -354,19 +436,19 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 if (g_engine) {
                     const auto tStop0 = std::chrono::steady_clock::now();
                     g_engine->stop();
-                    st.engineStopMs += std::chrono::duration<double, std::milli>(
+                    engineStopMs += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - tStop0).count();
                 }
-                g_engine = ocr_qf::createOcrEngine(st.cfg);
+                g_engine = ocr_qf::createOcrEngine(cfg);
                 const auto tStart = std::chrono::steady_clock::now();
-                if (!g_engine->start(st.cfg)) {
-                    st.status = "错误：OCR 引擎启动失败 (" + g_engine->name() + ")";
+                if (!g_engine->start(cfg)) {
+                    status = "错误：OCR 引擎启动失败 (" + g_engine->name() + ")";
                     g_engine.reset();
                     g_engineIdx = -1;
                     finish();
                     return;
                 }
-                st.engineStartMs = std::chrono::duration<double, std::milli>(
+                engineStartMs = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - tStart).count();
                 g_engineIdx = idx;
                 g_engineModel = modelPath;
@@ -377,68 +459,68 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             ocr_qf::OcrResult r = g_engine->recognize(img);
             diag::log("doWork: recognize done, ok=" + std::to_string(r.ok ? 1 : 0) + " error=\"" + r.error + "\" blocks=" + std::to_string(r.blocks.size()));
             const auto tOcrEnd = std::chrono::steady_clock::now();
-            st.ocrMs = std::chrono::duration<double, std::milli>(tOcrEnd - tOcr).count();
+            ocrMs = std::chrono::duration<double, std::milli>(tOcrEnd - tOcr).count();
             // 识别完成后不 stop，引擎常驻供下次复用（第二次起引擎启动≈0）。
             if (!r.ok) {
-                st.status = "OCR 失败: " + r.error;
+                status = "OCR 失败: " + r.error;
                 finish();
                 return;
             }
-            st.originalText = r.fullText();
-            st.blocks = r.blocks;
+            originalText = r.fullText();
+            blocks = r.blocks;
             // 可信度：各识别块置信度的算术平均
             if (!r.blocks.empty()) {
                 double sum = 0.0;
                 for (const auto& b : r.blocks) sum += b.confidence;
-                st.confidence = sum / static_cast<double>(r.blocks.size());
-                st.hasConfidence = true;
+                confidence = sum / static_cast<double>(r.blocks.size());
+                hasConfidence = true;
             }
         } else {
-            st.originalText = txt;
+            originalText = txt;
             // 剪贴板文字输入无识别块，无可信度
-            st.hasConfidence = false;
+            hasConfidence = false;
         }
 
-        if (!st.originalText.empty() && !st.cfg.target_lang.empty() && st.cfg.enable_translate) {
-            auto tr = createTranslator(st.cfg);
-            if (tr->start(st.cfg)) {
+        if (!originalText.empty() && !cfg.target_lang.empty() && cfg.enable_translate) {
+            auto tr = createTranslator(cfg);
+            if (tr->start(cfg)) {
                 const auto tTr = std::chrono::steady_clock::now();
                 ocr_qf::TranslateResult trRes =
-                    tr->translate(st.originalText, st.cfg.source_lang, st.cfg.target_lang);
+                    tr->translate(originalText, cfg.source_lang, cfg.target_lang);
                 const auto tTrEnd = std::chrono::steady_clock::now();
-                st.translateMs = std::chrono::duration<double, std::milli>(tTrEnd - tTr).count();
+                translateMs = std::chrono::duration<double, std::milli>(tTrEnd - tTr).count();
                 tr->stop();
-                st.translatedText = trRes.ok ? trRes.text : ("翻译失败: " + trRes.error);
-                st.translationOk = trRes.ok;
+                translatedText = trRes.ok ? trRes.text : ("翻译失败: " + trRes.error);
+                translationOk = trRes.ok;
             } else {
-                st.translatedText = "翻译器启动失败";
+                translatedText = "翻译器启动失败";
             }
-        } else if (st.originalText.empty()) {
-            st.translatedText = "(无输入)";
-        } else if (!st.cfg.enable_translate) {
-            st.translatedText = "(已禁用翻译)";
+        } else if (originalText.empty()) {
+            translatedText = "(无输入)";
+        } else if (!cfg.enable_translate) {
+            translatedText = "(已禁用翻译)";
         } else {
-            st.translatedText = "(目标语言为空，跳过翻译)";
+            translatedText = "(目标语言为空，跳过翻译)";
         }
 
         const auto tEnd = std::chrono::steady_clock::now();
-        st.totalMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
+        totalMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
 
-        st.status = std::string("完成 | 引擎:") + kEngineNames[static_cast<int>(st.cfg.engine)]
-                  + " | 后端:" + kBackendNames[static_cast<int>(st.cfg.translate_backend)]
-                  + " | 源:" + kSourceNames[st.inputSource];
+        status = std::string("完成 | 引擎:") + kEngineNames[static_cast<int>(cfg.engine)]
+                  + " | 后端:" + kBackendNames[static_cast<int>(cfg.translate_backend)]
+                  + " | 源:" + kSourceNames[inputSource];
 
         // ── 识别后自动复制 ──
         // 开启时：翻译有效则复制译文，否则复制原始识别文本；关闭时不复制。
-        if (st.cfg.auto_copy && !st.originalText.empty()) {
-            const bool useTranslation = st.cfg.enable_translate && st.translationOk;
-            const std::string& copyText = useTranslation ? st.translatedText : st.originalText;
+        if (cfg.auto_copy && !originalText.empty()) {
+            const bool useTranslation = cfg.enable_translate && translationOk;
+            const std::string& copyText = useTranslation ? translatedText : originalText;
             setClipboardText(copyText);
-            st.status += std::string(" | 已自动复制") + (useTranslation ? "（译文）" : "（原文）");
+            status += std::string(" | 已自动复制") + (useTranslation ? "（译文）" : "（原文）");
             diag::log(std::string("auto_copy: copied ") + (useTranslation ? "translation" : "original") + " len=" + std::to_string(copyText.size()));
         }
     } catch (const std::exception& e) {
-        st.status = std::string("异常: ") + e.what();
+        status = std::string("异常: ") + e.what();
     }
 
     finish();
@@ -451,15 +533,21 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
 void runFlow(AppState& st, int source) {
     if (g_busy.exchange(true, std::memory_order_relaxed)) return;
 
-    st.inputSource = source;
-    st.status = source == 0 ? "正在准备截图..." : "正在读取剪贴板...";
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        st.inputSource = source;
+        st.status = source == 0 ? "正在准备截图..." : "正在读取剪贴板...";
+    }
     app::requestUpdate();
     diag::log("flow start, inputSource=" + std::to_string(source));
 
     std::vector<unsigned char> shot;
     if (source == 0) {
         // 截图：worker 线程创建覆盖窗并泵送，阻塞到用户完成选择，随后跑 OCR/翻译。
-        st.status = "请在屏幕上左键单击（取窗口/元素）或长按拖拽框选...";
+        {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            st.status = "请在屏幕上左键单击（取窗口/元素）或长按拖拽框选...";
+        }
         app::requestUpdate();
         std::thread([s = &st]() {
             diag::log("worker thread: calling captureScreenRegion");
@@ -468,8 +556,12 @@ void runFlow(AppState& st, int source) {
             doWork(*s, std::move(shot));
         }).detach();
     } else {
-        // 剪贴板图/文字：直接读取并跑 doWork（doWork 内部按 inputSource 分派）。
-        doWork(st, {});
+        // 剪贴板图/文字：同样丢进 worker 线程跑 doWork（doWork 内部按 inputSource 分派）。
+        // 与截图路径一致，避免 OCR/翻译在主 UI 线程同步执行导致窗口冻结数秒。
+        std::thread([s = &st]() {
+            diag::log("worker thread: clipboard source=" + std::to_string(s->inputSource));
+            doWork(*s, {});
+        }).detach();
     }
 }
 
@@ -488,16 +580,21 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
     auto& st = ui.state<AppState>("app_state");
 
     if (!g_configLoaded) {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
         loadConfig(st);
         g_configLoaded = true;
         startRefreshThread();
         if (std::getenv("OCRQF_SELFTEST") != nullptr) runSelfTest();  // 自测：复现真实 App 环境下的截图路径
     }
 
+    // ── 渲染快照：worker 会并发写 status/文本/块/耗时/可信度等，这里一次性锁内读入局部，
+    //    后续渲染全程从 rs 读，避免渲染中途读到「半写」的字符串（数据竞争）。──
+    RenderState rs = snapshotState(st);
+
     const auto th = components::theme::dark();
 
     // ── 全局基准字号：所有文本按 13.0 为基准等比缩放 ──
-    const float fs = st.cfg.font_size;          // 用户可调基准字号
+    const float fs = rs.cfg.font_size;          // 用户可调基准字号
     const float scale = fs / 13.0f;             // 相对默认基准 13px 的缩放比例
     auto font = [scale](float base) { return base * scale; }; // 缩放某个基准字号
 
@@ -551,7 +648,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                     auto navRec = components::button(ui, "nav_rec");
                     navRec.icon(0xF002).text("识别")
                           .size(SB_W - 2.0f * SB_PAD, 44.0f)
-                          .fontSize(font(14.0f)).theme(th, st.currentTab == 0);
+                          .fontSize(font(14.0f)).theme(th, rs.currentTab == 0);
                     navRec.onClick([&st]() {
                         st.currentTab = 0;
                         app::requestUpdate();
@@ -575,7 +672,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                .width(core::SizeValue::fill()).height(core::SizeValue::fill())
                .padding(MAIN_PAD).gap(12.0f)
                .content([&] {
-                const char* pageTitle = st.currentTab == 0 ? "识别工作台" : "设置";
+                const char* pageTitle = rs.currentTab == 0 ? "识别工作台" : "设置";
                 ui.text("main.title")
                    .text(pageTitle).fontSize(font(20.0f)).fontWeight(700)
                    .color(th.text).build();
@@ -628,13 +725,14 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                         in.size(inW, 34.0f).fontSize(font(13.0f))
                           .value(field).placeholder(label).theme(th);
                         in.onChange([&st, &field](const std::string& v) {
+                            std::lock_guard<std::mutex> lock(g_stateMtx);
                             field = v;
                             ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
                         });
                         in.build();
                     };
 
-                    if (st.currentTab == 0) {
+                    if (rs.currentTab == 0) {
                         // ── 卡片 1：识别配置 ──
                         addCard("card_config", "识别配置", [&]() {
                             auto segEngine = components::segmented(ui2, "seg_engine");
@@ -642,6 +740,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                       .selected(static_cast<int>(st.cfg.engine))
                                       .size(inW, 38.0f).fontSize(font(13.0f)).theme(th);
                             segEngine.onChange([&st](int idx) {
+                                std::lock_guard<std::mutex> lock(g_stateMtx);
                                 st.cfg.engine = static_cast<ocr_qf::EngineType>(idx);
                                 ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
                                 app::requestUpdate();
@@ -653,6 +752,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                      .selected(static_cast<int>(st.cfg.translate_backend))
                                      .size(inW, 38.0f).fontSize(font(13.0f)).theme(th);
                             segTrans.onChange([&st](int idx) {
+                                std::lock_guard<std::mutex> lock(g_stateMtx);
                                 st.cfg.translate_backend = static_cast<ocr_qf::TranslateBackend>(idx);
                                 ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
                                 app::requestUpdate();
@@ -698,8 +798,14 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             btnCopyOcr.icon(0xF0C5).text("复制OCR内容")
                                    .size(inW, 38.0f).fontSize(font(14.0f)).theme(th, true);
                             btnCopyOcr.onClick([&st]() {
-                                if (!st.originalText.empty()) {
-                                    setClipboardText(st.originalText);
+                                std::string text;
+                                {
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                                    text = st.originalText;
+                                }
+                                if (!text.empty()) {
+                                    setClipboardText(text);
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
                                     st.status = "OCR 内容已复制到剪贴板";
                                     app::requestUpdate();
                                 }
@@ -710,8 +816,14 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             btnCopyTrans.icon(0xF0C5).text("复制翻译")
                                    .size(inW, 38.0f).fontSize(font(14.0f)).theme(th, true);
                             btnCopyTrans.onClick([&st]() {
-                                if (!st.translatedText.empty()) {
-                                    setClipboardText(st.translatedText);
+                                std::string text;
+                                {
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                                    text = st.translatedText;
+                                }
+                                if (!text.empty()) {
+                                    setClipboardText(text);
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
                                     st.status = "译文已复制到剪贴板";
                                     app::requestUpdate();
                                 }
@@ -722,7 +834,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                .color(components::theme::withOpacity(th.text, 0.72f))
                                .horizontalAlign(core::HorizontalAlign::Left).build();
                             ui2.text("txt_orig")
-                               .text(st.originalText.empty() ? "(无)" : st.originalText)
+                               .text(rs.originalText.empty() ? "(无)" : rs.originalText)
                                .fontSize(font(13.0f)).width(core::SizeValue::fill())
                                .maxLines(0).wrap(true).color(th.text).build();
 
@@ -730,7 +842,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                .color(components::theme::withOpacity(th.text, 0.72f))
                                .horizontalAlign(core::HorizontalAlign::Left).build();
                             ui2.text("txt_trans")
-                               .text(st.translatedText.empty() ? "(无)" : st.translatedText)
+                               .text(rs.translatedText.empty() ? "(无)" : rs.translatedText)
                                .fontSize(font(13.0f)).width(core::SizeValue::fill())
                                .maxLines(0).wrap(true).color(th.text).build();
                         });
@@ -770,18 +882,18 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                .content([&] {
                                 ui2.column("mcol_1").width(third).gap(gap)
                                    .alignItems(core::Align::CENTER).content([&] {
-                                        tile("m_start", "引擎启动", fmtMs(st.engineStartMs), false);
-                                        tile("m_conf", "可信度", fmtConfidence(st), false);
+                                        tile("m_start", "引擎启动", fmtMs(rs.engineStartMs), false);
+                                        tile("m_conf", "可信度", fmtConfidence(rs), false);
                                     });
                                 ui2.column("mcol_2").width(third).gap(gap)
                                    .alignItems(core::Align::CENTER).content([&] {
-                                        tile("m_ocr", "OCR 耗时", fmtMs(st.ocrMs), false);
-                                        tile("m_trans", "翻译耗时", fmtMs(st.translateMs), false);
+                                        tile("m_ocr", "OCR 耗时", fmtMs(rs.ocrMs), false);
+                                        tile("m_trans", "翻译耗时", fmtMs(rs.translateMs), false);
                                     });
                                 ui2.column("mcol_3").width(third).gap(gap)
                                    .alignItems(core::Align::CENTER).content([&] {
-                                        tile("m_stop", "引擎关闭", fmtMs(st.engineStopMs), false);
-                                        tile("m_total", "总耗时", fmtMs(st.totalMs), true);
+                                        tile("m_stop", "引擎关闭", fmtMs(rs.engineStopMs), false);
+                                        tile("m_total", "总耗时", fmtMs(rs.totalMs), true);
                                     });
                             });
                         });
@@ -792,17 +904,18 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                         addCard("card_ui", "界面", [&]() {
                             char fsLabel[48];
                             std::snprintf(fsLabel, sizeof(fsLabel), "当前字号：%g px（应用于全界面文本）",
-                                          st.cfg.font_size);
+                                          rs.cfg.font_size);
                             ui2.text("fontsize_label").text(fsLabel).fontSize(font(12.0f))
                                .width(core::SizeValue::fill()).wrap(true)
                                .color(components::theme::withOpacity(th.text, 0.72f))
                                .horizontalAlign(core::HorizontalAlign::Left).build();
                             auto fsSlider = components::slider(ui2, "slider_fontsize");
-                            fsSlider.value(st.cfg.font_size)
+                            fsSlider.value(rs.cfg.font_size)
                                     .range(10.0f, 40.0f)
                                     .step(1.0f)
                                     .size(inW, 28.0f).theme(th);
                             fsSlider.onChange([&st](float v) {
+                                std::lock_guard<std::mutex> lock(g_stateMtx);
                                 st.cfg.font_size = v;
                                 ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
                                 app::requestUpdate();
@@ -818,6 +931,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                   .selected(static_cast<int>(st.cfg.ai_provider))
                                   .size(inW, 38.0f).fontSize(font(11.0f)).theme(th);
                             segAi.onChange([&st](int idx) {
+                                std::lock_guard<std::mutex> lock(g_stateMtx);
                                 st.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
                                 ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
                                 app::requestUpdate();
@@ -842,6 +956,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                 .checked(st.cfg.auto_copy)
                                 .size(inW, 32.0f).fontSize(font(13.0f)).theme(th);
                             chkAutoCopy.onChange([&st](bool on) {
+                                std::lock_guard<std::mutex> lock(g_stateMtx);
                                 st.cfg.auto_copy = on;
                                 ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
                                 app::requestUpdate();
@@ -870,7 +985,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 scroll.build();
 
                 ui.text("status_line")
-                   .text(st.status)
+                   .text(rs.status)
                    .fontSize(font(13.0f))
                    .color(components::theme::withOpacity(th.text, 0.85f))
                    .overflow(core::overflow::Ellipsis)
