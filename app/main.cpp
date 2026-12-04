@@ -574,15 +574,17 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
 
                         // ── 卡片 3：结果 ──
                         addCard("card_result", "识别结果", [&]() {
-                            // 复制按钮放在卡片最上方，避免 OCR/译文很长时按钮被推到底部
-                            // 需要滚动很久才能点到。
+                            // 复制按钮放在卡片最上方，避免 OCR/译文很长时按钮被推到底部、需要滚动很久才能点到。
+                            // 根据「执行翻译」开关决定复制内容：开启 → 译文，关闭 → 识别原文。
                             auto btnCopy = components::button(ui2, "btn_copy");
-                            btnCopy.icon(0xF0C5).text("复制译文到剪贴板")
+                            btnCopy.icon(0xF0C5)
+                                   .text(st.cfg.enable_translate ? "复制译文到剪贴板" : "复制识别结果到剪贴板")
                                    .size(inW, 38.0f).fontSize(font(14.0f)).theme(th, false);
                             btnCopy.onClick([&st]() {
-                                if (!st.translatedText.empty()) {
-                                    setClipboardText(st.translatedText);
-                                    st.status = "译文已复制到剪贴板";
+                                const std::string& content = st.cfg.enable_translate ? st.translatedText : st.originalText;
+                                if (!content.empty()) {
+                                    setClipboardText(content);
+                                    st.status = st.cfg.enable_translate ? "译文已复制到剪贴板" : "识别结果已复制到剪贴板";
                                     app::requestUpdate();
                                 }
                             });
