@@ -378,11 +378,16 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                   .padding(12.0f)
                   .gap(8.0f)
                   .content([&] {
+        // ── 全局基准字号：所有文本按 13.0 为基准等比缩放 ──
+        const float fs = st.cfg.font_size;      // 用户可调基准字号
+        const float scale = fs / 13.0f;         // 相对默认基准 13px 的缩放比例
+        auto font = [scale](float base) { return base * scale; }; // 缩放某个基准字号
+
         // ── 顶部标签导航：把「识别」与「设置」拆到两个页面 ──
         auto tabs = components::tabs(ui, "tabs");
         tabs.items({"识别", "设置"})
              .selected(st.currentTab)
-             .size(viewW, 44.0f).theme(th);
+             .size(viewW, 44.0f).fontSize(font(14.0f)).theme(th);
         tabs.onChange([&st](int idx) {
             st.currentTab = idx;
             app::requestUpdate();
@@ -395,22 +400,22 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
               .theme(th)
               .content([&](eui::Ui& ui2, float contentW, float) {
             const float w = std::max(200.0f, contentW - 28.0f);
-            const float fs = st.cfg.font_size; // 结果文本字号（可设置）
+            // fs / scale / font 来自 root content，作用于全界面文本
 
             auto header = [&](const char* id, const char* text) {
-                ui2.text(id).text(text).fontSize(16.0f)
+                ui2.text(id).text(text).fontSize(font(16.0f))
                    .fontWeight(700).color(th.primary).build();
             };
             auto hint = [&](const char* id, const char* text) {
-                ui2.text(id).text(text).fontSize(12.0f)
+                ui2.text(id).text(text).fontSize(font(12.0f))
                    .color(components::theme::withOpacity(th.text, 0.62f)).build();
             };
             auto addInput = [&](const char* id, const char* label, std::string& field) {
                 ui2.text(std::string(id) + ".label")
-                    .text(label).fontSize(12.0f)
+                    .text(label).fontSize(font(12.0f))
                     .color(components::theme::withOpacity(th.text, 0.72f)).build();
                 auto in = components::input(ui2, id);
-                in.size(w, 32.0f).fontSize(13.0f).value(field).placeholder(label).theme(th);
+                in.size(w, 32.0f).fontSize(font(13.0f)).value(field).placeholder(label).theme(th);
                 in.onChange([&st, &field](const std::string& v) {
                     field = v;
                     ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
@@ -424,7 +429,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 auto segEngine = components::segmented(ui2, "seg_engine");
                 segEngine.items({"tiny", "paddle", "ai"})
                           .selected(static_cast<int>(st.cfg.engine))
-                          .size(w, 36.0f).theme(th);
+                          .size(w, 36.0f).fontSize(font(13.0f)).theme(th);
                 segEngine.onChange([&st](int idx) {
                     st.cfg.engine = static_cast<ocr_qf::EngineType>(idx);
                     ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
@@ -436,7 +441,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 auto segTrans = components::segmented(ui2, "seg_trans");
                 segTrans.items({"mymemory", "onlineapi", "localhttp", "llamacpp"})
                          .selected(static_cast<int>(st.cfg.translate_backend))
-                         .size(w, 36.0f).theme(th);
+                         .size(w, 36.0f).fontSize(font(13.0f)).theme(th);
                 segTrans.onChange([&st](int idx) {
                     st.cfg.translate_backend = static_cast<ocr_qf::TranslateBackend>(idx);
                     ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
@@ -448,7 +453,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 auto segInput = components::segmented(ui2, "seg_input");
                 segInput.items({"截图", "剪贴板图", "剪贴板文字"})
                          .selected(st.inputSource)
-                         .size(w, 36.0f).theme(th);
+                         .size(w, 36.0f).fontSize(font(13.0f)).theme(th);
                 segInput.onChange([&st](int idx) {
                     st.inputSource = idx;
                     app::requestUpdate();
@@ -460,7 +465,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
 
                 auto btnShot = components::button(ui2, "btn_shot");
                 btnShot.text("① 截图到剪贴板（Win+Shift+S）")
-                       .size(w, 38.0f).theme(th, false);
+                       .size(w, 38.0f).fontSize(font(17.0f)).theme(th, false);
                 btnShot.onClick([&st]() {
                     sendScreenshotHotkey();
                     st.status = "已发送截图快捷键，框选后点「开始识别并翻译」";
@@ -470,7 +475,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
 
                 auto btnStart = components::button(ui2, "btn_start");
                 btnStart.text("② 开始识别并翻译")
-                        .size(w, 44.0f).theme(th, true);
+                        .size(w, 44.0f).fontSize(font(19.0f)).theme(th, true);
                 btnStart.onClick([&st]() {
                     if (g_busy.exchange(true, std::memory_order_relaxed)) return;
                     std::thread([](AppState* s) { doWork(*s); }, &st).detach();
@@ -478,18 +483,18 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 btnStart.build();
 
                 header("hdr_result", "结果");
-                ui2.text("lbl_orig").text("── 原文 ──").fontSize(13.0f)
+                ui2.text("lbl_orig").text("── 原文 ──").fontSize(font(13.0f))
                    .color(th.text).build();
                 ui2.text("txt_orig")
                    .text(st.originalText.empty() ? "(无)" : st.originalText)
-                   .fontSize(fs).width(w).maxLines(0).wrap(true)
+                   .fontSize(font(13.0f)).width(w).maxLines(0).wrap(true)
                    .color(th.text).build();
 
-                ui2.text("lbl_trans").text("── 译文 ──").fontSize(13.0f)
+                ui2.text("lbl_trans").text("── 译文 ──").fontSize(font(13.0f))
                    .color(th.text).build();
                 ui2.text("txt_trans")
                    .text(st.translatedText.empty() ? "(无)" : st.translatedText)
-                   .fontSize(fs).width(w).maxLines(0).wrap(true)
+                   .fontSize(font(13.0f)).width(w).maxLines(0).wrap(true)
                    .color(th.text).build();
 
                 auto btnCopy = components::button(ui2, "btn_copy");
@@ -507,16 +512,16 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 // ── 性能指标：OCR/翻译耗时、可信度、总耗时 ──
                 header("hdr_metrics", "性能指标");
                 ui2.text("m_ocr")
-                   .text("OCR 耗时：" + fmtMs(st.ocrMs)).fontSize(13.0f)
+                   .text("OCR 耗时：" + fmtMs(st.ocrMs)).fontSize(font(13.0f))
                    .color(th.text).build();
                 ui2.text("m_trans")
-                   .text("翻译耗时：" + fmtMs(st.translateMs)).fontSize(13.0f)
+                   .text("翻译耗时：" + fmtMs(st.translateMs)).fontSize(font(13.0f))
                    .color(th.text).build();
                 ui2.text("m_conf")
-                   .text("可信度：" + fmtConfidence(st)).fontSize(13.0f)
+                   .text("可信度：" + fmtConfidence(st)).fontSize(font(13.0f))
                    .color(th.text).build();
                 ui2.text("m_total")
-                   .text("总耗时：" + fmtMs(st.totalMs)).fontSize(14.0f)
+                   .text("总耗时：" + fmtMs(st.totalMs)).fontSize(font(14.0f))
                    .fontWeight(700).color(th.primary).build();
 
                 hint("hint_rec", "提示：截图模式会发送 Win+Shift+S；框选完成后再点开始按钮。");
@@ -527,13 +532,13 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
 
                 header("hdr_fontsize", "界面字体大小");
                 char fsLabel[48];
-                std::snprintf(fsLabel, sizeof(fsLabel), "当前字号：%g px（应用于结果文本）",
+                std::snprintf(fsLabel, sizeof(fsLabel), "当前字号：%g px（应用于全界面文本）",
                               st.cfg.font_size);
-                ui2.text("fontsize_label").text(fsLabel).fontSize(12.0f)
+                ui2.text("fontsize_label").text(fsLabel).fontSize(font(12.0f))
                    .color(components::theme::withOpacity(th.text, 0.72f)).build();
                 auto fsSlider = components::slider(ui2, "slider_fontsize");
                 fsSlider.value(st.cfg.font_size)
-                        .range(10.0f, 28.0f)
+                        .range(10.0f, 40.0f)
                         .step(1.0f)
                         .size(w, 28.0f).theme(th);
                 fsSlider.onChange([&st](float v) {
@@ -547,7 +552,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 auto segAi = components::segmented(ui2, "seg_ai_provider");
                 segAi.items({"OpenAiCompatible", "Doubao", "Kimi", "Zhipu", "Ollama"})
                       .selected(static_cast<int>(st.cfg.ai_provider))
-                      .size(w, 36.0f).theme(th);
+                      .size(w, 36.0f).fontSize(font(13.0f)).theme(th);
                 segAi.onChange([&st](int idx) {
                     st.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
                     ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
@@ -583,7 +588,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
 
         ui.text("status_line")
            .text(st.status)
-           .fontSize(13.0f)
+           .fontSize(font(13.0f))
            .color(components::theme::withOpacity(th.text, 0.85f))
            .overflow(core::overflow::Ellipsis)
            .align(eui::Align::CENTER, eui::Align::CENTER)
