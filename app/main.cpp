@@ -431,6 +431,35 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
     finish();
 }
 
+// 统一的流程启动入口：三个按钮（截图 / 粘贴图 / 粘贴文字）各自触发对应输入源。
+// 截图源需要弹出全屏覆盖层，必须在「独立线程 + 专属阻塞消息循环」里创建与泵送，
+// 不能在 EUI-NEO（GLFW）的主线程 onClick 内嵌套跑消息循环（与 Greenshot/Snipaste 一致）。
+// 剪贴板图/文字源无覆盖层，直接在同一线程读取剪贴板后跑 doWork。
+void runFlow(AppState& st, int source) {
+    if (g_busy.exchange(true, std::memory_order_relaxed)) return;
+
+    st.inputSource = source;
+    st.status = source == 0 ? "正在准备截图..." : "正在读取剪贴板...";
+    app::requestUpdate();
+    diag::log("flow start, inputSource=" + std::to_string(source));
+
+    std::vector<unsigned char> shot;
+    if (source == 0) {
+        // 截图：worker 线程创建覆盖窗并泵送，阻塞到用户完成选择，随后跑 OCR/翻译。
+        st.status = "请在屏幕上左键单击（取窗口/元素）或长按拖拽框选...";
+        app::requestUpdate();
+        std::thread([s = &st]() {
+            diag::log("worker thread: calling captureScreenRegion");
+            auto shot = ocr_qf::captureScreenRegion();
+            diag::log("worker thread: captureScreenRegion returned, shot size=" + std::to_string(shot.size()));
+            doWork(*s, std::move(shot));
+        }).detach();
+    } else {
+        // 剪贴板图/文字：直接读取并跑 doWork（doWork 内部按 inputSource 分派）。
+        doWork(st, {});
+    }
+}
+
 } // namespace
 
 const DslAppConfig& dslAppConfig() {
@@ -614,71 +643,64 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             });
                             segTrans.build();
 
-                            auto segInput = components::segmented(ui2, "seg_input");
-                            segInput.items({"截图", "剪贴板图", "剪贴板文字"})
-                                     .selected(st.inputSource)
-                                     .size(inW, 38.0f).fontSize(font(13.0f)).theme(th);
-                            segInput.onChange([&st](int idx) {
-                                st.inputSource = idx;
-                                app::requestUpdate();
-                            });
-                            segInput.build();
-
                             addInput("input_src_lang", "源语言（auto 表示自动检测）", st.cfg.source_lang);
                             addInput("input_target_lang", "目标语言（如 zh-CN）", st.cfg.target_lang);
                         });
 
                         // ── 卡片 2：执行 ──
-                        addCard("card_run", "执行", [&]() {
-                            auto btnStart = components::button(ui2, "btn_start");
-                            btnStart.icon(0xF061).text("开始识别并翻译")
-                                    .size(inW, 48.0f).fontSize(font(16.0f)).theme(th, true);
-                            btnStart.onClick([&st]() {
-                                if (g_busy.exchange(true, std::memory_order_relaxed)) return;
+                        addCard("card_run", "截图选项", [&]() {
+                            // 三个按钮各自直接触发对应输入源流程（runFlow）。
+                            // 输入按钮统一用中性色（surface，theme(th,false)），
+                            // 与下方蓝色（primary）复制按钮形成视觉对比。
+                            auto btnShot = components::button(ui2, "btn_shot");
+                            btnShot.icon(0xF061).text("截图")
+                                   .size(inW, 48.0f).fontSize(font(16.0f)).theme(th, false);
+                            btnShot.onClick([&st]() { runFlow(st, 0); });
+                            btnShot.build();
 
-                                st.status = "正在准备截图...";
-                                app::requestUpdate();
-                                diag::log("btn_start clicked, inputSource=" + std::to_string(st.inputSource));
+                            auto btnPasteImg = components::button(ui2, "btn_paste_img");
+                            btnPasteImg.icon(0xF03E).text("粘贴")
+                                   .size(inW, 48.0f).fontSize(font(16.0f)).theme(th, false);
+                            btnPasteImg.onClick([&st]() { runFlow(st, 1); });
+                            btnPasteImg.build();
 
-                                // 关键：覆盖窗口必须在「独立线程 + 专属阻塞消息循环」里创建与泵送，
-                                // 不能在 EUI-NEO（GLFW）的主线程 onClick 内嵌套跑消息循环，
-                                // 否则会与主窗口的消息泵互相干扰，表现为「无效果、无后续」。
-                                // 与 Greenshot/Snipaste 的线程模型一致：独立线程创建覆盖窗，
-                                // GetMessage 阻塞到用户完成选择，随后在同一线程上跑 OCR/翻译。
-                                std::thread([s = &st]() {
-                                    std::vector<unsigned char> shot;
-                                    if (s->inputSource == 0) {
-                                        s->status = "请在屏幕上左键单击（取窗口/元素）或长按拖拽框选...";
-                                        app::requestUpdate();
-                                        diag::log("worker thread: calling captureScreenRegion");
-                                        shot = ocr_qf::captureScreenRegion();
-                                        diag::log("worker thread: captureScreenRegion returned, shot size=" + std::to_string(shot.size()));
-                                    }
-                                    doWork(*s, shot);
-                                }).detach();
-                            });
-                            btnStart.build();
+                            auto btnPasteText = components::button(ui2, "btn_paste_text");
+                            btnPasteText.icon(0xF0F6).text("粘贴")
+                                   .size(inW, 48.0f).fontSize(font(16.0f)).theme(th, false);
+                            btnPasteText.onClick([&st]() { runFlow(st, 2); });
+                            btnPasteText.build();
 
-                            hint("hint_rec", "截图模式：点开始后弹出全屏选择层，左键单击取窗口/元素，左键长按拖拽框选，Esc/右键取消。");
+                            hint("hint_rec", "截图：弹出全屏选择层，左键单击取窗口/元素或长按拖拽框选，Esc/右键取消。粘贴：读取剪贴板中的图片/文字。");
                         });
 
                         // ── 卡片 3：结果 ──
                         addCard("card_result", "识别结果", [&]() {
                             // 复制按钮放在卡片最上方，避免 OCR/译文很长时按钮被推到底部、需要滚动很久才能点到。
-                            // 根据「执行翻译」开关决定复制内容：开启 → 译文，关闭 → 识别原文。
-                            auto btnCopy = components::button(ui2, "btn_copy");
-                            btnCopy.icon(0xF0C5)
-                                   .text(st.cfg.enable_translate ? "复制译文到剪贴板" : "复制识别结果到剪贴板")
-                                   .size(inW, 38.0f).fontSize(font(14.0f)).theme(th, false);
-                            btnCopy.onClick([&st]() {
-                                const std::string& content = st.cfg.enable_translate ? st.translatedText : st.originalText;
-                                if (!content.empty()) {
-                                    setClipboardText(content);
-                                    st.status = st.cfg.enable_translate ? "译文已复制到剪贴板" : "识别结果已复制到剪贴板";
+                            // 拆分为两个按钮：复制 OCR 原文 / 复制译文。
+                            // 用主题强调色（primary，蓝色）区别于「截图选项」的中性输入按钮。
+                            auto btnCopyOcr = components::button(ui2, "btn_copy_ocr");
+                            btnCopyOcr.icon(0xF0C5).text("复制OCR内容")
+                                   .size(inW, 38.0f).fontSize(font(14.0f)).theme(th, true);
+                            btnCopyOcr.onClick([&st]() {
+                                if (!st.originalText.empty()) {
+                                    setClipboardText(st.originalText);
+                                    st.status = "OCR 内容已复制到剪贴板";
                                     app::requestUpdate();
                                 }
                             });
-                            btnCopy.build();
+                            btnCopyOcr.build();
+
+                            auto btnCopyTrans = components::button(ui2, "btn_copy_trans");
+                            btnCopyTrans.icon(0xF0C5).text("复制翻译")
+                                   .size(inW, 38.0f).fontSize(font(14.0f)).theme(th, true);
+                            btnCopyTrans.onClick([&st]() {
+                                if (!st.translatedText.empty()) {
+                                    setClipboardText(st.translatedText);
+                                    st.status = "译文已复制到剪贴板";
+                                    app::requestUpdate();
+                                }
+                            });
+                            btnCopyTrans.build();
 
                             ui2.text("lbl_orig").text("── 原文 ──").fontSize(font(12.0f))
                                .color(components::theme::withOpacity(th.text, 0.72f))
