@@ -1,0 +1,758 @@
+# OCR_qf 完整使用指南（四种形态）
+
+> 本文档是 OCR_qf 的**主使用文档**，完整覆盖 **GUI / CLI / HTTP / DLL** 四种部署形态：每种形态的设计思路、优缺点、调用方式、代码示例，以及统一的错误码 / 结果 JSON / 配置 / 构建 / 部署 / 性能对比。
+>
+> 分形态文档保留供深入阅读：[`CLI_USAGE.md`](CLI_USAGE.md)、[`HTTP_API_USAGE.md`](HTTP_API_USAGE.md)、[`DLL_USAGE.md`](DLL_USAGE.md)、[`INTEGRATION_GUIDE.md`](INTEGRATION_GUIDE.md)、[`engines/onnx/README.md`](../engines/onnx/README.md)。
+
+---
+
+## 1. 架构总览
+
+OCR_qf 是一个基于 C++17 的 OCR + 翻译工具，核心思想是 **"一套核心逻辑，四种部署形态"**——OCR 识别与翻译的实现全部收拢在 `core/` + `engines/`（无 UI 依赖的纯 C++），四种形态只是不同的"外壳"：
+
+```
+                    ┌─────────────────────────────────────────────┐
+                    │            core / engines（共享核心）          │
+                    │  ocr_engine.cpp（引擎调度）                    │
+                    │  translator.cpp（翻译后端调度）                 │
+                    │  session.cpp（门面：配置/OCR/翻译/JSON/常驻）    │
+                    │  engines/{tiny,paddle,ai,onnx}                │
+                    │  engines/translate/（4 个翻译后端）            │
+                    └─────────────────────────────────────────────┘
+                              │ 复用
+     ┌────────────────────────┼────────────────────────────┐
+     ▼                        ▼                   ▼              ▼
+   GUI (OCR_qf.exe)      CLI (ocr_qf_cli.exe)  HTTP (ocr_qf_http.exe)  DLL (ocr_qf_api.dll)
+   EUI-NEO 图形界面       一次性进程           常驻 RESTful 服务         纯 C ABI 库（宿主内嵌）
+```
+
+**分层设计**：
+
+| 层 | 内容 | 说明 |
+|---|---|---|
+| **数据/配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value） |
+| **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥） |
+| **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
+| **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`（`start`/`recognize`/`stop`/`name`） |
+| **外壳层** | `app/`（GUI）、`cli/`、`http/`、`dll/` | 四种形态各自的入口，复用核心层 |
+
+### 1.1 四引擎
+
+| 引擎 | 实现方式 | 模型 | 冷启动（start） | OCR 识别 | 依赖 |
+|---|---|---|---|---|---|
+| `tiny` | Python 子进程（PaddleOCR 轻量模型） | `assets/models/PP-OCRv6_tiny` | ~2–5s | ~150–250ms | `runtime/python/` + `engines/tiny_worker/` |
+| `paddle` | 外部 exe（PaddleOCR 高精度） | `engines/paddle/models` | ~3–10s | ~150–250ms | `engines/paddle/PaddleOCR-json.exe` |
+| `ai` | 大模型（OpenAI 兼容 / Doubao / Kimi / Zhipu / Ollama） | 远端 LLM | 视网络 | 视网络 | 远端 API（`ai.*`） |
+| `onnx` | **原生 C++ ONNX Runtime**（ORT C API 动态加载，无 Python 子进程） | `assets/models/PP-OCRv6_tiny`（`det/rec.onnx`） | **~0.3s** | ~150–250ms | `engines/onnx/runtime/onnxruntime.dll` + `opencv_world455.dll` |
+
+> **onnx 引擎定位**：与 tiny/paddle 使用**同一份模型**（PP-OCRv6_tiny），但完全用 C++ 在进程内推理，不依赖 Python 子进程——冷启动比 tiny/paddle 快约 20 倍（~0.3s vs ~6s），OCR 识别本身三家速度相近。onnx 在 `onnxruntime_providers_cuda.dll` 存在时自动启用 CUDA 执行器，缺失时回退 CPU。
+>
+> **分段基准**：`ocr_qf_bench.exe`（`bench/bench_main.cpp`）直接调用引擎 `start / recognize / stop` 三段分别计时（CLI/HTTP/DLL 的门面每次进程都重载模型，无法分段），`--image <png> --runs N` 可指定图片与次数。
+
+### 1.2 四翻译后端
+
+| 后端 | 说明 | 依赖 |
+|---|---|---|
+| `mymemory` | MyMemory 免费翻译（免 API Key，默认） | 外网 |
+| `onlineapi` | 通用在线翻译 API | 外网 + API Key |
+| `localhttp` | 本地 HTTP 翻译服务 | 本地服务 |
+| `llamacpp` | 本地大模型（llama.cpp） | 本地 exe + 模型 |
+
+---
+
+## 2. 四种形态总览对比
+
+| 对比项 | GUI | CLI | HTTP | DLL |
+|---|---|---|---|---|
+| **部署形态** | 独立 GUI 进程（EUI-NEO） | 独立 exe（一次性） | 独立服务进程（常驻） | 宿主进程内链接/加载 |
+| **子系统** | WINDOWS（无 stdout） | CONSOLE（有 stdout） | CONSOLE（有 stdout） | 库（无独立进程） |
+| **调用方式** | 双击 / `OCR_qf.exe` | `subprocess` / `CreateProcess` | HTTP 请求（curl/fetch/requests） | 函数调用（C ABI / ctypes / P/Invoke） |
+| **引擎生命周期** | 常驻（GUI 会话内复用） | 每次调用重新 start/stop | 服务常驻，跨请求复用（热缓存） | 宿主进程内常驻（init→shutdown 之间） |
+| **并发** | 单线程 UI | 无（每次独立进程） | 每连接一个线程，OCR 互斥串行 | 宿主内多线程，OCR 互斥串行 |
+| **跨语言** | 仅图形交互 | 仅子进程方式 | 任意语言（HTTP） | 任意语言（C ABI） |
+| **崩溃隔离** | 独立进程 | 与 GUI 独立 | 与 GUI 独立 | DLL 异常可能波及宿主（互斥 + 错误码防护） |
+| **首调开销** | 首次 OCR 2–10s，之后复用 | 每次 2–10s | 仅首次请求 2–10s | 仅首次 OCR 2–10s（热调用实测 0.06s） |
+| **部署依赖** | exe + 运行时 | exe + 运行时 | exe + 运行时 | dll + `vcruntime140.dll` + `msvcp140.dll` + 运行时 |
+
+**选型建议**：交互使用 → GUI；脚本 / CI / 一次性任务 → CLI；跨机器 / 浏览器 / 多客户端 → HTTP；宿主应用内嵌集成 → DLL。
+
+---
+
+## 3. GUI 形态（`OCR_qf.exe`）
+
+### 3.1 设计思路
+
+`OCR_qf.exe` 是**唯一需要记住的入口**，基于 **EUI-NEO**（C++17 声明式 UI 框架）构建。它本身是 WINDOWS 子系统（EUI-NEO 要求），按第一个参数分发：无参数 / `--gui` 启动图形界面；`--cli` / `--http` 用 `CreateProcessW` 转发给独立 console exe（`app/launcher.cpp`）。
+
+**为什么转发而不合并**：GUI 是 WINDOWS 子系统、无 stdout；CLI/HTTP 是 CONSOLE 子系统、依赖 stdout。合成一个 exe 只能二选一子系统。转发保留了各自的子系统隔离与 stdout 行为。launcher 通过 `STARTF_USESTDHANDLES` 把父进程传入的标准句柄交给 console 子进程，保证管道 / `>` 重定向下的 stdout 不丢失（**不用** `AttachConsole`——它会把 stdout 重置为 `CONOUT$` 破坏重定向）。双击启动时句柄无效，Windows 自动为 console 子进程开窗口。
+
+```
+OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
+  ├─ 无参数 / --gui   → eui_app_run()（GUI）
+  ├─ --cli <参数>     → CreateProcessW → ocr_qf_cli.exe（透传 stdout/退出码）
+  ├─ --http <参数>    → CreateProcessW → ocr_qf_http.exe（透传 stdout/退出码）
+  └─ --help           → MessageBox 显示用法
+```
+
+### 3.2 界面布局
+
+侧边栏 + 卡片化工作台：
+
+| 区域 | 内容 |
+|---|---|
+| **识别配置卡** | 引擎分段选择器（`tiny` / `paddle` / `ai` / `onnx`）、翻译后端选择器（`mymemory`/`onlineapi`/`localhttp`/`llamacpp`）、源/目标语言输入 |
+| **执行卡** | 三个输入源按钮：截图 / 剪贴板图 / 剪贴板文字 |
+| **结果卡** | 识别文本 + 译文、识别块（bbox + 置信度）、性能指标（引擎启动 / OCR / 翻译 / 总耗时）、自动复制开关、识别成功提示弹窗（toast，字号可调） |
+| **设置页** | Python 解释器 / tiny worker / 模型目录 / PaddleOCR exe / onnx 模型目录 / onnxruntime.dll 路径、翻译参数、字号、toast 时长与字号、AI 服务商与 API 配置 |
+| **外部入口页** | 开关 CLI / HTTP / DLL 三种外部形态（自动检测产物是否就绪、HTTP 服务是否运行），修改 HTTP 端口 / 绑定地址 |
+
+### 3.3 交互流程
+
+1. **选择输入源**：截图（框选覆盖窗 → 捕获）、剪贴板图（`CF_BITMAP`/`CF_DIB`）、剪贴板文字（`CF_UNICODETEXT`）。
+2. **引擎常驻复用**：`doWork` 中比较「引擎类型 + 模型路径 + Python 解释器」，一致则复用常驻引擎（`g_engine`），仅配置变化时重建。第二次起引擎启动 ≈ 0ms。
+3. **识别**：`g_engine->recognize(img)` 返回 `OcrResult`（`blocks` + `fullText()`），计算置信度均值。
+4. **翻译**（`enable_translate` 开启时）：`createTranslator(cfg)` 逐次 start/stop，得到译文。
+5. **自动复制**（`auto_copy` 开启）：翻译有效则复制译文，否则复制原文；`toast_duration_sec > 0` 且为 OCR 源时弹提示窗。
+6. **状态栏**：`就绪 | 引擎:onnx | 后端:mymemory | 源:截图`，完成后追加耗时与复制状态。
+
+### 3.4 线程安全
+
+`doWork`（worker 线程）与 `compose`/`onClick`（主 UI 线程）并发读写 `AppState`，全部通过 `g_stateMtx` 保护：
+- **渲染**：`compose` 开头一次性快照易变字段（`snapshotState`），后续从局部变量读；
+- **写**：`doWork` 把结果累积到局部，`finish()` 里一次性加锁提交；
+- **交互**：`onClick`/`onChange` 内对 `cfg`/`status`/文本的写加锁。
+- 绝不把锁跨 OCR/翻译等耗时调用持有（避免把 worker 阻塞锁住）。
+
+### 3.5 优缺点
+
+| 好处 | 说明 |
+|---|---|
+| **交互友好** | 双击即用，图形界面，支持框选截图、剪贴板、自动复制、toast 提示 |
+| **引擎常驻** | GUI 会话内复用引擎，第二次 OCR 启动 ≈ 0ms |
+| **统一入口** | 一个 exe 分发 GUI/CLI/HTTP，用户只需记住 `OCR_qf.exe` |
+| **配置可视化** | 侧边栏「外部入口」页可开关外部形态、改 HTTP 端口/地址 |
+| **进程隔离** | 与 CLI/HTTP 独立进程，互不影响 |
+
+| 局限 | 说明 |
+|---|---|
+| **GUI 子系统无 stdout** | 错误提示用 `MessageBox`（双击与命令行都可见）；无法直接管道 |
+| **依赖 EUI-NEO** | 构建需 EUI-NEO v0.6.7 二进制 SDK，且 GUI 目标需显式 `/MD`（见 §6） |
+| **截图源需交互式覆盖窗** | 截图依赖交互式覆盖窗，CLI 天然规避（只接受文件/剪贴板/文本） |
+| **单实例** | 一个 GUI 进程一份引擎实例，多配置场景用 CLI/HTTP |
+
+### 3.6 使用
+
+```bash
+# 启动图形界面（双击或命令行）
+OCR_qf.exe
+OCR_qf.exe --gui
+
+# 通过统一入口调用 CLI / HTTP（透传 stdout / 退出码）
+OCR_qf.exe --cli --image test.png --engine onnx --no-translate
+OCR_qf.exe --http --port 8080
+```
+
+> **外部入口开关**：GUI「外部入口」页可分别开启/关闭 CLI / HTTP / DLL。开关写入 `config.ini`（`external.cli.enabled` 等），统一入口分发前检查开关，DLL 的 `ocr_qf_init` 也会检查。关闭后对应形态不可用（弹窗提示并返回 2）。
+
+---
+
+## 4. CLI 形态（`ocr_qf_cli.exe`）
+
+### 4.1 设计思路
+
+独立于 GUI 的一次性命令行工具，只链接 `core + engines`（不加载 EUI-NEO / GLFW / OpenGL）。真正干活的代码（OCR、翻译）是无 UI 依赖的纯 C++，单独编译成 exe 即可脱离 EUI-NEO 独立运行，被脚本 / CI / 其他程序调用。
+
+### 4.2 优缺点
+
+| 好处 | 说明 |
+|---|---|
+| **进程隔离** | CLI 崩溃不拖垮 GUI，生命周期完全独立 |
+| **轻量** | 可执行文件约 182 KB，启动快、占用小 |
+| **易被调用** | 标准 `CreateProcess` / `system()` / Python `subprocess` 即可；输出单行 JSON，天然适配管道（`| jq`、`json.loads`） |
+| **无显示器依赖** | 只接受文件 / 剪贴板 / 文本输入，不需要 GUI 的交互式覆盖窗 |
+| **退出码规范** | 0/2/4/5/6/7 精确表达失败原因 |
+| **配置独立** | `--config` 可指向任意配置文件，不影响 GUI |
+
+| 坏处 | 说明 |
+|---|---|
+| **引擎重复加载** | 每次调用重新 `start()`（tiny ~2–5s，paddle ~3–10s，onnx ~0.3s） |
+| **无常驻** | 一次性进程，用完即 `stop()`，无引擎热缓存 |
+| **无并发** | 每次独立进程，无法共享引擎状态；高并发需多实例 |
+| **部署体积** | 需与 GUI/HTTP 共享同一份运行时依赖 |
+
+### 4.3 用法
+
+```bash
+ocr_qf_cli.exe [输入] [选项]
+```
+
+**输入来源（四选一，必须提供其一）**
+
+| 参数 | 说明 |
+|---|---|
+| `--image <file>` | PNG/BMP 图片文件（走 OCR） |
+| `--clipboard-image` | 系统剪贴板中的图片（走 OCR） |
+| `--text <string>` | 直接传入待翻译文本（跳过 OCR） |
+| `--clipboard-text` | 系统剪贴板中的文字（跳过 OCR） |
+
+**选项**
+
+| 参数 | 说明 | 默认 |
+|---|---|---|
+| `--engine <tiny\|paddle\|ai\|onnx>` | OCR 引擎（`onnx` = 原生 C++ ONNX Runtime，无 Python 子进程） | 读 `config.ini` |
+| `--backend <mymemory\|onlineapi\|localhttp\|llamacpp>` | 翻译后端 | 读 `config.ini` |
+| `--source-lang <code>` | 源语言（`auto` / `en` / `zh-CN`） | 读 `config.ini` |
+| `--target-lang <code>` | 目标语言（`zh-CN` / `en`） | 读 `config.ini` |
+| `--no-translate` | 只做识别/原文，跳过翻译 | 否 |
+| `--config <path>` | 指定配置文件 | `exe 目录/config.ini` |
+| `--help` / `-h` | 显示帮助 | — |
+| `--version` / `-v` | 显示版本 JSON | — |
+
+**示例**
+
+```bash
+# 识别图片（paddle，不翻译）
+./build/ocr_qf_cli.exe --image shot.png --engine paddle --no-translate
+# 识别图片（onnx，原生 C++ ONNX Runtime，无 Python 子进程）
+./build/ocr_qf_cli.exe --image shot.png --engine onnx --no-translate
+# 剪贴板图片 → 翻译成英文
+./build/ocr_qf_cli.exe --clipboard-image --backend mymemory --target-lang en
+# 纯文本翻译
+./build/ocr_qf_cli.exe --text "你好世界" --backend mymemory --target-lang zh-CN
+# 指定自定义配置文件
+./build/ocr_qf_cli.exe --image shot.png --config D:/cfg.ini
+```
+
+> **注意**：`ocr_qf_cli.exe` 双击打开会闪退——这是**正常状态**：无参数时打印帮助并以 exit 2 退出，控制台窗口一闪而过。它只应在命令行 / 脚本中被调用。
+
+### 4.4 输出与退出码
+
+**stdout 仅一行 JSON**（引擎初始化日志走 stderr），可直接 `| jq` 或 `json.loads` 解析。字段见 §5.3。
+
+| 退出码 | 含义 |
+|---|---|
+| `0` | 成功 |
+| `1` | 未分类错误（异常） |
+| `2` | 参数/用法错误（缺参数、未知参数、输入来源冲突） |
+| `4` | OCR 引擎启动失败 |
+| `5` | OCR 识别失败 |
+| `6` | 翻译失败（识别成功但翻译失败；仍输出识别结果） |
+| `7` | 输入读取失败（文件不存在 / 剪贴板为空） |
+
+### 4.5 Python 调用
+
+```python
+import subprocess, json
+
+r = subprocess.run(
+    ["./build/ocr_qf_cli.exe", "--image", "shot.png", "--engine", "onnx", "--no-translate"],
+    capture_output=True,
+)
+if r.returncode == 0:
+    data = json.loads(r.stdout.decode("utf-8"))
+    print(data["original_text"])
+elif r.returncode == 6:
+    data = json.loads(r.stdout.decode("utf-8"))
+    print("识别成功但翻译失败:", data["translation_error"])
+else:
+    print("失败，退出码", r.returncode, r.stdout.decode("utf-8"))
+```
+
+---
+
+## 5. 统一约定（四形态共用）
+
+### 5.1 配置
+
+- 四者默认都读 **自身所在目录**（exe 目录 / DLL 目录）的 `config.ini`；CLI/HTTP 可用 `--config` 覆盖，DLL 在 `ocr_qf_init` 时传入路径，GUI 读 exe 目录。
+- 相对路径（引擎、模型、Python、onnx）一律按自身目录解析（`resolvePath(baseDir, value)`），从任意工作目录启动都能找到依赖。
+- Python 回退：`runtime/python/Scripts/python.exe` 优先，缺失时回退 `E:/Functional/ppocr_venv/Scripts/python.exe`。
+- **onnx 路径**：`paths.onnx_model_dir`（含 `det/det.onnx` + `rec/rec.onnx`）与 `paths.onnx_runtime`（`onnxruntime.dll` 路径，空时按 `runtime/onnxruntime.dll`、`engines/onnx/runtime/onnxruntime.dll`、`onnxruntime.dll` 自动探测）。
+- 配置均不热更新：CLI 一次性进程无此问题；HTTP 改配置需重启；DLL 需 `shutdown` + `init` 重载。
+- **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`（默认 `1`）；`external.http.port`（默认 `8080`）/ `external.http.bind`（默认 `127.0.0.1`）。
+
+**`config.ini` 全部键**：
+
+| 配置项 | 说明 |
+|---|---|
+| `engine` | OCR 引擎：`Tiny` / `Paddle` / `AI` / `Onnx` |
+| `ai.provider` | AI 服务商：`OpenAiCompatible` / `Doubao` / `Kimi` / `Zhipu` / `Ollama` |
+| `translate.backend` | 翻译后端：`MyMemory` / `OnlineApi` / `LocalHttp` / `LlamaCpp` |
+| `translate.enabled` | 是否执行翻译（`1` = 开，`0` = 只识别） |
+| `translate.source_lang` | 源语言（`auto` = 自动检测） |
+| `translate.target_lang` | 目标语言（如 `zh-CN`） |
+| `ui.auto_copy` | 识别后自动复制结果到剪贴板（`1` = 开） |
+| `ui.font_size` | 结果文本字号 |
+| `ui.toast_duration_sec` | 识别成功提示弹窗持续秒数（`0` = 不弹） |
+| `ui.toast_font_size` / `ui.toast_font_size_line1` | 提示弹窗字号 |
+| `paths.tiny_worker` / `paths.tiny_model_dir` | Tiny 引擎 Python 工作进程 / 模型目录 |
+| `paths.paddle_exe` / `paths.paddle_model_dir` | PaddleOCR 可执行文件 / 模型目录 |
+| `paths.onnx_model_dir` | Onnx 模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
+| `paths.onnx_runtime` | Onnx `onnxruntime.dll` 路径（空时自动探测） |
+| `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled` | 外部入口开关（`1` = 开） |
+| `external.http.port` / `external.http.bind` | HTTP 监听端口 / 绑定地址 |
+
+### 5.2 统一错误码 / 状态体系
+
+CLI 退出码、DLL 返回值、HTTP `error_code` 使用同一套语义：
+
+| 码 | CLI 退出码 | DLL 返回值 | HTTP 状态 | 含义 |
+|---|---|---|---|---|
+| `0` | 0 | `OQR_OK` | 200 | 成功 |
+| `2` | 2 | `OQR_ERR_PARAM` | 400 | 参数 / 用法错误（CLI/DLL：未 init、空参；HTTP：缺字段、未知引擎） |
+| `4` | 4 | `OQR_ERR_ENGINE` | 500 | OCR 引擎启动失败 |
+| `5` | 5 | `OQR_ERR_OCR` | 500 | OCR 识别失败 |
+| `6` | 6 | `OQR_ERR_TRANSLATE` | 502（`/translate`） | 翻译失败——**识别 JSON 仍完整返回**，`translation_ok:false` + `translation_error` |
+| `7` | 7 | `OQR_ERR_INPUT` | 400 | 输入读取失败（文件不存在 / 剪贴板为空） |
+| — | 1 | — | 404 / 500 | CLI 未分类异常；HTTP 未知路由 / 内部错误（含处理线程异常，服务存活） |
+
+**翻译失败降级约定**（四形态一致）：翻译失败不丢弃识别结果——CLI/DLL 仍输出完整识别 JSON，HTTP 的 `/ocr*` 路由仍返回 200 + 识别数据（仅 `/translate` 单独路由返回 502）。
+
+### 5.3 统一结果 JSON 字段
+
+**OCR 类（CLI / `POST /ocr` / `POST /ocr_translate` / `ocr_qf_ocr_*` / GUI）**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `ok` | bool | 恒为 `true`（成功路径） |
+| `input` | string | 输入描述（仅 CLI，如 `image:shot.png`） |
+| `engine` | string | 所用 OCR 引擎 |
+| `translate_backend` | string | 所用翻译后端 |
+| `original_text` | string | 识别结果 / 原文（块间换行拼接） |
+| `blocks` | array | `[{text, confidence, box:[x,y,w,h]}, ...]`（纯文本输入时为空数组） |
+| `has_confidence` | bool | 是否有置信度 |
+| `confidence` | number | 各块置信度均值 |
+| `translated_text` | string | 翻译结果（未翻译/失败时为空串） |
+| `translation_ok` | bool | 翻译是否成功 |
+| `translation_error` | string | 翻译失败原因（成功时为空串） |
+| `engine_start_ms` / `ocr_ms` / `translate_ms` / `total_ms` | number | 各阶段耗时 |
+| `timestamp` | string | 本地时间（ISO 8601） |
+
+**翻译类（`POST /translate` / `ocr_qf_translate` / CLI `--text`）**：`ok` / `backend` / `original_text` / `translated_text` / `source_lang` / `target_lang` / `translate_ms`。
+
+### 5.4 引擎与并发模型
+
+- OCR 引擎（tiny / paddle / ai / onnx）启动 0.3–10s（onnx 约 0.3s 冷启动，tiny 约 2–5s，paddle 约 3–10s），**非线程安全**：HTTP 与 DLL 均用 `std::mutex` 对 OCR 调用串行化；翻译 / 网络 I/O 并行。
+- **数据竞争防护**：HTTP 与 DLL 的每次调用取 `g_cfg` 本地副本修改参数，不触碰全局配置，并发调用互不污染。
+- **异常隔离**：HTTP 处理线程异常被 `try/catch` 捕获转 500 响应，服务进程存活（已验证）；DLL 通过错误码 + 互斥保护，但异常仍可能影响宿主。
+
+---
+
+## 6. HTTP 形态（`ocr_qf_http.exe`）
+
+### 6.1 设计思路
+
+独立于 GUI 的常驻 HTTP 服务，用 **Winsock 原生 socket** 手写轻量 RESTful 服务，**零外部依赖**（只链接 `ws2_32` + `winhttp`）。与 CLI 的核心区别：**引擎常驻热缓存 + 多线程并发**。
+
+### 6.2 优缺点
+
+| 好处 | 说明 |
+|---|---|
+| **引擎热缓存** | 引擎只在首次请求时启动，之后复用，单次识别不再叠加初始化开销 |
+| **真正并发** | 每连接一个线程；OCR 互斥串行，翻译 / 网络 I/O 完全并行 |
+| **标准 HTTP 接口** | 任何语言 / 前端 / 手机 / 浏览器可调用（CORS `Access-Control-Allow-Origin: *` 已开放） |
+| **进程隔离** | 与 GUI 完全独立 |
+| **异常隔离** | 请求线程异常转 500 响应，**服务进程存活** |
+| **数据竞争防护** | 每请求用 `g_cfg` 本地副本 |
+| **零外部依赖** | 无第三方 HTTP 库，部署就是一个 exe |
+
+| 局限 | 说明 |
+|---|---|
+| **引擎互斥串行** | OCR 本身不并行，高吞吐需多实例 / 多端口 |
+| **需手动常驻** | 需手动启动（或挂 Windows 服务 / 计划任务），无守护重启 |
+| **无鉴权** | 默认 `127.0.0.1`；`--bind 0.0.0.0` 暴露后无认证/限流，不要直接暴露公网 |
+| **无 keep-alive** | 短连接模式（对本项目的大图请求影响很小） |
+| **无 TLS** | 仅 HTTP 明文 |
+| **请求体上限 32 MB** | 超大图会解析失败 |
+| **接收超时 30 s** | 大 base64 上传慢于 30 s 会断开（实测 6 MB 正常） |
+| **内存随请求累积** | 长时间高负载下内存高于 CLI 一次性模式 |
+| **配置不热更新** | 改 `config.ini` 需重启（每请求可用 JSON 字段覆盖引擎/语言参数） |
+
+### 6.3 启动与命令行
+
+```bash
+ocr_qf_http.exe [--port <n>] [--bind <ip>] [--config <path>]
+```
+
+| 参数 | 说明 | 默认 |
+|---|---|---|
+| `--port <n>` | 监听端口 | `config.ini` 的 `external.http.port`（缺省 `8080`） |
+| `--bind <ip>` | 监听地址 | `config.ini` 的 `external.http.bind`（缺省 `127.0.0.1`，仅本机） |
+| `--config <path>` | 配置文件 | `exe 目录/config.ini` |
+| `--help` / `-h` | 显示帮助 | — |
+
+> **端口/地址可在 GUI「外部入口」页修改**（`external.http.port` / `external.http.bind`）；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置需重启服务。
+
+启动成功输出：`OCR_qf HTTP API 已启动：http://<bind>:<port>` + 当前引擎/后端。退出码：`0` 帮助；`2` 参数错误；`1` socket 初始化失败或端口被占用。
+
+### 6.4 路由
+
+| 方法 | 路由 | 说明 |
+|---|---|---|
+| `GET` | `/health` | 健康检查 + 当前引擎/后端/翻译开关状态 |
+| `POST` | `/ocr` | 图片 OCR（base64） |
+| `POST` | `/translate` | 纯文本翻译 |
+| `POST` | `/ocr_translate` | 图片 OCR + 翻译（组合） |
+| `OPTIONS` | `*` | CORS 预检 |
+| 其他 | — | `404 Not Found` |
+
+### 6.5 请求体（JSON）
+
+| 字段 | 适用路由 | 说明 | 默认 |
+|---|---|---|---|
+| `image_base64` | `/ocr`、`/ocr_translate` | base64 编码的 PNG/BMP（**必填**） | — |
+| `text` | `/translate` | 待翻译文本（**必填**） | — |
+| `engine` | `/ocr`、`/ocr_translate` | `tiny` \| `paddle` \| `ai` \| `onnx`（`onnx` = 原生 C++ ONNX Runtime） | 读 `config.ini` |
+| `backend` | `/translate` | `mymemory` \| `onlineapi` \| `localhttp` \| `llamacpp` | 读 `config.ini` |
+| `source_lang` / `target_lang` | 全部 | 源 / 目标语言 | 读 `config.ini` |
+| `translate` | `/ocr` | 是否附带翻译 | `false` |
+
+> 每请求的字段只作用于**该请求的本地配置副本**，不改变服务全局配置。
+
+**响应**（成功 200）：字段见 §5.3。`GET /health` 返回 `{"ok":true,"status":"ok","engine":"...","translate_backend":"...","translate_enabled":true}`。
+
+**错误响应**：失败响应体均为 `{"ok":false,"error":"<原因>","error_code":<int>}`。
+
+| 场景 | HTTP 状态 | 说明 |
+|---|---|---|
+| 缺 `image_base64` / `text`、解码失败、未知引擎/后端、body 不完整 | `400` | 请求本身有问题 |
+| 未知路由 | `404` | — |
+| 引擎启动失败 / OCR 失败 / 处理线程异常 | `500` | 服务进程存活 |
+| `/ocr*` 翻译失败（识别成功） | `200` | 识别数据完整，`translation_ok:false` + `translation_error` |
+| `/translate` 翻译失败 | `502` | 上游翻译服务失败 |
+
+### 6.6 调用示例
+
+```bash
+# 健康检查
+curl http://127.0.0.1:8080/health
+# 图片 OCR（base64 从文件生成）
+B64=$(base64 -w 0 shot.png)
+curl -s -X POST http://127.0.0.1:8080/ocr \
+  -H "Content-Type: application/json" \
+  -d "{\"image_base64\":\"$B64\",\"engine\":\"onnx\"}"
+# 纯文本翻译
+curl -s -X POST http://127.0.0.1:8080/translate \
+  -d '{"text":"你好世界","backend":"mymemory","target_lang":"en"}'
+# OCR + 翻译
+curl -s -X POST http://127.0.0.1:8080/ocr_translate \
+  -d "{\"image_base64\":\"$B64\",\"target_lang\":\"en\"}"
+```
+
+```python
+import base64, json, urllib.request
+
+def post(url, payload):
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"})
+    return json.loads(urllib.request.urlopen(req, timeout=120).read())
+
+with open("shot.png", "rb") as f:
+    b64 = base64.b64encode(f.read()).decode("ascii")
+
+r = post("http://127.0.0.1:8080/ocr", {"image_base64": b64, "engine": "onnx"})
+print(r["original_text"], r["confidence"])
+```
+
+```js
+// 浏览器 JS（CORS 已开放）
+const r = await fetch("http://127.0.0.1:8080/health");
+const j = await r.json();
+```
+
+---
+
+## 7. DLL 形态（`ocr_qf_api.dll`）
+
+### 7.1 设计思路
+
+独立于 GUI 的动态链接库，复用 `core / engines`，导出**纯 C ABI**（`extern "C"` + `__declspec(dllexport)`）——C/C++/Python ctypes/C# P/Invoke/.NET/Java JNI 均可调用，无需 C++ 运行时依赖（运行时 DLL 随 DLL 一起部署）。
+
+### 7.2 优缺点
+
+| 好处 | 说明 |
+|---|---|
+| **进程内调用，零 IPC 开销** | 直接函数调用，无子进程 fork、无 HTTP 序列化/网络往返；单次热调用实测 0.06s |
+| **引擎常驻在宿主进程** | `init` 后引擎常驻，首次 OCR 2–10s，之后复用 |
+| **跨语言** | C ABI 导出，任意语言可调用 |
+| **宿主控制生命周期** | 宿主决定何时 `init` / `shutdown`，无需守护进程 / 端口管理 |
+| **线程安全** | 引擎 + 配置互斥保护，每调用取配置本地副本 |
+| **轻量** | DLL 约 182 KB，不携带 EUI-NEO/GUI 资源 |
+| **错误码规范** | 0/2/4/5/6/7 + `ocr_qf_last_error()`；翻译失败仍返回识别 JSON（6） |
+
+| 局限 | 说明 |
+|---|---|
+| **异常可能影响宿主** | 不如 CLI/HTTP 的进程隔离（已有互斥 + 错误码防护） |
+| **CRT 运行时依赖** | /MD 动态 CRT，部署需 `vcruntime140.dll` + `msvcp140.dll` 与宿主同目录或在 PATH |
+| **引擎互斥串行** | 与 HTTP 相同：多线程并发 OCR 排队 |
+| **宿主需管理 DLL 加载** | `LoadLibrary`/`GetProcAddress`（动态）或链接期导入；退出前建议 `ocr_qf_shutdown()` |
+| **配置不热更新** | `init` 读取一次；修改后需 `shutdown` + `init` 重载 |
+| **部署体积** | 需维护四个产物 + 运行时依赖；DLL 场景要求它们与 DLL 同目录 |
+| **无多实例隔离** | 单例语义，同一宿主共享一个引擎；多配置场景用 HTTP（多端口）或多进程 |
+| **跨进程不可用** | 只在宿主进程内生效；跨进程调用回退到 HTTP |
+
+### 7.3 接口（`dll/ocr_qf_api.hpp`）
+
+**错误码宏**：`OQR_OK`(0) / `OQR_ERR_PARAM`(2) / `OQR_ERR_ENGINE`(4) / `OQR_ERR_OCR`(5) / `OQR_ERR_TRANSLATE`(6) / `OQR_ERR_INPUT`(7)。
+
+```c
+// ── 生命周期 ──
+int  ocr_qf_init(const char* config_path);
+// 加载配置并准备引擎上下文。config_path 为 NULL 时读 DLL 目录的 config.ini。
+// 成功返回 0；config.ini 缺失时用内置默认路径（仍返回 0）。
+
+void ocr_qf_shutdown(void);
+// 释放引擎与全部资源。可重复调用（未初始化时空操作）。
+
+// ── OCR ──
+int  ocr_qf_ocr_image(const unsigned char* data, size_t data_len,
+                      int do_translate, const char* target_lang,
+                      char* out, size_t out_size, size_t* out_len);
+// 识别图片字节（PNG/BMP）。do_translate 非 0 时附带翻译；
+// target_lang 为 NULL/"" 时用配置默认。
+// out 写入 UTF-8 JSON（无 NUL 结尾），*out_len 返回 JSON 实际长度
+//（可能大于 out_size，此时 out 截断，按 out_size 读取）。
+
+int  ocr_qf_ocr_file(const char* path, int do_translate, const char* target_lang,
+                     char* out, size_t out_size, size_t* out_len);
+// 便捷封装：读文件并识别；相对路径按 DLL 目录解析。文件读取失败返回 7。
+
+// ── 翻译 ──
+int  ocr_qf_translate(const char* text, const char* src_lang, const char* tgt_lang,
+                      char* out, size_t out_size, size_t* out_len);
+// 纯文本翻译；src/tgt 为 NULL/"" 时用配置默认。失败返回 6，详情见 ocr_qf_last_error()。
+
+// ── 杂项 ──
+int  ocr_qf_version(char* out, size_t out_size);
+// 版本 JSON，如 {"tool":"ocr_qf_dll","version":"1.0.0"}。
+
+const char* ocr_qf_last_error(void);
+// 最近一次错误描述（UTF-8）。指针仅在下次调用前有效，需自行拷贝。
+```
+
+**返回值约定**（所有函数）：`0` 成功（out 有完整 JSON）；`2` 参数错误（未 init / 空指针 / 空缓冲区）；`4` 引擎启动失败；`5` OCR 识别失败；`6` 翻译失败（**识别 JSON 仍完整写入 out**）；`7` 输入读取失败。成功 JSON 字段见 §5.3。
+
+### 7.4 使用示例
+
+**C++ 宿主（动态加载）**
+
+```cpp
+HMODULE dll = LoadLibraryA("ocr_qf_api.dll");
+int (*init)(const char*) = (int (*)(const char*))GetProcAddress(dll, "ocr_qf_init");
+int (*ocrFile)(const char*, int, const char*, char*, size_t, size_t*) =
+    (int (*)(const char*, int, const char*, char*, size_t, size_t*))GetProcAddress(dll, "ocr_qf_ocr_file");
+
+init(nullptr);
+char out[65536]; size_t len = 0;
+int rc = ocrFile("shot.png", 1, "en", out, sizeof(out), &len);
+if (rc == 0) {
+    // out 是 UTF-8 JSON，解析 original_text / translated_text
+}
+ocr_qf_shutdown();
+FreeLibrary(dll);
+```
+
+**Python（ctypes）**——注意：`WinDLL` 需绝对路径；字符串参数须传 `bytes`。
+
+```python
+import ctypes, json
+
+dll = ctypes.WinDLL(r"build/ocr_qf_api.dll")
+dll.ocr_qf_init.argtypes = [ctypes.c_char_p]
+dll.ocr_qf_init.restype = ctypes.c_int
+dll.ocr_qf_ocr_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
+                                ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+dll.ocr_qf_ocr_file.restype = ctypes.c_int
+
+buf = ctypes.create_string_buffer(65536)
+ln = ctypes.c_size_t(0)
+dll.ocr_qf_init(None)
+
+rc = dll.ocr_qf_ocr_file(b"shot.png", 1, b"en", buf, len(buf), ln)
+if rc == 0:
+    data = json.loads(buf.raw[:ln.value])
+    print(data["original_text"], data["translated_text"])
+elif rc == 6:
+    print("识别成功，翻译失败:", dll.ocr_qf_last_error().decode())
+
+dll.ocr_qf_shutdown()
+```
+
+**C#（P/Invoke）**
+
+```csharp
+class OcrQf {
+    [DllImport("ocr_qf_api.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int ocr_qf_init(string configPath);
+    [DllImport("ocr_qf_api.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern int ocr_qf_ocr_file(string path, int doTranslate,
+        string targetLang, byte[] outBuf, int outSize, out int outLen);
+    [DllImport("ocr_qf_api.dll", CallingConvention = CallingConvention.Cdecl)]
+    public static extern void ocr_qf_shutdown();
+}
+```
+
+### 7.5 配置要点
+
+- `ocr_qf_init(nullptr)` 读 **DLL 目录**的 `config.ini`；可传任意路径重载。
+- 相对路径按 DLL 目录解析——DLL 必须与 `runtime/python/`、`engines/`、`assets/models/` 同目录。
+- 生命周期：`init` → 任意次 OCR/翻译 → `shutdown`；`shutdown` 后调用返回 2，可重新 `init`。
+- 缓冲建议：识别 JSON 可能较大，out 缓冲区 ≥ 64 KB；`*out_len` 返回实际长度，超长截断。
+
+---
+
+## 8. 构建与部署
+
+### 8.1 构建环境
+
+- Windows（Windows SDK 10.0.26100.0）
+- MSVC 14.51.36231（Visual Studio 2022 Insiders）
+- Ninja 构建工具（`~/.workbuddy/binaries/python/envs/default/Scripts/ninja.exe`）
+- CMake 3.14+
+- EUI-NEO v0.6.7 二进制 SDK（仅 GUI 需要）
+
+### 8.2 构建命令
+
+```bash
+# 1. 导出 MSVC / SDK 环境变量（以 VS Insiders 为例）
+export MSVC="E:/Functional/Microsoft Visual Studio/Insiders/VC/Tools/MSVC/14.51.36231"
+export SDK="C:/Program Files (x86)/Windows Kits/10"
+export PATH="$MSVC/bin/HostX64/x64:$SDK/bin/10.0.26100.0/x64:$PATH"
+export INCLUDE="$MSVC/include;$SDK/Include/10.0.26100.0/ucrt;$SDK/Include/10.0.26100.0/um;$SDK/Include/10.0.26100.0/shared"
+export LIB="$MSVC/lib/x64;$SDK/Lib/10.0.26100.0/ucrt/x64;$SDK/Lib/10.0.26100.0/um;$SDK/Lib/10.0.26100.0/shared"
+
+# 2. 配置（CMake 4.4 + VS Insiders 下必须显式传 /MD /EHsc，
+#    否则链接 EUI-NEO 静态库会报 __imp_* 未解析 / LNK2038）
+mkdir -p build && cd build
+MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
+
+# 3. 构建（按需选择目标）
+ninja OCR_qf          # GUI（EUI-NEO，需 /MD 对齐 EUI-NEO 静态库）
+ninja ocr_qf_cli      # CLI
+ninja ocr_qf_http     # HTTP 服务
+ninja ocr_qf_api      # DLL
+ninja ocr_qf_dll_test # DLL 验证宿主
+ninja ocr_qf_bench    # 分段性能基准（start/recognize/stop 三段计时）
+```
+
+**CMake 目标要点**（`CMakeLists.txt`）：
+- **`OCR_qf`（GUI）**：`target_compile_options(OCR_qf PRIVATE /MD)` 对齐 EUI-NEO 静态库（MD_DynamicRelease），消除 LNK2038 RuntimeLibrary 不匹配（MT vs MD）；`eui_neo_configure_app(OCR_qf)` 注入 SDK（`app_main.cpp`、`eui::neo`、资源拷贝、MSVC 子系统）；链接 `winhttp shell32 ${OCRQF_OPENCV_LIB}`。
+- **`ocr_qf_cli` / `ocr_qf_http` / `ocr_qf_api`（SHARED）/ `ocr_qf_bench`**：均只含 `core + engines`（不链接 EUI-NEO），外加 `winhttp`（HTTP 另加 `ws2_32`）与 `${OCRQF_OPENCV_LIB}`（`engines/onnx/runtime/opencv_world455.lib`，静态链接，运行期依赖 `opencv_world455.dll`）。
+- **OnnxEngine 源码**：`engines/onnx/ort_engine.cpp` + `engines/onnx/deps/src/pyclipper/clipper.cpp`（ORT C API 动态加载 + pyclipper 多边形裁剪）。
+- **`/utf-8`**：CLI/HTTP/DLL/bench 加 `target_compile_options(... /utf-8)` + `NOMINMAX`，保证中文字符串编码与 `min/max` 宏冲突。
+
+### 8.3 部署目录结构（扁平布局）
+
+```
+build/
+├── OCR_qf.exe           # 统一入口：默认 GUI，--cli / --http 分发（需 EUI-NEO）
+├── ocr_qf_cli.exe       # CLI（由 OCR_qf.exe --cli 转发调用）
+├── ocr_qf_http.exe      # HTTP 服务（由 OCR_qf.exe --http 转发调用）
+├── ocr_qf_api.dll       # DLL（需 vcruntime140.dll + msvcp140.dll）
+├── ocr_qf_api.lib       # DLL 导入库（静态链接宿主用）
+├── ocr_qf_dll_test.exe  # DLL 验证宿主
+├── ocr_qf_bench.exe     # 分段性能基准（可选）
+├── config.ini           # 配置文件（外部入口开关 / HTTP 端口地址 / 引擎路径）
+├── onnxruntime.dll      # Onnx 引擎动态库
+├── onnxruntime_providers_shared.dll  # Onnx 引擎共享库
+├── opencv_world455.dll  # OpenCV 运行时（OnnxEngine 静态链接 + GUI 依赖）
+├── opencv_world4100.dll # OpenCV 运行时（备用）
+├── vcruntime140.dll / msvcp140.dll  # MSVC 运行时（DLL 场景必需）
+└── assets/models/       # 模型文件（含 PP-OCRv6_tiny 的 det/rec.onnx）
+```
+
+> **扁平布局约定**：`baseDir = exeDir()`，相对路径（`assets/models/...`、`onnxruntime.dll`、`opencv_world455.dll`、`config.ini`）一律按 exe/dll 所在目录解析。exe/dll/config.ini/assets 必须同级。
+>
+> **GUI**：额外需 `opencv_world455.dll`（静态链接运行期依赖）+ `onnxruntime.dll` + 模型目录，与 exe 同目录。
+> **DLL**：额外需 `vcruntime140.dll` + `msvcp140.dll`（MSVC 14.51 运行时），且全部运行时目录与 DLL 同目录。
+> **Onnx 引擎**：需 `onnxruntime.dll`（`paths.onnx_runtime` 可指定，空时自动探测）+ `opencv_world455.dll`；`paths.onnx_model_dir` 需含 `det/det.onnx` 与 `rec/rec.onnx`。
+
+### 8.4 已知注意事项
+
+- `ocr_qf_cli.exe` 双击闪退属正常（无参数 → 帮助 + exit 2）。
+- 翻译后端依赖外网（mymemory 等）；无外网时识别正常，翻译返回 6 / 502，识别 JSON 仍完整。
+- 引擎互斥串行：CLI/HTTP/DLL 的 OCR 调用在同一实例上串行，高吞吐需多实例。
+- `cmake --build` 在 VS Insiders 2026 下有 MSBuild 问题，直接用 `ninja`。
+
+---
+
+## 9. 性能对比（onnx 冷启动优势）
+
+| 引擎 | 冷启动（start） | OCR 识别（recognize） | 说明 |
+|---|---|---|---|
+| `tiny` | ~6158ms | ~200ms | Python 子进程 + 模型加载 |
+| `paddle` | ~5801ms | ~200ms | 外部 exe + 模型加载 |
+| `onnx` | **~308ms** | ~200ms | 原生 C++ ORT 动态加载 |
+
+> onnx 引擎冷启动比 tiny/paddle 快约 **20 倍**（~308ms vs ~6s），OCR 识别本身三家速度相近（~200ms）。热调用（引擎常驻复用）实测 0.06s。
+>
+> 分段计时用 `ocr_qf_bench.exe --image <png> --runs N`（直接调用引擎 start/recognize/stop，CLI/HTTP/DLL 门面每次进程都重载模型无法分段）。
+
+---
+
+## 10. 目录结构
+
+```
+OCR_qf/
+├── app/              # GUI 入口 + 截图管线 + 统一入口
+│   ├── launcher.cpp        # OCR_qf.exe：默认 GUI，--cli / --http 转发
+│   ├── main.cpp          # EUI-NEO GUI 主入口（含「外部入口」设置页）
+│   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗
+│   └── capture_test.cpp/.phys_test.cpp  # 独立测试
+├── core/             # 核心逻辑（CLI/HTTP/DLL 共用）
+│   ├── session.cpp/.hpp    # 门面：统一 runOcr / runTranslate / JSON / OcrSession（引擎常驻 + 互斥锁）
+│   ├── ocr_engine.cpp/.hpp  # OCR 引擎调度（createOcrEngine 工厂）
+│   ├── translator.cpp/.hpp  # 翻译后端调度
+│   ├── types.hpp        # 公共类型定义
+│   └── cli_utils.cpp/.hpp   # 共享工具函数（resolvePath / fileExists）
+├── engines/          # OCR + 翻译引擎实现
+│   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型，Python 子进程）
+│   ├── paddle/         # PaddleOCR 高精度（外部 exe）
+│   ├── ai/             # AI 大模型（多服务商）
+│   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）
+│   │   ├── ort_engine.cpp/.hpp  # 引擎实现（ORT C API 动态加载 + det/rec 管线）
+│   │   ├── char_dict.hpp        # 6906 维 CTC 字符字典
+│   │   ├── deps/                # ORT/OpenCV 头文件 + pyclipper 源码
+│   │   ├── runtime/             # onnxruntime.dll + opencv_world455.dll/lib
+│   │   └── README.md            # onnx 引擎说明（设计 / 管线 / 性能 / 验证）
+│   ├── tiny_worker/    # Tiny 引擎 Python 工作进程
+│   └── translate/      # 翻译后端（MyMemory/OnlineApi/LocalHttp/LlamaCpp）
+├── bench/            # 分段性能基准
+│   └── bench_main.cpp   # ocr_qf_bench：start/recognize/stop 三段计时
+├── config/           # 配置解析
+│   └── app_config.cpp/.hpp
+├── cli/              # CLI 命令行工具
+│   └── main.cpp
+├── http/             # HTTP API 服务
+│   └── main.cpp
+├── dll/              # DLL 动态链接库
+│   ├── ocr_qf_api.hpp   # 导出接口（纯 C ABI）
+│   ├── ocr_qf_dll.cpp   # DLL 实现
+│   └── test_dll.cpp     # 验证宿主
+├── assets/           # 模型文件、字体
+├── runtime/          # 内置 Python 运行时
+├── tools/
+│   └── build_runtime.py  # 构建内置 Python 运行时
+├── docs/             # 文档
+│   ├── USAGE_GUIDE.md    # 本文：四种形态完整使用指南
+│   ├── INTEGRATION_GUIDE.md  # 集成总文档
+│   ├── CLI_USAGE.md          # CLI 说明
+│   ├── HTTP_API_USAGE.md     # HTTP 说明
+│   └── DLL_USAGE.md          # DLL 说明
+├── config.ini        # 默认配置
+└── CMakeLists.txt    # 构建配置
+```
+
+---
+
+## 11. 相关文档
+
+| 文档 | 内容 |
+|---|---|
+| 本文 `USAGE_GUIDE.md` | 四种形态完整使用指南（GUI/CLI/HTTP/DLL 同等深度 + 统一约定 + 构建部署 + 性能） |
+| [`INTEGRATION_GUIDE.md`](INTEGRATION_GUIDE.md) | 三种外部形态（CLI/HTTP/DLL）合并总文档 |
+| [`CLI_USAGE.md`](CLI_USAGE.md) | CLI 详细说明（优缺点、用法、退出码、验证） |
+| [`HTTP_API_USAGE.md`](HTTP_API_USAGE.md) | HTTP API 详细说明（路由、请求/响应、错误表、验证） |
+| [`DLL_USAGE.md`](DLL_USAGE.md) | DLL 详细说明（接口签名、C++/Python/C# 示例、验证） |
+| [`engines/onnx/README.md`](../engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、性能、验证） |

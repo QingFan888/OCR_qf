@@ -44,7 +44,7 @@ struct AppState {
 
 namespace {
 
-const char* kEngineNames[] = {"tiny", "paddle", "ai"};
+const char* kEngineNames[] = {"tiny", "paddle", "ai", "onnx"};
 const char* kBackendNames[] = {"mymemory", "onlineapi", "localhttp", "llamacpp"};
 const char* kSourceNames[] = {"截图", "剪贴板图", "剪贴板文字"};
 const char* kAiProviderNames[] = {"OpenAiCompatible", "Doubao", "Kimi", "Zhipu", "Ollama"};
@@ -174,6 +174,7 @@ void loadConfig(AppState& st) {
         cfg.tiny_model_dir = "assets/models/PP-OCRv6_tiny";
         cfg.paddle_exe = "engines/paddle/PaddleOCR-json.exe";
         cfg.paddle_model_dir = "engines/paddle/models";
+        cfg.onnx_model_dir = "assets/models/PP-OCRv6_tiny";
         cfg.venv_python = "runtime/python/Scripts/python.exe";
     }
 
@@ -188,6 +189,10 @@ void loadConfig(AppState& st) {
     cfg.tiny_model_dir = resolvePath(base, cfg.tiny_model_dir);
     cfg.paddle_exe = resolvePath(base, cfg.paddle_exe);
     cfg.paddle_model_dir = resolvePath(base, cfg.paddle_model_dir);
+    // onnx 路径缺失（config.ini 未配置）时给默认值，保证 onnx 引擎开箱可用
+    if (cfg.onnx_model_dir.empty()) cfg.onnx_model_dir = "assets/models/PP-OCRv6_tiny";
+    cfg.onnx_model_dir = resolvePath(base, cfg.onnx_model_dir);
+    cfg.onnx_runtime = resolvePath(base, cfg.onnx_runtime);
 
     st.cfg = cfg;
     st.busy = false;
@@ -659,9 +664,13 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
         if (!img.empty()) {
             // ── 常驻引擎：复用同一 worker 进程，省掉每次的模型加载与进程等待 ──
             const int idx = static_cast<int>(cfg.engine);
-            const std::string modelPath =
-                (idx == static_cast<int>(ocr_qf::EngineType::Tiny)) ? cfg.tiny_model_dir
-                                                                     : cfg.paddle_model_dir;
+            std::string modelPath;
+            switch (cfg.engine) {
+                case ocr_qf::EngineType::Tiny:   modelPath = cfg.tiny_model_dir; break;
+                case ocr_qf::EngineType::Paddle: modelPath = cfg.paddle_model_dir; break;
+                case ocr_qf::EngineType::Onnx:   modelPath = cfg.onnx_model_dir; break;
+                default:                          modelPath = cfg.paddle_model_dir; break;  // AI 无 OCR 模型
+            }
             const std::string pythonPath = cfg.venv_python;
             const bool sameEngine = (g_engine != nullptr) && (g_engineIdx == idx)
                                     && (g_engineModel == modelPath) && (g_enginePython == pythonPath);
@@ -1005,7 +1014,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                         // ── 卡片 1：识别配置 ──
                         addCard("card_config", "识别配置", [&]() {
                             auto segEngine = components::segmented(ui2, "seg_engine");
-                            segEngine.items({"tiny", "paddle", "ai"})
+                            segEngine.items({"tiny", "paddle", "ai", "onnx"})
                                       .selected(static_cast<int>(st.cfg.engine))
                                       .size(inW, 38.0f).fontSize(font(13.0f)).theme(th);
                             segEngine.onChange([&st](int idx) {
@@ -1278,6 +1287,8 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             addInput("set_tiny_model", "tiny 模型目录", st.cfg.tiny_model_dir);
                             addInput("set_paddle_exe", "PaddleOCR-json.exe", st.cfg.paddle_exe);
                             addInput("set_paddle_model", "PaddleOCR 模型目录", st.cfg.paddle_model_dir);
+                            addInput("set_onnx_model", "onnx 模型目录（det/rec）", st.cfg.onnx_model_dir);
+                            addInput("set_onnx_runtime", "onnxruntime.dll 路径（空则自动探测）", st.cfg.onnx_runtime);
                         });
 
                         addCard("card_translate", "翻译参数", [&]() {

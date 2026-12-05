@@ -269,7 +269,8 @@ OCR_qf/
 
 | 文档 | 内容 |
 |---|---|
-| [`docs/INTEGRATION_GUIDE.md`](docs/INTEGRATION_GUIDE.md) | 四种形态总览 + 统一约定 + 四引擎对比 + 全部使用说明（合并总文档） |
+| [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) | **主使用文档**：四种形态（GUI/CLI/HTTP/DLL）同等深度的完整使用指南 + 统一约定 + 构建部署 + 性能对比 |
+| [`docs/INTEGRATION_GUIDE.md`](docs/INTEGRATION_GUIDE.md) | 三种外部形态（CLI/HTTP/DLL）合并总文档 |
 | [`docs/CLI_USAGE.md`](docs/CLI_USAGE.md) | CLI 详细说明（优缺点、用法、退出码、验证） |
 | [`docs/HTTP_API_USAGE.md`](docs/HTTP_API_USAGE.md) | HTTP API 详细说明（路由、请求/响应、错误表、验证） |
 | [`docs/DLL_USAGE.md`](docs/DLL_USAGE.md) | DLL 详细说明（接口签名、C++/Python/C# 示例、验证） |
