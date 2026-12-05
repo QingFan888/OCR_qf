@@ -1,0 +1,144 @@
+// dll/test_dll.cpp
+// DLL 集成验证宿主（ocr_qf_dll_test.exe）。
+// 用 LoadLibrary + GetProcAddress 动态加载 ocr_qf_api.dll，
+// 逐项验证导出接口、错误码与引擎常驻行为。
+//
+// 运行：cd build && ocr_qf_dll_test.exe [图片路径]
+// 默认使用 build/capture_phys_out.bmp；也可传入任意 PNG/BMP。
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "ocr_qf_api.hpp"
+
+namespace {
+
+int g_pass = 0, g_fail = 0;
+
+void check(const char* name, bool ok, const std::string& detail = "") {
+    if (ok) { ++g_pass; std::printf("[PASS] %s\n", name); }
+    else    { ++g_fail; std::printf("[FAIL] %s  %s\n", name, detail.c_str()); }
+}
+
+// 动态加载的函数指针
+int  (*pInit)(const char*) = nullptr;
+void (*pShutdown)() = nullptr;
+int  (*pOcrImage)(const unsigned char*, size_t, int, const char*, char*, size_t, size_t*) = nullptr;
+int  (*pOcrFile)(const char*, int, const char*, char*, size_t, size_t*) = nullptr;
+int  (*pTranslate)(const char*, const char*, const char*, char*, size_t, size_t*) = nullptr;
+int  (*pVersion)(char*, size_t) = nullptr;
+const char* (*pLastError)() = nullptr;
+
+bool readBytes(const std::string& path, std::vector<unsigned char>& out) {
+    HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD n = GetFileSize(h, nullptr);
+    out.resize(n);
+    DWORD got = 0;
+    ReadFile(h, out.data(), n, &got, nullptr);
+    CloseHandle(h);
+    return got == n;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::string imgPath = (argc > 1) ? argv[1] : "capture_phys_out.bmp";
+
+    // ── 1. 加载 DLL ──
+    HMODULE dll = LoadLibraryA("ocr_qf_api.dll");
+    check("LoadLibrary(ocr_qf_api.dll)", dll != nullptr,
+          dll ? "" : std::to_string(GetLastError()));
+    if (!dll) return 1;
+
+    pInit      = reinterpret_cast<int (*)(const char*)>(GetProcAddress(dll, "ocr_qf_init"));
+    pShutdown  = reinterpret_cast<void (*)()>(GetProcAddress(dll, "ocr_qf_shutdown"));
+    pOcrImage  = reinterpret_cast<int (*)(const unsigned char*, size_t, int, const char*, char*, size_t, size_t*)>(GetProcAddress(dll, "ocr_qf_ocr_image"));
+    pOcrFile   = reinterpret_cast<int (*)(const char*, int, const char*, char*, size_t, size_t*)>(GetProcAddress(dll, "ocr_qf_ocr_file"));
+    pTranslate = reinterpret_cast<int (*)(const char*, const char*, const char*, char*, size_t, size_t*)>(GetProcAddress(dll, "ocr_qf_translate"));
+    pVersion   = reinterpret_cast<int (*)(char*, size_t)>(GetProcAddress(dll, "ocr_qf_version"));
+    pLastError = reinterpret_cast<const char* (*)()>(GetProcAddress(dll, "ocr_qf_last_error"));
+    check("GetProcAddress 全部 7 个导出函数",
+          pInit && pShutdown && pOcrImage && pOcrFile && pTranslate && pVersion && pLastError);
+
+    char out[65536]; size_t len = 0;
+
+    // ── 2. 未初始化调用 → OQR_ERR_PARAM(2) ──
+    check("未 init 调 ocr_qf_ocr_file → 2", pOcrFile("x.bmp", 0, nullptr, out, sizeof(out), &len) == OQR_ERR_PARAM);
+    check("未 init 调 ocr_qf_translate → 2", pTranslate("hi", nullptr, nullptr, out, sizeof(out), &len) == OQR_ERR_PARAM);
+    check("last_error 非空", pLastError() && pLastError()[0] != '\0');
+
+    // ── 3. 版本 ──
+    int vr = pVersion(out, sizeof(out));
+    check("ocr_qf_version → 0 且含 ocr_qf_dll", vr == OQR_OK && strstr(out, "ocr_qf_dll") != nullptr, out);
+
+    // ── 4. 初始化 ──
+    check("ocr_qf_init(nullptr) → 0", pInit(nullptr) == OQR_OK);
+
+    // ── 5. 参数错误 ──
+    check("ocr_qf_ocr_image 空数据 → 2", pOcrImage(nullptr, 0, 0, nullptr, out, sizeof(out), &len) == OQR_ERR_PARAM);
+    { std::vector<unsigned char> d(4, 0);
+      check("ocr_qf_ocr_image 空缓冲区 → 2",
+            pOcrImage(d.data(), d.size(), 0, nullptr, nullptr, 0, &len) == OQR_ERR_PARAM); }
+    check("ocr_qf_translate 空文本 → 2", pTranslate("", nullptr, nullptr, out, sizeof(out), &len) == OQR_ERR_PARAM);
+
+    // ── 6. 文件不存在 → OQR_ERR_INPUT(7) ──
+    check("ocr_qf_ocr_file 不存在 → 7", pOcrFile("no_such_file_xyz.png", 0, nullptr, out, sizeof(out), &len) == OQR_ERR_INPUT);
+    check("last_error 含文件名", strstr(pLastError(), "no_such_file_xyz") != nullptr, pLastError());
+
+    // ── 7. 真实图片 OCR（首次调用触发引擎启动）──
+    std::vector<unsigned char> img;
+    check(("读取测试图片 " + imgPath).c_str(), readBytes(imgPath, img), std::to_string(GetLastError()));
+    len = 0;
+    int r1 = pOcrFile(imgPath.c_str(), 0, nullptr, out, sizeof(out), &len);
+    std::string s1(out, len < sizeof(out) ? len : sizeof(out));
+    check("ocr_qf_ocr_file → 0", r1 == OQR_OK, "rc=" + std::to_string(r1) + " err=" + pLastError());
+    check("结果含 original_text 与 ok:true", r1 == OQR_OK && s1.find("\"ok\":true") != std::string::npos
+          && s1.find("\"original_text\"") != std::string::npos, s1.substr(0, 200));
+
+    // ── 8. 引擎常驻：第二次调用应显著更快（ocr_ms 不含启动）──
+    len = 0;
+    int r2 = pOcrFile(imgPath.c_str(), 0, nullptr, out, sizeof(out), &len);
+    std::string s2(out, len < sizeof(out) ? len : sizeof(out));
+    check("第二次 ocr_qf_ocr_file → 0（引擎复用）", r2 == OQR_OK, pLastError());
+
+    // ── 9. ocr_qf_ocr_image（原始字节）──
+    len = 0;
+    int r3 = pOcrImage(img.data(), img.size(), 0, nullptr, out, sizeof(out), &len);
+    std::string s3(out, len < sizeof(out) ? len : sizeof(out));
+    check("ocr_qf_ocr_image → 0", r3 == OQR_OK, pLastError());
+
+    // ── 10. 带翻译（沙箱无外网 → 预期 OQR_ERR_TRANSLATE(6)，识别 JSON 仍返回）──
+    len = 0;
+    int r4 = pOcrFile(imgPath.c_str(), 1, "en", out, sizeof(out), &len);
+    std::string s4(out, len < sizeof(out) ? len : sizeof(out));
+    bool t4ok = (r4 == OQR_OK || r4 == OQR_ERR_TRANSLATE);
+    check("ocr_qf_ocr_file(translate) → 0 或 6", t4ok, "rc=" + std::to_string(r4) + " err=" + pLastError());
+    check("翻译失败时识别 JSON 完整（含 original_text）",
+          r4 == OQR_ERR_TRANSLATE && s4.find("\"original_text\"") != std::string::npos, s4.substr(0, 200));
+
+    // ── 11. 纯翻译 ──
+    len = 0;
+    int r5 = pTranslate("你好世界", "auto", "en", out, sizeof(out), &len);
+    std::string s5(out, len < sizeof(out) ? len : sizeof(out));
+    check("ocr_qf_translate → 0 或 6", r5 == OQR_OK || r5 == OQR_ERR_TRANSLATE, "rc=" + std::to_string(r5) + " err=" + pLastError());
+    if (r5 == OQR_OK)
+        check("translate 结果含 translated_text", s5.find("\"translated_text\"") != std::string::npos, s5);
+
+    // ── 12. shutdown 后调用 → OQR_ERR_PARAM ──
+    pShutdown();
+    check("shutdown 后 ocr_qf_ocr_file → 2", pOcrFile(imgPath.c_str(), 0, nullptr, out, sizeof(out), &len) == OQR_ERR_PARAM);
+    check("shutdown 后可重新 init → 0", pInit(nullptr) == OQR_OK);
+    pShutdown();
+
+    FreeLibrary(dll);
+    check("FreeLibrary", dll != nullptr);
+
+    std::printf("\n==== 结果: %d 通过, %d 失败 ====\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

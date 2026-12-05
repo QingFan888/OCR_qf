@@ -32,6 +32,72 @@ target_link_libraries(OCR_qf PRIVATE winhttp)
 
 # 右键菜单无需管理员权限（uac manifest 由 SDK 处理）
 
+# ── CLI 命令行工具（ocr_qf_cli）──
+# 独立于 GUI：复用 core / engines（OCR + 翻译），不链接 EUI-NEO 与 app/main.cpp。
+# 提供 --image / --clipboard-image / --text / --clipboard-text 四种输入，
+# stdout 输出单行 JSON，退出码区分错误类型（2/4/5/6/7）。
+add_executable(ocr_qf_cli
+    cli/main.cpp
+    core/ocr_engine.cpp
+    core/translator.cpp
+    core/cli_utils.cpp
+    config/app_config.cpp
+    engines/tiny/tiny_engine.cpp
+    engines/paddle/paddle_engine.cpp
+    engines/ai/ai_engine.cpp
+    engines/translate/translators.cpp
+)
+target_include_directories(ocr_qf_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(ocr_qf_cli PRIVATE /utf-8)
+target_compile_definitions(ocr_qf_cli PRIVATE NOMINMAX)
+target_link_libraries(ocr_qf_cli PRIVATE winhttp)
+
+# ── HTTP API 服务（ocr_qf_http）──
+# 独立于 GUI：复用 core / engines（OCR + 翻译），Winsock 原生 socket 实现 RESTful 服务，
+# 零外部依赖。路由：/health /ocr /translate /ocr_translate。引擎常驻 + 互斥保护。
+add_executable(ocr_qf_http
+    http/main.cpp
+    core/ocr_engine.cpp
+    core/translator.cpp
+    core/cli_utils.cpp
+    config/app_config.cpp
+    engines/tiny/tiny_engine.cpp
+    engines/paddle/paddle_engine.cpp
+    engines/ai/ai_engine.cpp
+    engines/translate/translators.cpp
+)
+target_include_directories(ocr_qf_http PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(ocr_qf_http PRIVATE /utf-8)
+target_compile_definitions(ocr_qf_http PRIVATE NOMINMAX)
+target_link_libraries(ocr_qf_http PRIVATE winhttp ws2_32)
+
+# ── DLL 动态链接库（ocr_qf_api.dll）──
+# 独立于 GUI：复用 core / engines（OCR + 翻译），导出纯 C ABI（ocr_qf_api.hpp），
+# 引擎常驻 + 互斥保护 + 线程安全。相对路径按 DLL 目录解析，需与 runtime/engines/assets 同目录。
+add_library(ocr_qf_api SHARED
+    dll/ocr_qf_dll.cpp
+    core/ocr_engine.cpp
+    core/translator.cpp
+    core/cli_utils.cpp
+    config/app_config.cpp
+    engines/tiny/tiny_engine.cpp
+    engines/paddle/paddle_engine.cpp
+    engines/ai/ai_engine.cpp
+    engines/translate/translators.cpp
+)
+target_include_directories(ocr_qf_api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(ocr_qf_api PRIVATE /utf-8)
+target_compile_definitions(ocr_qf_api PRIVATE NOMINMAX)
+target_link_libraries(ocr_qf_api PRIVATE winhttp)
+
+# DLL 集成验证宿主（动态 LoadLibrary + GetProcAddress）
+add_executable(ocr_qf_dll_test
+    dll/test_dll.cpp
+)
+target_include_directories(ocr_qf_dll_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(ocr_qf_dll_test PRIVATE /utf-8)
+target_compile_definitions(ocr_qf_dll_test PRIVATE NOMINMAX)
+
 # 截图管线独立测试（无 EUI-NEO）：验证「独立线程 + 覆盖窗 + 阻塞消息循环」管线。
 add_executable(capture_test
     app/screen_capture.cpp
