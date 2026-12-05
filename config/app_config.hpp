@@ -32,6 +32,12 @@ struct AppConfig {
     std::string local_http_url, local_http_model;
     std::string llamacpp_exe, llamacpp_model;
     std::string ai_api_url, ai_api_key, ai_model;
+    // ── 外部入口开关（由 UI「外部入口」设置页控制）──
+    // 关闭后：统一入口 OCR_qf.exe 拒绝分发到对应形态；DLL 的 ocr_qf_init 拒绝初始化。
+    // 默认全部开启，保证旧 config.ini（无这些键）行为不变。
+    bool external_cli = true;
+    bool external_http = true;
+    bool external_dll = true;
 };
 
 AppConfig defaultConfig();

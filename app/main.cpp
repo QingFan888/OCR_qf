@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <windows.h>
+#include <tlhelp32.h>   // CreateToolhelp32Snapshot：检测外部服务进程是否运行
 
 namespace app {
 
@@ -27,7 +28,7 @@ struct AppState {
     std::string translatedText;
     bool busy = false;
     int inputSource = 0;
-    int currentTab = 0; // 0=识别, 1=设置（侧边栏导航选中项）
+    int currentTab = 0; // 0=识别, 1=设置, 2=外部入口（侧边栏导航选中项）
     std::vector<ocr_qf::OcrBlock> blocks;
     ocr_qf::AppConfig cfg;
     // 上一次运行的耗时与可信度（毫秒 / [0,1]）
@@ -128,6 +129,40 @@ std::string resolvePath(const std::string& base, const std::string& value) {
 
 bool exists(const std::string& path) {
     return !path.empty() && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// ── 外部入口状态检测 ──
+// 检测指定进程是否在运行（用于判断 HTTP 服务是否已开启）。
+bool processRunning(const wchar_t* exeName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, exeName) == 0) { found = true; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+// 外部入口检测结果：产物是否存在 + 服务是否在运行
+struct ExternalStatus {
+    bool cliFile = false;      // ocr_qf_cli.exe 存在
+    bool httpFile = false;     // ocr_qf_http.exe 存在
+    bool dllFile = false;      // ocr_qf_api.dll 存在
+    bool httpRunning = false;  // HTTP 服务进程正在运行
+};
+ExternalStatus detectExternal() {
+    ExternalStatus s;
+    const std::string base = exeDir();
+    s.cliFile = exists(base + "ocr_qf_cli.exe");
+    s.httpFile = exists(base + "ocr_qf_http.exe");
+    s.dllFile = exists(base + "ocr_qf_api.dll");
+    s.httpRunning = processRunning(L"ocr_qf_http.exe");
+    return s;
 }
 
 void loadConfig(AppState& st) {
@@ -886,6 +921,17 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                         app::requestUpdate();
                     });
                     navSet.build();
+
+                    // ── 导航项：外部入口（CLI / HTTP / DLL 开关与状态）──
+                    auto navExt = components::button(ui, "nav_ext");
+                    navExt.icon(0xF0C1).text("外部入口")
+                          .size(SB_W - 2.0f * SB_PAD, 44.0f)
+                          .fontSize(font(14.0f)).theme(th, st.currentTab == 2);
+                    navExt.onClick([&st]() {
+                        st.currentTab = 2;
+                        app::requestUpdate();
+                    });
+                    navExt.build();
                 });
             });
 
@@ -894,7 +940,8 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                .width(core::SizeValue::fill()).height(core::SizeValue::fill())
                .padding(MAIN_PAD).gap(12.0f)
                .content([&] {
-                const char* pageTitle = rs.currentTab == 0 ? "识别工作台" : "设置";
+                const char* pageTitle = rs.currentTab == 0 ? "识别工作台"
+                                      : rs.currentTab == 1 ? "设置" : "外部入口";
                 ui.text("main.title")
                    .text(pageTitle).fontSize(font(20.0f)).fontWeight(700)
                    .color(th.text).build();
@@ -1119,7 +1166,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                     });
                             });
                         });
-                    } else {
+                    } else if (rs.currentTab == 1) {
                         // ── 设置页：按界面 / AI / 路径 / 翻译分组 ──
                         hint("hint_settings", "所有修改自动保存到 config.ini，下次启动自动恢复。");
 
@@ -1263,6 +1310,60 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             addInput("set_llama_exe", "llama.cpp 可执行文件", st.cfg.llamacpp_exe);
                             addInput("set_llama_model", "llama.cpp GGUF 模型", st.cfg.llamacpp_model);
                         });
+                    } else {
+                        // ══════ 外部入口页：CLI / HTTP / DLL 开关 + 自动检测 ══════
+                        hint("hint_external",
+                             "三种外部集成的开启/关闭。开关写入 config.ini，统一入口 OCR_qf.exe 与 DLL 会读取并遵守；"
+                             "状态为自动检测结果（产物是否存在、HTTP 服务是否在运行）。");
+
+                        // 渲染时实时检测一次外部入口状态（进程枚举 + 文件存在性）
+                        const ExternalStatus ext = detectExternal();
+
+                        auto extCard = [&](const char* id, const char* title,
+                                           bool enabled, const std::string& statusText,
+                                           std::function<void(bool)> onToggle) {
+                            addCard(id, title, [&]() {
+                                ui2.text(std::string(id) + ".status")
+                                   .text(statusText).fontSize(font(12.0f))
+                                   .width(core::SizeValue::fill()).wrap(true)
+                                   .color(components::theme::withOpacity(th.text, 0.78f)).build();
+                                auto chk = components::checkbox(ui2, std::string(id) + ".chk");
+                                chk.text(enabled ? "已开启（点击关闭）" : "已关闭（点击开启）")
+                                   .checked(enabled)
+                                   .size(inW, 32.0f).fontSize(font(13.0f)).theme(th);
+                                chk.onChange([&st, onToggle](bool on) {
+                                    {
+                                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                                        onToggle(on);
+                                        ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                    }
+                                    app::requestUpdate();
+                                });
+                                chk.build();
+                            });
+                        };
+
+                        extCard("ext_cli", "CLI 命令行工具",
+                                st.cfg.external_cli,
+                                std::string("产物 ocr_qf_cli.exe：")
+                                    + (ext.cliFile ? "已就绪" : "缺失（先编译 ocr_qf_cli）")
+                                    + "  |  开关：" + (st.cfg.external_cli ? "开启" : "关闭"),
+                                [&st](bool on) { st.cfg.external_cli = on; });
+
+                        extCard("ext_http", "HTTP API 服务",
+                                st.cfg.external_http,
+                                std::string("产物 ocr_qf_http.exe：")
+                                    + (ext.httpFile ? "已就绪" : "缺失（先编译 ocr_qf_http）")
+                                    + "  |  服务：" + (ext.httpRunning ? "运行中" : "未运行")
+                                    + "  |  开关：" + (st.cfg.external_http ? "开启" : "关闭"),
+                                [&st](bool on) { st.cfg.external_http = on; });
+
+                        extCard("ext_dll", "DLL 动态链接库",
+                                st.cfg.external_dll,
+                                std::string("产物 ocr_qf_api.dll：")
+                                    + (ext.dllFile ? "已就绪" : "缺失（先编译 ocr_qf_api）")
+                                    + "  |  开关：" + (st.cfg.external_dll ? "开启" : "关闭"),
+                                [&st](bool on) { st.cfg.external_dll = on; });
                     }
                 });
                 scroll.build();

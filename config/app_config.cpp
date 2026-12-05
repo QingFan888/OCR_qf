@@ -143,6 +143,12 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.ai_api_key = val;
         } else if (key == "ai.model") {
             cfg.ai_model = val;
+        } else if (key == "external.cli.enabled") {
+            cfg.external_cli = (val == "1" || val == "true" || val == "True" || val == "yes");
+        } else if (key == "external.http.enabled") {
+            cfg.external_http = (val == "1" || val == "true" || val == "True" || val == "yes");
+        } else if (key == "external.dll.enabled") {
+            cfg.external_dll = (val == "1" || val == "true" || val == "True" || val == "yes");
         }
     }
     return true;
@@ -179,6 +185,9 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "ai.api_url=" << cfg.ai_api_url << "\n";
     fout << "ai.api_key=" << cfg.ai_api_key << "\n";
     fout << "ai.model=" << cfg.ai_model << "\n";
+    fout << "external.cli.enabled=" << (cfg.external_cli ? "1" : "0") << "\n";
+    fout << "external.http.enabled=" << (cfg.external_http ? "1" : "0") << "\n";
+    fout << "external.dll.enabled=" << (cfg.external_dll ? "1" : "0") << "\n";
 
     return true;
 }

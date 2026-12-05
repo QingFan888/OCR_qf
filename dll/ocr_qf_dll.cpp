@@ -113,6 +113,12 @@ OQR_API int ocr_qf_init(const char* config_path) {
     // 配置加载统一由门面处理（base = DLL 目录）
     ocr_qf::AppConfig cfg = ocr_qf::loadRuntimeConfig(base, cfgPath);
 
+    // 外部入口开关：DLL 被禁用时拒绝初始化（与 UI「外部入口」页一致）
+    if (!cfg.external_dll) {
+        setError("DLL 外部入口已在设置中关闭");
+        return OQR_ERR_PARAM;
+    }
+
     std::lock_guard<std::mutex> lk(g_mutex);
     g_cfg = cfg;
     g_session.setConfig(cfg);

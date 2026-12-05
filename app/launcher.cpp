@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <shellapi.h>
 
+#include <fstream>
 #include <string>
 
 // SDK 的 app_main.cpp 提供 eui_app_run()，但 SDK 头文件未声明，此处显式声明。
@@ -26,6 +27,38 @@ std::wstring moduleDir() {
     const std::wstring path(buf, n);
     const size_t p = path.find_last_of(L"\\/");
     return (p == std::wstring::npos) ? std::wstring() : path.substr(0, p + 1);
+}
+
+// 窄字符目录（供 ASCII 键名的 config.ini 读取使用）
+std::string moduleDirA() {
+    char buf[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    const std::string path(buf, n);
+    const size_t p = path.find_last_of("\\/");
+    return (p == std::string::npos) ? std::string() : path.substr(0, p + 1);
+}
+
+// 读取 config.ini 中的 external.<name>.enabled 开关（缺省/缺失一律视为开启，兼容旧配置）。
+bool externalEnabled(const char* key) {
+    std::ifstream f(moduleDirA() + "config.ini");
+    std::string line;
+    while (std::getline(f, line)) {
+        const auto p = line.find('=');
+        if (p == std::string::npos) continue;
+        std::string k = line.substr(0, p);
+        std::string v = line.substr(p + 1);
+        // 去首尾空白
+        auto trim = [](std::string s) {
+            const auto b = s.find_first_not_of(" \t\r\n");
+            if (b == std::string::npos) return std::string();
+            const auto e = s.find_last_not_of(" \t\r\n");
+            return s.substr(b, e - b + 1);
+        };
+        if (trim(k) != key) continue;
+        v = trim(v);
+        return !(v == "0" || v == "false" || v == "False" || v == "no");
+    }
+    return true;  // 未找到该键或文件不存在 → 默认开启
 }
 
 // 命令行参数转义：含空格/引号/空串时用双引号包裹，内部反斜杠与引号按 Windows 规则转义。
@@ -137,9 +170,19 @@ int main() {
     if (mode == L"--gui" || mode == L"-g") {
         rc = eui_app_run();
     } else if (mode == L"--cli") {
-        rc = forwardTo(L"ocr_qf_cli.exe", L"命令行工具", wargv, n, 2);
+        if (!externalEnabled("external.cli.enabled")) {
+            showError(L"CLI 外部入口已在设置中关闭。\n请在 OCR_qf.exe →「外部入口」页开启。");
+            rc = 2;
+        } else {
+            rc = forwardTo(L"ocr_qf_cli.exe", L"命令行工具", wargv, n, 2);
+        }
     } else if (mode == L"--http") {
-        rc = forwardTo(L"ocr_qf_http.exe", L"HTTP 服务", wargv, n, 2);
+        if (!externalEnabled("external.http.enabled")) {
+            showError(L"HTTP 外部入口已在设置中关闭。\n请在 OCR_qf.exe →「外部入口」页开启。");
+            rc = 2;
+        } else {
+            rc = forwardTo(L"ocr_qf_http.exe", L"HTTP 服务", wargv, n, 2);
+        }
     } else if (mode == L"--help" || mode == L"-h" || mode == L"/?") {
         showHelp();
         rc = 0;
