@@ -15,6 +15,11 @@
   4. UI 引擎分段控件补 `"onnx"`
   5. 设置页「引擎路径」卡片补 onnx 模型目录 / onnxruntime.dll 两个输入框
 
+- **MyMemory 翻译失败修复（`engines/translate/translators.cpp`）**：此前 MyMemory 翻译报 `状态异常: -1`，无法给出真实原因，两处置于：
+  1. `jsonGetNumber` 只解析无引号数字，但 MyMemory 异常时返回 `"responseStatus":"403"`（引号包裹），解析失败误报为 `-1`。现已兼容引号包裹的数字。
+  2. 源语言为 `auto`/空时拼出 `langpair=|zh-CN`，被 MyMemory 判为 403 INVALID LANGUAGE PAIR。现改用 MyMemory 的 `auto` 令牌做源语言自动检测。
+  - 同时对 429（免费额度每日限流）/403（语言对无效）给出明确错误提示，并建议改用其他翻译后端。
+
 ### 新增
 
 - **`docs/USAGE_GUIDE.md`**：四形态统一使用指南（GUI/CLI/HTTP/DLL 同等专业深度），覆盖架构总览、四引擎对比、各形态设计思路/优缺点/代码示例（Python/curl/C#/C++）、统一错误码、构建部署与性能对比。
