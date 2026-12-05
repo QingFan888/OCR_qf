@@ -66,15 +66,17 @@ HTTP 服务用 **Winsock 原生 socket** 手写了一个轻量 RESTful 服务，
 ## 3. 启动与命令行
 
 ```bash
-ocr_qf_http.exe --port 8080 [--bind <ip>] [--config <path>]
+ocr_qf_http.exe [--port <n>] [--bind <ip>] [--config <path>]
 ```
 
 | 参数 | 说明 | 默认 |
 |---|---|---|
-| `--port <n>` | 监听端口 | `8080` |
-| `--bind <ip>` | 监听地址 | `127.0.0.1`（仅本机） |
+| `--port <n>` | 监听端口 | `config.ini` 的 `external.http.port`（缺省 `8080`） |
+| `--bind <ip>` | 监听地址 | `config.ini` 的 `external.http.bind`（缺省 `127.0.0.1`，仅本机） |
 | `--config <path>` | 配置文件 | `exe 目录/config.ini` |
 | `--help` / `-h` | 显示帮助 | — |
+
+> **端口/地址可在 GUI「外部入口」页修改**：`external.http.port` / `external.http.bind` 写入 `config.ini`，服务启动时读取为默认值；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置后需重启服务生效。端口冲突时服务报 `bind 失败（端口被占用？）` 退出，改端口即可。
 
 启动成功时 stdout 打印：
 
@@ -222,10 +224,11 @@ const j = await r.json();
 ## 7. 配置要点
 
 - **启动时读取** `exe 目录/config.ini`（`--config` 可覆盖）；启动后不热更新，改配置需重启。
+- **端口/地址**：默认取 `external.http.port`（8080）/ `external.http.bind`（127.0.0.1）；命令行 `--port` / `--bind` 显式传参时优先覆盖。可在 GUI「外部入口」页修改，避免端口冲突。
 - **每请求覆盖**：JSON 字段 `engine` / `backend` / `source_lang` / `target_lang` / `translate` 只作用于当前请求的本地副本。
 - **Python 回退**：与 CLI 一致，`runtime/python/Scripts/python.exe` 优先，缺失时回退 `E:/Functional/ppocr_venv/Scripts/python.exe`。
 - **引擎初始化**：首次 OCR 请求触发 `start()`（2–10s）；此后常驻复用。
-- **并发模型**：accept 循环 + 每连接一个 detached 线程；OCR 识别由 `g_engineMutex` 串行化，其余并行。
+- **并发模型**：accept 循环 + 每连接一个 detached 线程；OCR 识别由 `g_session`（`OcrSession`）内部互斥锁串行化，其余并行。
 
 ---
 

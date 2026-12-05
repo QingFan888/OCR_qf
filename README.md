@@ -30,13 +30,14 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 # 1. 导出 MSVC / SDK 环境变量（以 VS Insiders 为例）
 export MSVC="E:/Functional/Microsoft Visual Studio/Insiders/VC/Tools/MSVC/14.51.36231"
 export SDK="C:/Program Files (x86)/Windows Kits/10"
-export PATH="$MSVC/bin/HostX64/x64:$PATH"
+export PATH="$MSVC/bin/HostX64/x64:$MSVC/../Common7/Tools:$SDK/bin/10.0.26100.0/x64:$PATH"
 export INCLUDE="$MSVC/include;$SDK/Include/10.0.26100.0/ucrt;$SDK/Include/10.0.26100.0/um;$SDK/Include/10.0.26100.0/shared"
 export LIB="$MSVC/lib/x64;$SDK/Lib/10.0.26100.0/ucrt/x64;$SDK/Lib/10.0.26100.0/um/x64"
 
-# 2. 配置
+# 2. 配置（注意：CMake 4.4 + VS Insiders 下必须显式传 /MD /EHsc，
+#    否则链接 EUI-NEO 静态库会报 __imp_* 未解析）
 mkdir -p build && cd build
-cmake -G Ninja ..
+MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
 
 # 3. 构建（按需选择目标）
 ninja OCR_qf          # GUI
@@ -55,10 +56,10 @@ build/
 ├── ocr_qf_http.exe      # HTTP 服务（由 OCR_qf.exe --http 转发调用）
 ├── ocr_qf_api.dll       # DLL（需 vcruntime140.dll + msvcp140.dll）
 ├── ocr_qf_dll_test.exe  # DLL 验证宿主
-├── config.ini           # 配置文件
+├── config.ini           # 配置文件（外部入口开关 / HTTP 端口地址等）
 ├── runtime/             # 内置 Python 运行时
 ├── engines/             # OCR 引擎（tiny_worker / paddle / ai）
-└── assets/              # 模型文件、字体
+└── assets/models/       # 模型文件、字体
 ```
 
 ## 使用说明
@@ -81,6 +82,8 @@ OCR_qf.exe --http --port 8080
 
 CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口只做参数转发与退出码透传。DLL 是库，由宿主程序加载，不经过该入口。
 
+> **外部入口开关**：GUI 侧边栏「外部入口」页可分别开启/关闭 CLI / HTTP / DLL。开关写入 `config.ini`（`external.cli.enabled` 等），统一入口分发前检查开关，DLL 的 `ocr_qf_init` 也会检查。关闭后对应形态不可用（弹窗提示并返回 2）。
+
 ### GUI
 
 ```bash
@@ -88,6 +91,8 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 ```
 
 双击启动，侧边栏 + 卡片化工作台界面，支持 OCR 识别、翻译、剪贴板操作、字体设置。
+
+侧边栏含「外部入口」设置页：可分别开启/关闭 CLI / HTTP / DLL 三种外部集成（自动检测产物是否就绪、HTTP 服务是否在运行），并可修改 HTTP 服务的监听端口与绑定地址（`external.http.port` / `external.http.bind`），避免端口冲突。开关与地址写入 `config.ini`。
 
 ### CLI 命令行工具
 
@@ -115,6 +120,8 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 ```bash
 ./ocr_qf_http.exe --port 8080 --bind 127.0.0.1
 ```
+
+> **端口/地址可在 GUI「外部入口」页修改**：`external.http.port`（默认 8080）与 `external.http.bind`（默认 127.0.0.1）写入 `config.ini`，服务启动时读取为默认值；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置后需重启服务生效。端口冲突时服务报 `bind 失败` 退出，改端口即可。
 
 **路由**：
 
@@ -177,11 +184,13 @@ dll.ocr_qf_shutdown()
 
 ```
 OCR_qf/
-├── app/              # GUI 入口 + 截图管线
-│   ├── main.cpp          # EUI-NEO GUI 主入口
+├── app/              # GUI 入口 + 截图管线 + 统一入口
+│   ├── launcher.cpp        # OCR_qf.exe：默认 GUI，--cli / --http 转发
+│   ├── main.cpp          # EUI-NEO GUI 主入口（含「外部入口」设置页）
 │   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗
 │   └── capture_test.cpp/.phys_test.cpp  # 独立测试
 ├── core/             # 核心逻辑（CLI/HTTP/DLL 共用）
+│   ├── session.cpp/.hpp    # 门面：统一 runOcr / runTranslate / JSON / OcrSession（引擎常驻 + 互斥锁）
 │   ├── ocr_engine.cpp/.hpp  # OCR 引擎调度
 │   ├── translator.cpp/.hpp  # 翻译后端调度
 │   ├── types.hpp        # 公共类型定义
@@ -224,12 +233,21 @@ OCR_qf/
 | `engine` | OCR 引擎：`Tiny` / `Paddle` / `AI` |
 | `ai.provider` | AI 服务商：`OpenAiCompatible` / `Doubao` / `Kimi` / `Zhipu` / `Ollama` |
 | `translate.backend` | 翻译后端：`MyMemory` / `OnlineApi` / `LocalHttp` / `LlamaCpp` |
+| `translate.enabled` | 是否执行翻译（`1` = 开，`0` = 只识别） |
 | `translate.source_lang` | 源语言（`auto` = 自动检测） |
 | `translate.target_lang` | 目标语言（如 `zh-CN`） |
+| `ui.auto_copy` | 识别后自动复制结果到剪贴板（`1` = 开） |
 | `ui.font_size` | 结果文本字号 |
 | `ui.toast_duration_sec` | 识别成功提示弹窗持续秒数（`0` = 不弹） |
+| `ui.toast_font_size` | 提示弹窗识别文本字号 |
+| `ui.toast_font_size_line1` | 提示弹窗第一行（"已复制到剪贴板"）字号 |
 | `paths.tiny_worker` | Tiny 引擎 Python 工作进程路径 |
 | `paths.paddle_exe` | PaddleOCR 可执行文件路径 |
+| `external.cli.enabled` | CLI 外部入口开关（`1` = 开；统一入口 `--cli` 检查此开关） |
+| `external.http.enabled` | HTTP 外部入口开关（`1` = 开；统一入口 `--http` 检查此开关） |
+| `external.dll.enabled` | DLL 外部入口开关（`1` = 开；`ocr_qf_init` 检查此开关） |
+| `external.http.port` | HTTP 监听端口（默认 `8080`，GUI「外部入口」页可修改） |
+| `external.http.bind` | HTTP 绑定地址（默认 `127.0.0.1`，仅本机） |
 
 ## 文档
 

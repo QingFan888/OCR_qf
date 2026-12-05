@@ -11,7 +11,10 @@
 > | DLL 动态链接库 | `dll/ocr_qf_api.hpp`、`dll/ocr_qf_dll.cpp`、`dll/test_dll.cpp` | `build/ocr_qf_api.dll`（约 182 KB） |
 >
 > 源码层已收拢到 `core/session.{hpp,cpp}` 门面：配置加载、OCR、翻译、JSON 序列化只实现一次，
-> CLI / HTTP / DLL 三个入口都调用它。
+> CLI / HTTP / DLL 三个入口都调用它（`OcrSession` 提供引擎常驻 + 互斥锁）。
+>
+> **外部入口开关**：GUI「外部入口」设置页可分别开启/关闭 CLI / HTTP / DLL，并修改 HTTP 端口/地址，
+> 全部写入 `config.ini`（`external.*`），统一入口分发前与 DLL init 都会检查开关。
 
 ---
 
@@ -72,6 +75,9 @@ launcher 用 `CreateProcessW` 转发，并通过 `STARTF_USESTDHANDLES` 把父�
 - 相对路径（引擎、模型、Python）一律按自身目录解析，从任意工作目录启动都能找到依赖。
 - Python 回退：`runtime/python/Scripts/python.exe` 优先，缺失时回退 `E:/Functional/ppocr_venv/Scripts/python.exe`。
 - 配置均不热更新：CLI 一次性进程无此问题；HTTP 改配置需重启；DLL 需 `shutdown` + `init` 重载。
+- **外部入口**（GUI「外部入口」设置页管理）：
+  - `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`（默认 `1`）：关闭后统一入口拒绝分发对应形态（弹窗 + 返回 2），DLL 的 `ocr_qf_init` 拒绝初始化。旧配置缺键时默认开启。
+  - `external.http.port`（默认 `8080`）/ `external.http.bind`（默认 `127.0.0.1`）：HTTP 服务启动时读取为默认值，命令行 `--port` / `--bind` 优先覆盖；可在 GUI 修改以避免端口冲突。
 
 ### 2.2 统一错误码 / 状态体系
 
@@ -267,17 +273,19 @@ else:
 ### 4.2 启动与命令行
 
 ```bash
-ocr_qf_http.exe --port 8080 [--bind <ip>] [--config <path>]
+ocr_qf_http.exe [--port <n>] [--bind <ip>] [--config <path>]
 ```
 
 | 参数 | 说明 | 默认 |
 |---|---|---|
-| `--port <n>` | 监听端口 | `8080` |
-| `--bind <ip>` | 监听地址 | `127.0.0.1`（仅本机） |
+| `--port <n>` | 监听端口 | `config.ini` 的 `external.http.port`（缺省 `8080`） |
+| `--bind <ip>` | 监听地址 | `config.ini` 的 `external.http.bind`（缺省 `127.0.0.1`，仅本机） |
 | `--config <path>` | 配置文件 | `exe 目录/config.ini` |
 | `--help` / `-h` | 显示帮助 | — |
 
-启动成功输出：`OCR_qf HTTP API 已启动：http://127.0.0.1:8080` + 当前引擎/后端。退出码：`0` 帮助；`2` 参数错误；`1` socket 初始化失败或端口被占用。
+> **端口/地址可在 GUI「外部入口」页修改**（`external.http.port` / `external.http.bind`），避免端口冲突；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置需重启服务。
+
+启动成功输出：`OCR_qf HTTP API 已启动：http://<bind>:<port>` + 当前引擎/后端。退出码：`0` 帮助；`2` 参数错误；`1` socket 初始化失败或端口被占用。
 
 ### 4.3 路由
 
@@ -549,12 +557,14 @@ CMake 目标：`add_library(ocr_qf_api SHARED ...)`，与 CLI/HTTP 同样只含 
 ### 6.1 构建
 
 - 环境：MSVC 14.51.36231 + Ninja + cl.exe（Windows SDK 10.0.26100.0）；`cmake --build` 在 VS Insiders 2026 下有 MSBuild 问题，直接用 `ninja`。
-- 目标：`ocr_qf_cli`、`ocr_qf_http`、`ocr_qf_api`（SHARED）、`ocr_qf_dll_test`；均只链接 `core + engines`（不链接 EUI-NEO），外加 `winhttp` / `ws2_32`。
+- **必须显式传 `/MD /EHsc`**（CMake 4.4 未自动加）：GUI 链接 EUI-NEO 静态库否则报 `__imp_*` 未解析；在 Git Bash 下需 `MSYS2_ARG_CONV_EXCL="*"` 防止 `/MD` 被当路径转换。
+- 目标：`OCR_qf`、`ocr_qf_cli`、`ocr_qf_http`、`ocr_qf_api`（SHARED）、`ocr_qf_dll_test`；CLI/HTTP/DLL 均只链接 `core + engines`（不链接 EUI-NEO），外加 `winhttp` / `ws2_32`。
 - 常用构建命令（需先导出 MSVC/SDK 的 `PATH`/`INCLUDE`/`LIB`）：
 
 ```bash
 cd build
-ninja ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_dll_test
+MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
+ninja OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_dll_test
 ```
 
 ### 6.2 部署目录（`build/`）
