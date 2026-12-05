@@ -22,7 +22,13 @@
 
 ### 发布包
 
-- `OCR_qf-v1.0.1-win64.zip`（扁平布局）：5 产物 + onnx 运行时 dll + onnx 默认模型 + config.ini + QuickStart.md。
+Release v1.0.1 含 **3 个附件**（覆盖全部四引擎开箱运行）：
+
+- `OCR_qf-v1.0.1-win64.zip`（58MB，扁平布局）：5 产物 + onnx 运行时 dll + onnx 默认模型 + config.ini + QuickStart.md。覆盖 **onnx** 与 **ai** 引擎开箱运行（ai 依赖外部 LLM 服务）。
+- `OCR_qf-v1.0.1-paddle-runtime-win64.zip`（132MB）：`engines/paddle/`（PaddleOCR-json.exe + 15 dll + 10 语言模型权重）。覆盖 **paddle** 引擎开箱运行。
+- `OCR_qf-v1.0.1-tiny-runtime-win64.zip`（229MB）：`runtime/python`（CPU PaddlePaddle 轻量运行时）+ `engines/tiny_worker`（worker.py）。覆盖 **tiny** 引擎开箱运行（config.ini 默认引擎）。
+
+> 部署：主 zip 解压到运行目录后，按需解压对应引擎的运行时 zip 到同一目录（`engines/`、`runtime/` 子目录）。三附件均为 git 忽略的运行时大文件（仓库瘦身时移除，随 Release 发布，不入仓库）。
 
 ---
 
