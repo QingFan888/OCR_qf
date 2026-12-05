@@ -1311,17 +1311,41 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             addInput("set_llama_model", "llama.cpp GGUF 模型", st.cfg.llamacpp_model);
                         });
                     } else {
-                        // ══════ 外部入口页：CLI / HTTP / DLL 开关 + 自动检测 ══════
+                        // ══════ 外部入口页：CLI / HTTP / DLL 开关 + 服务地址 + 自动检测 ══════
                         hint("hint_external",
                              "三种外部集成的开启/关闭。开关写入 config.ini，统一入口 OCR_qf.exe 与 DLL 会读取并遵守；"
-                             "状态为自动检测结果（产物是否存在、HTTP 服务是否在运行）。");
+                             "状态为自动检测结果（产物是否存在、HTTP 服务是否在运行）。"
+                             "HTTP 服务的端口与绑定地址可在此修改，避免端口冲突；修改后需重启 HTTP 服务生效。");
 
                         // 渲染时实时检测一次外部入口状态（进程枚举 + 文件存在性）
                         const ExternalStatus ext = detectExternal();
 
+                        // 外部入口输入框：与设置页 addInput 相同，但额外 requestUpdate
+                        // 让「当前地址」状态行立即刷新
+                        auto extInput = [&](const char* id, const char* label, std::string& field) {
+                            ui2.text(std::string(id) + ".label")
+                                .text(label).fontSize(font(12.0f))
+                                .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
+                                .color(components::theme::withOpacity(th.text, 0.72f))
+                                .horizontalAlign(core::HorizontalAlign::Left).build();
+                            auto in = components::input(ui2, id);
+                            in.size(inW, 34.0f).fontSize(font(13.0f))
+                              .value(field).placeholder(label).theme(th);
+                            in.onChange([&st, &field](const std::string& v) {
+                                {
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                                    field = v;
+                                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                }
+                                app::requestUpdate();
+                            });
+                            in.build();
+                        };
+
                         auto extCard = [&](const char* id, const char* title,
                                            bool enabled, const std::string& statusText,
-                                           std::function<void(bool)> onToggle) {
+                                           std::function<void(bool)> onToggle,
+                                           std::function<void()> extra) {
                             addCard(id, title, [&]() {
                                 ui2.text(std::string(id) + ".status")
                                    .text(statusText).fontSize(font(12.0f))
@@ -1340,6 +1364,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                     app::requestUpdate();
                                 });
                                 chk.build();
+                                extra();
                             });
                         };
 
@@ -1348,22 +1373,32 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                 std::string("产物 ocr_qf_cli.exe：")
                                     + (ext.cliFile ? "已就绪" : "缺失（先编译 ocr_qf_cli）")
                                     + "  |  开关：" + (st.cfg.external_cli ? "开启" : "关闭"),
-                                [&st](bool on) { st.cfg.external_cli = on; });
+                                [&st](bool on) { st.cfg.external_cli = on; },
+                                []() {});
 
                         extCard("ext_http", "HTTP API 服务",
                                 st.cfg.external_http,
                                 std::string("产物 ocr_qf_http.exe：")
                                     + (ext.httpFile ? "已就绪" : "缺失（先编译 ocr_qf_http）")
                                     + "  |  服务：" + (ext.httpRunning ? "运行中" : "未运行")
+                                    + "  |  当前地址：http://" + st.cfg.external_http_bind
+                                    + ":" + st.cfg.external_http_port
                                     + "  |  开关：" + (st.cfg.external_http ? "开启" : "关闭"),
-                                [&st](bool on) { st.cfg.external_http = on; });
+                                [&st](bool on) { st.cfg.external_http = on; },
+                                [&st, &extInput]() {
+                                    extInput("ext_http_port", "监听端口（1-65535，默认 8080）",
+                                              st.cfg.external_http_port);
+                                    extInput("ext_http_bind", "绑定地址（默认 127.0.0.1，仅本机）",
+                                              st.cfg.external_http_bind);
+                                });
 
                         extCard("ext_dll", "DLL 动态链接库",
                                 st.cfg.external_dll,
                                 std::string("产物 ocr_qf_api.dll：")
                                     + (ext.dllFile ? "已就绪" : "缺失（先编译 ocr_qf_api）")
                                     + "  |  开关：" + (st.cfg.external_dll ? "开启" : "关闭"),
-                                [&st](bool on) { st.cfg.external_dll = on; });
+                                [&st](bool on) { st.cfg.external_dll = on; },
+                                []() {});
                     }
                 });
                 scroll.build();

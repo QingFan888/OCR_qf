@@ -38,6 +38,11 @@ struct AppConfig {
     bool external_cli = true;
     bool external_http = true;
     bool external_dll = true;
+    // ── HTTP 服务地址（由 UI「外部入口」设置页控制，可修改以避免端口冲突）──
+    // external.http.port 为字符串（UI 输入框绑定）；HTTP 服务解析为整数，
+    // 命令行 --port/--bind 优先级高于配置值。
+    std::string external_http_port = "8080";
+    std::string external_http_bind = "127.0.0.1";
 };
 
 AppConfig defaultConfig();

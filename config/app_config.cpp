@@ -149,6 +149,10 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.external_http = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "external.dll.enabled") {
             cfg.external_dll = (val == "1" || val == "true" || val == "True" || val == "yes");
+        } else if (key == "external.http.port") {
+            cfg.external_http_port = val;
+        } else if (key == "external.http.bind") {
+            cfg.external_http_bind = val;
         }
     }
     return true;
@@ -188,6 +192,8 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "external.cli.enabled=" << (cfg.external_cli ? "1" : "0") << "\n";
     fout << "external.http.enabled=" << (cfg.external_http ? "1" : "0") << "\n";
     fout << "external.dll.enabled=" << (cfg.external_dll ? "1" : "0") << "\n";
+    fout << "external.http.port=" << cfg.external_http_port << "\n";
+    fout << "external.http.bind=" << cfg.external_http_bind << "\n";
 
     return true;
 }

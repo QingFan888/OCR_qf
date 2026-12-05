@@ -71,8 +71,8 @@ void printHelp() {
         "  POST /ocr_translate   图片 OCR + 翻译\n"
         "\n"
         "选项:\n"
-        "  --port <n>        监听端口（默认 8080）\n"
-        "  --bind <ip>       监听地址（默认 127.0.0.1，仅本机）\n"
+        "  --port <n>        监听端口（默认取 config.ini 的 external.http.port，缺省 8080）\n"
+        "  --bind <ip>       监听地址（默认取 config.ini 的 external.http.bind，缺省 127.0.0.1，仅本机）\n"
         "  --config <path>   配置文件（默认 exe 目录/config.ini）\n"
         "  --help            显示帮助\n";
     ocr_qf::cli::print(h);
@@ -348,6 +348,9 @@ bool recvAll(SOCKET s, std::vector<unsigned char>& out, size_t maxLen, int timeo
 
 int main(int argc, char** argv) {
     ServerConfig sc;
+    // 记录命令行是否显式传了 --port / --bind：未传时采用 config.ini 中的
+    // external.http.port / external.http.bind（由 UI「外部入口」页维护）。
+    bool portFromCli = false, bindFromCli = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto need = [&](const char* n) -> std::string {
@@ -359,12 +362,14 @@ int main(int argc, char** argv) {
             std::string v = need("--port");
             if (v.empty()) return 2;
             sc.port = atoi(v.c_str());
+            portFromCli = true;
             if (sc.port <= 0 || sc.port > 65535) { ocr_qf::cli::print("错误: 端口超出范围\n"); return 2; }
         }
         else if (a == "--bind") {
             std::string v = need("--bind");
             if (v.empty()) return 2;
             sc.bind = v;
+            bindFromCli = true;
         }
         else if (a == "--config") {
             std::string v = need("--config");
@@ -378,6 +383,16 @@ int main(int argc, char** argv) {
     const std::string base = ocr_qf::cli::exeDir();
     g_cfg = ocr_qf::loadRuntimeConfig(base, sc.configPath);
     g_session.setConfig(g_cfg);
+
+    // ── 服务地址：config.ini 的 external.http.port/bind 作为默认值，
+    // 命令行 --port / --bind 优先级更高（仅当显式传参时才覆盖）。──
+    if (!portFromCli) {
+        const int p = atoi(g_cfg.external_http_port.c_str());
+        if (p > 0 && p <= 65535) sc.port = p;
+    }
+    if (!bindFromCli && !g_cfg.external_http_bind.empty()) {
+        sc.bind = g_cfg.external_http_bind;
+    }
 
     // ── Winsock 初始化 ──
     WSADATA wsa;
