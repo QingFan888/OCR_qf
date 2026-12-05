@@ -1,0 +1,48 @@
+# 变更日志
+
+本项目遵循 [语义化版本](https://semver.org/)：`MAJOR.MINOR.PATCH`。
+
+## [v1.0.0] - 2026-12-06
+
+首个公开发布版本。四引擎 OCR（tiny / paddle / ai / onnx）全部可用，文档齐备，五种可构建目标全部通过构建与端到端验证。
+
+### 新增
+
+- **Onnx 引擎**：纯 C++ ONNX Runtime（C API 动态加载，无 Python 子进程），det+rec 管线（DB 后处理 + quad 透视变换 + CTC argmax），冷启动 ~308ms，比 tiny/paddle 快约 20×；支持 GPU 可选与 CPU 回退。
+- **ocr_qf_bench** 基准工具：对 tiny / paddle / ai / onnx 四引擎做 start / recognize / stop 三段计时对比。
+- **统一入口 `OCR_qf.exe`**：收拢共用逻辑到 session 门面，新增外部入口设置页（CLI/HTTP/DLL 开关与状态检测），HTTP 服务端口/绑定地址可配置以避免冲突。
+- **外部集成文档**：`docs/CLI_USAGE.md`、`docs/HTTP_API_USAGE.md`、`docs/DLL_USAGE.md`、`docs/INTEGRATION_GUIDE.md`，覆盖三种集成形态与部署说明。
+- **`engines/onnx/README.md`**：Onnx 引擎设计定位、依赖、管线超参、配置、性能、构建部署与验证说明。
+
+### 变更
+
+- 文档全面同步四引擎与 bench 目标（README / config.ini / docs 各篇）。
+- **仓库瘦身**：修正 `.gitignore` 的 `runtime/` 规则（原规则误忽略 `engines/onnx/runtime/`）；移除 paddle 历史大文件（6 个运行时 dll + 20 个模型权重，共 ~240MB）；`.git` 从 140MB 降至 16MB。
+- **构建修复**：`OCR_qf` GUI 目标加 `/MD`，解决 EUI-NEO 静态库（`/MD`）与项目默认 `/MT` 的 RuntimeLibrary 不匹配（LNK2038）。
+- 新增 `.gitattributes`（二进制文件标记，避免 CRLF 污染 diff）、`LICENSE`（MIT）、`CHANGELOG.md`。
+
+### 性能
+
+| 引擎 | 启动 | 识别 | 关闭 | 总计 |
+|---|---|---|---|---|
+| onnx | ~83 ms | ~213 ms | ~12 ms | ~308 ms |
+| tiny | ~2906 ms | ~252 ms | ~3000 ms | ~6158 ms |
+| paddle | ~653 ms | ~148 ms | ~5000 ms | ~5801 ms |
+| ai | 0 ms | ~4014 ms | 0 ms | ~4014 ms（依赖外部 LLM） |
+
+> onnx 无子进程，start/stop 仅加载/释放 ORT session；tiny/paddle 的耗时主要来自子进程（Python worker / PaddleOCR-json.exe）的进程创建与回收开销。
+
+### 已知限制
+
+- EUI-NEO 键盘仅 `onTextInput`（无 onKeyDown/Up）；`PointerEvent` 不含中键与 Shift/Ctrl/Alt 修饰键；`onDrag` 仅响应左键。
+- 构建环境：`cmake --build` 在 VS Insiders 2026 下触发 MSBuild Access violation，需改用 VS IDE 构建（详见 README）。
+- ai 引擎依赖外部 LLM 服务（OpenAI 兼容 / Doubao / Kimi / Zhipu / Ollama），未启动时识别超时。
+
+---
+
+## 未发布（开发中）
+
+### 已完成但未随 v1.0.0 发布的配套
+
+- `engines/onnx/runtime/opencv_world455.lib`（构建链接依赖）入库，运行时 dll 走下载脚本/Release 附件。
+- onnx 默认模型（`assets/models/PP-OCRv6_tiny/`）入库，保证源码开箱即用。

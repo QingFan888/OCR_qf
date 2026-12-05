@@ -1,0 +1,15 @@
+# 统一文本换行：源码/文档按行尾规范化，避免 CRLF 污染 diff
+* text=auto
+
+# 二进制文件：明确标记，禁止 git 做文本转换
+*.dll binary
+*.lib binary
+*.exe binary
+*.pyd binary
+*.pdiparams binary
+*.pdmodel binary
+*.onnx binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.zip binary
