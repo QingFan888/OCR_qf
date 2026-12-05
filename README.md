@@ -1,1 +1,223 @@
 # OCR_qf
+
+OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CLI / HTTP API / DLL** 四种部署形态，全部复用同一套核心逻辑（`core/` + `engines/`），差异仅在于部署方式。支持三种 OCR 引擎（Tiny / Paddle / AI）与四种翻译后端（MyMemory / OnlineApi / LocalHttp / LlamaCpp），内置轻量 Python 运行时，可在 Windows 上独立运行。
+
+## 功能特性
+
+- **多形态部署**：GUI（EUI-NEO）、CLI 命令行工具、HTTP RESTful 服务、DLL 动态链接库（纯 C ABI，支持 C/C++/Python ctypes/C# P/Invoke 调用）
+- **三引擎 OCR**：Tiny（轻量、快速）、Paddle（高精度）、AI（大模型，支持 OpenAI 兼容 / Doubao / Kimi / Zhipu / Ollama）
+- **四翻译后端**：MyMemory（免 API Key）、OnlineApi、LocalHttp、LlamaCpp（本地大模型）
+- **多输入源**：图像文件、剪贴板图像、纯文本、剪贴板文本
+- **引擎热缓存**：常驻引擎避免重复初始化，第二次调用耗时降低约 90%
+- **线程安全**：互斥锁 + 每请求本地配置副本，支持并发请求
+- **统一错误码**：CLI 退出码 / DLL 返回值 / HTTP `error_code` 三处一致（0/2/4/5/6/7）
+- **内置 Python 运行时**：CPU 版 PaddlePaddle 3.3.0，无需外部 GPU 环境
+- **零外部依赖**：HTTP 服务仅依赖 Winsock（`ws2_32`），CLI/DLL 仅依赖 WinHTTP（`winhttp`）
+
+## 安装方式
+
+### 构建环境要求
+
+- Windows（Windows SDK 10.0.26100.0）
+- MSVC 14.51.36231（Visual Studio 2022 Insiders）
+- Ninja 构建工具
+- CMake 3.14+
+- EUI-NEO v0.6.7 二进制 SDK（仅 GUI 需要）
+
+### 构建步骤
+
+```bash
+# 1. 导出 MSVC / SDK 环境变量（以 VS Insiders 为例）
+export MSVC="E:/Functional/Microsoft Visual Studio/Insiders/VC/Tools/MSVC/14.51.36231"
+export SDK="C:/Program Files (x86)/Windows Kits/10"
+export PATH="$MSVC/bin/HostX64/x64:$PATH"
+export INCLUDE="$MSVC/include;$SDK/Include/10.0.26100.0/ucrt;$SDK/Include/10.0.26100.0/um;$SDK/Include/10.0.26100.0/shared"
+export LIB="$MSVC/lib/x64;$SDK/Lib/10.0.26100.0/ucrt/x64;$SDK/Lib/10.0.26100.0/um/x64"
+
+# 2. 配置
+mkdir -p build && cd build
+cmake -G Ninja ..
+
+# 3. 构建（按需选择目标）
+ninja OCR_qf          # GUI
+ninja ocr_qf_cli      # CLI
+ninja ocr_qf_http     # HTTP 服务
+ninja ocr_qf_api      # DLL
+ninja ocr_qf_dll_test # DLL 验证宿主
+```
+
+### 部署目录结构
+
+```
+build/
+├── OCR_qf.exe           # GUI（需 EUI-NEO）
+├── ocr_qf_cli.exe       # CLI
+├── ocr_qf_http.exe      # HTTP 服务
+├── ocr_qf_api.dll       # DLL（需 vcruntime140.dll + msvcp140.dll）
+├── ocr_qf_dll_test.exe  # DLL 验证宿主
+├── config.ini           # 配置文件
+├── runtime/             # 内置 Python 运行时
+├── engines/             # OCR 引擎（tiny_worker / paddle / ai）
+└── assets/              # 模型文件、字体
+```
+
+## 使用说明
+
+### GUI
+
+```bash
+./OCR_qf.exe
+```
+
+双击启动，侧边栏 + 卡片化工作台界面，支持 OCR 识别、翻译、剪贴板操作、字体设置。
+
+### CLI 命令行工具
+
+```bash
+# 识别图像文件
+./ocr_qf_cli.exe --image path/to/image.png
+
+# 识别剪贴板图像
+./ocr_qf_cli.exe --clipboard-image
+
+# 翻译文本
+./ocr_qf_cli.exe --text "hello world" --translate --target-lang zh-CN
+
+# 识别 + 翻译（图像）
+./ocr_qf_cli.exe --image path/to/image.png --translate --target-lang zh-CN
+```
+
+**输出**：stdout 输出单行 JSON，日志走 stderr。
+**退出码**：`0`=成功，`2`=参数错误，`4`=引擎错误，`5`=OCR 失败，`6`=翻译失败（识别结果仍返回），`7`=输入文件不存在。
+
+详见 [`docs/CLI_USAGE.md`](docs/CLI_USAGE.md)。
+
+### HTTP API 服务
+
+```bash
+./ocr_qf_http.exe --port 8080 --bind 127.0.0.1
+```
+
+**路由**：
+
+| 路由 | 方法 | 功能 |
+|---|---|---|
+| `/health` | GET | 健康检查 |
+| `/ocr` | POST | OCR 识别（JSON body，`image_base64` 字段） |
+| `/translate` | POST | 文本翻译（JSON body，`text` / `source_lang` / `target_lang`） |
+| `/ocr_translate` | POST | OCR + 翻译组合 |
+
+**curl 示例**：
+
+```bash
+curl -X POST http://127.0.0.1:8080/ocr \
+  -H "Content-Type: application/json" \
+  -d '{"image_base64": "iVBORw0KGgo...", "translate": false}'
+```
+
+详见 [`docs/HTTP_API_USAGE.md`](docs/HTTP_API_USAGE.md)。
+
+### DLL 动态链接库
+
+```c
+#include "dll/ocr_qf_api.hpp"
+
+// 1. 初始化（config_path 为 NULL 时读取 DLL 目录的 config.ini）
+int rc = ocr_qf_init(NULL);
+
+// 2. 识别图像文件
+char out[65536]; size_t out_len = 0;
+rc = ocr_qf_ocr_file("path/to/image.png", 0, NULL, out, sizeof(out), &out_len);
+// 结果 JSON 写入 out，长度 out_len
+
+// 3. 翻译
+rc = ocr_qf_translate(b"hello world", NULL, NULL, out, sizeof(out), &out_len);
+
+// 4. 错误信息
+const char* err = ocr_qf_last_error();
+
+// 5. 释放资源
+ocr_qf_shutdown();
+```
+
+**Python ctypes 示例**：
+
+```python
+import ctypes
+dll = ctypes.WinDLL(r"build/ocr_qf_api.dll")
+buf = ctypes.create_string_buffer(65536)
+ln = ctypes.c_size_t(0)
+dll.ocr_qf_init(None)
+rc = dll.ocr_qf_ocr_file(b"test.png", 0, None, buf, len(buf), ln)
+print(rc, json.loads(buf.raw[:ln.value]))
+dll.ocr_qf_shutdown()
+```
+
+详见 [`docs/DLL_USAGE.md`](docs/DLL_USAGE.md)。
+
+## 目录结构
+
+```
+OCR_qf/
+├── app/              # GUI 入口 + 截图管线
+│   ├── main.cpp          # EUI-NEO GUI 主入口
+│   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗
+│   └── capture_test.cpp/.phys_test.cpp  # 独立测试
+├── core/             # 核心逻辑（CLI/HTTP/DLL 共用）
+│   ├── ocr_engine.cpp/.hpp  # OCR 引擎调度
+│   ├── translator.cpp/.hpp  # 翻译后端调度
+│   ├── types.hpp        # 公共类型定义
+│   └── cli_utils.cpp/.hpp   # 共享工具函数
+├── engines/          # OCR + 翻译引擎实现
+│   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型）
+│   ├── paddle/         # PaddleOCR 高精度
+│   ├── ai/             # AI 大模型（多服务商）
+│   ├── tiny_worker/    # Tiny 引擎 Python 工作进程
+│   └── translate/      # 翻译后端（MyMemory/OnlineApi/LocalHttp/LlamaCpp）
+├── config/           # 配置解析
+│   └── app_config.cpp/.hpp
+├── cli/              # CLI 命令行工具
+│   └── main.cpp
+├── http/             # HTTP API 服务
+│   └── main.cpp
+├── dll/              # DLL 动态链接库
+│   ├── ocr_qf_api.hpp   # 导出接口（纯 C ABI）
+│   ├── ocr_qf_dll.cpp   # DLL 实现
+│   └── test_dll.cpp     # 验证宿主
+├── assets/           # 模型文件、字体
+├── runtime/          # 内置 Python 运行时
+├── tools/
+│   └── build_runtime.py  # 构建内置 Python 运行时
+├── docs/             # 文档
+│   ├── INTEGRATION_GUIDE.md  # 集成总文档
+│   ├── CLI_USAGE.md          # CLI 说明
+│   ├── HTTP_API_USAGE.md     # HTTP 说明
+│   └── DLL_USAGE.md          # DLL 说明
+├── config.ini        # 默认配置
+└── CMakeLists.txt    # 构建配置
+```
+
+## 配置说明
+
+`config.ini` 位于 `build/` 目录（首次运行时自动复制），修改后重启程序生效。
+
+| 配置项 | 说明 |
+|---|---|
+| `engine` | OCR 引擎：`Tiny` / `Paddle` / `AI` |
+| `ai.provider` | AI 服务商：`OpenAiCompatible` / `Doubao` / `Kimi` / `Zhipu` / `Ollama` |
+| `translate.backend` | 翻译后端：`MyMemory` / `OnlineApi` / `LocalHttp` / `LlamaCpp` |
+| `translate.source_lang` | 源语言（`auto` = 自动检测） |
+| `translate.target_lang` | 目标语言（如 `zh-CN`） |
+| `ui.font_size` | 结果文本字号 |
+| `ui.toast_duration_sec` | 识别成功提示弹窗持续秒数（`0` = 不弹） |
+| `paths.tiny_worker` | Tiny 引擎 Python 工作进程路径 |
+| `paths.paddle_exe` | PaddleOCR 可执行文件路径 |
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [`docs/INTEGRATION_GUIDE.md`](docs/INTEGRATION_GUIDE.md) | 四种形态总览 + 统一约定 + 全部使用说明（合并总文档） |
+| [`docs/CLI_USAGE.md`](docs/CLI_USAGE.md) | CLI 详细说明（优缺点、用法、退出码、验证） |
+| [`docs/HTTP_API_USAGE.md`](docs/HTTP_API_USAGE.md) | HTTP API 详细说明（路由、请求/响应、错误表、验证） |
+| [`docs/DLL_USAGE.md`](docs/DLL_USAGE.md) | DLL 详细说明（接口签名、C++/Python/C# 示例、验证） |
