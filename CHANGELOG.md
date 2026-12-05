@@ -2,6 +2,30 @@
 
 本项目遵循 [语义化版本](https://semver.org/)：`MAJOR.MINOR.PATCH`。
 
+## [v1.0.1] - 2026-12-06
+
+修复 GUI 版 onnx 引擎缺失，并新增四形态统一使用指南。
+
+### 修复
+
+- **GUI（`app/main.cpp`）补齐 onnx 引擎**：核心层与 CLI/HTTP/DLL 门面早已支持 onnx，但 GUI 入口有 5 处遗漏，现已全部修复：
+  1. `kEngineNames[]` 补 `"onnx"`
+  2. `loadConfig` 补 onnx 模型目录默认值与 `onnx_model_dir`/`onnx_runtime` 的 `resolvePath` 解析
+  3. `doWork` 的 modelPath 选择改 `switch`，onnx 取 `cfg.onnx_model_dir`（此前误映射到 paddle 模型目录）
+  4. UI 引擎分段控件补 `"onnx"`
+  5. 设置页「引擎路径」卡片补 onnx 模型目录 / onnxruntime.dll 两个输入框
+
+### 新增
+
+- **`docs/USAGE_GUIDE.md`**：四形态统一使用指南（GUI/CLI/HTTP/DLL 同等专业深度），覆盖架构总览、四引擎对比、各形态设计思路/优缺点/代码示例（Python/curl/C#/C++）、统一错误码、构建部署与性能对比。
+- `README.md` 文档索引补 `docs/USAGE_GUIDE.md` 条目。
+
+### 发布包
+
+- `OCR_qf-v1.0.1-win64.zip`（扁平布局）：5 产物 + onnx 运行时 dll + onnx 默认模型 + config.ini + QuickStart.md。
+
+---
+
 ## [v1.0.0] - 2026-12-06
 
 首个公开发布版本。四引擎 OCR（tiny / paddle / ai / onnx）全部可用，文档齐备，五种可构建目标全部通过构建与端到端验证。
