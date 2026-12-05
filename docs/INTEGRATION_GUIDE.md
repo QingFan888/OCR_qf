@@ -5,9 +5,13 @@
 >
 > | 产物 | 代码位置 | 构建产物 |
 > |---|---|---|
+> | 统一入口 | `app/launcher.cpp` | `build/OCR_qf.exe` |
 > | CLI 命令工具 | `cli/main.cpp`、`core/cli_utils.{hpp,cpp}` | `build/ocr_qf_cli.exe` |
 > | HTTP API 服务 | `http/main.cpp` | `build/ocr_qf_http.exe` |
 > | DLL 动态链接库 | `dll/ocr_qf_api.hpp`、`dll/ocr_qf_dll.cpp`、`dll/test_dll.cpp` | `build/ocr_qf_api.dll`（约 182 KB） |
+>
+> 源码层已收拢到 `core/session.{hpp,cpp}` 门面：配置加载、OCR、翻译、JSON 序列化只实现一次，
+> CLI / HTTP / DLL 三个入口都调用它。
 
 ---
 
@@ -16,11 +20,34 @@
 项目共有四个可运行产物，全部复用同一套核心逻辑（`core/` + `engines/`），差异只在"部署形态"：
 
 ```
-OCR_qf.exe（GUI）：  core + engines + app/main.cpp + EUI-NEO
-ocr_qf_cli.exe：    core + engines   ← 一次性进程
-ocr_qf_http.exe：   core + engines   ← 常驻独立服务
-ocr_qf_api.dll：    core + engines   ← 内嵌到宿主进程
+OCR_qf.exe（统一入口）：默认 GUI；--cli / --http 转发给独立 exe（app/launcher.cpp）
+  ├─ GUI 模式：      core + engines + app/main.cpp + EUI-NEO
+  ├─ --cli 模式：    转发 → ocr_qf_cli.exe（一次性进程）
+  └─ --http 模式：   转发 → ocr_qf_http.exe（常驻独立服务）
+ocr_qf_api.dll：     core + engines   ← 内嵌到宿主进程
 ```
+
+### 1.0 统一入口 `OCR_qf.exe`
+
+用户只需记住 `OCR_qf.exe` 一个名字，第一个参数决定行为：
+
+| 命令 | 行为 |
+|---|---|
+| `OCR_qf.exe` / `OCR_qf.exe --gui` | 启动图形界面（默认） |
+| `OCR_qf.exe --cli <参数…>` | 转发到 `ocr_qf_cli.exe`；stdout / stderr / 退出码原样透传 |
+| `OCR_qf.exe --http <参数…>` | 转发到 `ocr_qf_http.exe`；常驻服务 |
+| `OCR_qf.exe --help` / `-h` / `/?` | 弹窗显示用法 |
+| 未知参数 | 弹窗提示后回退到 GUI |
+
+```bash
+OCR_qf.exe --cli --image test.png --no-translate
+OCR_qf.exe --http --port 8080
+```
+
+**实现要点**（C1 方案）：`OCR_qf.exe` 是 WINDOWS 子系统（GUI 要求），CLI/HTTP 保持 CONSOLE 子系统与独立 exe。
+launcher 用 `CreateProcessW` 转发，并通过 `STARTF_USESTDHANDLES` 把父进程传入的标准句柄交给子进程——
+这样管道 / `>` 重定向下的 stdout 不会丢失；不能用 `AttachConsole`（会把 stdout 重置为 `CONOUT$` 破坏重定向）。
+双击启动时标准句柄无效，Windows 会为 console 子进程自动开窗口。DLL 是库，不经过该入口。
 
 | 对比项 | CLI | HTTP | DLL |
 |---|---|---|---|

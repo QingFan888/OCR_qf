@@ -11,6 +11,7 @@ endif()
 find_package(EuiNeo CONFIG REQUIRED PATHS "${EUI_NEO_DIR}" NO_DEFAULT_PATH)
 
 add_executable(OCR_qf
+    app/launcher.cpp      # 统一入口：--cli / --http 转发，默认 GUI
     app/main.cpp
     app/screen_capture.cpp
     config/app_config.cpp
@@ -24,11 +25,15 @@ add_executable(OCR_qf
 
 target_include_directories(OCR_qf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# 定义 EUI_APP_RUNNER_LIBRARY：SDK 注入的 app_main.cpp 不再生成 main()，
+# 由 launcher.cpp 提供 main()，实现 GUI / CLI / HTTP 单一入口分发。
+target_compile_definitions(OCR_qf PRIVATE EUI_APP_RUNNER_LIBRARY)
+
 # 链接 EUI-NEO（宏内部注入 app_main.cpp、eui::neo、资源拷贝、MSVC 子系统）
 eui_neo_configure_app(OCR_qf)
 
-# WinHTTP（翻译后端）、GDI+（截图剪贴板，如用到）
-target_link_libraries(OCR_qf PRIVATE winhttp)
+# WinHTTP（翻译后端）、shell32（CommandLineToArgvW）、GDI+（截图剪贴板）
+target_link_libraries(OCR_qf PRIVATE winhttp shell32)
 
 # 右键菜单无需管理员权限（uac manifest 由 SDK 处理）
 
@@ -38,6 +43,7 @@ target_link_libraries(OCR_qf PRIVATE winhttp)
 # stdout 输出单行 JSON，退出码区分错误类型（2/4/5/6/7）。
 add_executable(ocr_qf_cli
     cli/main.cpp
+    core/session.cpp
     core/ocr_engine.cpp
     core/translator.cpp
     core/cli_utils.cpp
@@ -57,6 +63,7 @@ target_link_libraries(ocr_qf_cli PRIVATE winhttp)
 # 零外部依赖。路由：/health /ocr /translate /ocr_translate。引擎常驻 + 互斥保护。
 add_executable(ocr_qf_http
     http/main.cpp
+    core/session.cpp
     core/ocr_engine.cpp
     core/translator.cpp
     core/cli_utils.cpp
@@ -76,6 +83,7 @@ target_link_libraries(ocr_qf_http PRIVATE winhttp ws2_32)
 # 引擎常驻 + 互斥保护 + 线程安全。相对路径按 DLL 目录解析，需与 runtime/engines/assets 同目录。
 add_library(ocr_qf_api SHARED
     dll/ocr_qf_dll.cpp
+    core/session.cpp
     core/ocr_engine.cpp
     core/translator.cpp
     core/cli_utils.cpp

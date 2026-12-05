@@ -45,17 +45,12 @@
 #include <vector>
 
 #include "config/app_config.hpp"
-#include "core/ocr_engine.hpp"
-#include "core/translator.hpp"
-#include "core/types.hpp"
+#include "core/session.hpp"
 #include "core/cli_utils.hpp"
 
 #pragma comment(lib, "ws2_32.lib")
 
 namespace {
-
-const char* kEngineNames[] = {"tiny", "paddle", "ai"};
-const char* kBackendNames[] = {"mymemory", "onlineapi", "localhttp", "llamacpp"};
 
 // ── 服务配置 ──
 struct ServerConfig {
@@ -166,17 +161,10 @@ long contentLength(const std::string& headers) {
     return atol(headers.c_str() + colon + 1);
 }
 
-// ── 引擎常驻 + 互斥保护 ──
-std::mutex g_engineMutex;
-std::unique_ptr<ocr_qf::IOcrEngine> g_engine;
+// ── 常驻会话（OCR / 翻译逻辑全部收敛到 core/session.cpp）──
+// OcrSession 内部 mtx_ 已保证线程安全，外层无需再加锁（避免锁顺序死锁）。
+ocr_qf::OcrSession g_session;
 ocr_qf::AppConfig g_cfg;
-
-bool ensureEngine() {
-    std::lock_guard<std::mutex> lk(g_engineMutex);
-    if (!g_engine) g_engine = ocr_qf::createOcrEngine(g_cfg);
-    if (!g_engine) return false;
-    return g_engine->start(g_cfg);
-}
 
 // ── 请求解析 ──
 struct HttpRequest {
@@ -230,11 +218,11 @@ std::string httpResponse(const std::string& statusLine, const std::string& body)
 
 // ── 各路由处理 ──
 std::string handleHealth() {
-    std::lock_guard<std::mutex> lk(g_engineMutex);
+    const auto& cfg = g_session.config();
     std::string j = "{\"ok\":true,\"status\":\"ok\",\"engine\":"
-        + ocr_qf::cli::jsonStr(kEngineNames[static_cast<int>(g_cfg.engine)])
-        + ",\"translate_backend\":" + ocr_qf::cli::jsonStr(kBackendNames[static_cast<int>(g_cfg.translate_backend)])
-        + ",\"translate_enabled\":" + std::string(g_cfg.enable_translate ? "true" : "false")
+        + ocr_qf::cli::jsonStr(ocr_qf::engineName(cfg))
+        + ",\"translate_backend\":" + ocr_qf::cli::jsonStr(ocr_qf::backendName(cfg))
+        + ",\"translate_enabled\":" + std::string(cfg.enable_translate ? "true" : "false")
         + "}";
     return j;
 }
@@ -245,13 +233,14 @@ std::string doOcr(const std::string& body, bool withTranslate) {
     std::vector<unsigned char> img = base64Decode(b64);
     if (img.empty()) return jsonError("image_base64 解码失败或为空", 400);
 
-    // 每个请求使用 g_cfg 的本地副本，避免并发修改全局配置（数据竞争）。
+    // 每个请求使用本地配置副本，避免并发修改全局配置（数据竞争）。
     ocr_qf::AppConfig cfg = g_cfg;
 
     std::string eng = jsonField(body, "engine");
     if (!eng.empty()) {
         bool ok = false;
-        for (int k = 0; k < 3; ++k) if (eng == kEngineNames[k]) { cfg.engine = static_cast<ocr_qf::EngineType>(k); ok = true; }
+        for (int k = 0; k < 3; ++k)
+            if (eng == ocr_qf::kEngineNames[k]) { cfg.engine = static_cast<ocr_qf::EngineType>(k); ok = true; }
         if (!ok) return jsonError("未知引擎 '" + eng + "'", 400);
     }
 
@@ -263,89 +252,37 @@ std::string doOcr(const std::string& body, bool withTranslate) {
     std::string tgt = jsonField(body, "target_lang");
     if (!tgt.empty()) cfg.target_lang = tgt;
 
-    std::lock_guard<std::mutex> lk(g_engineMutex);
-    if (!g_engine) g_engine = ocr_qf::createOcrEngine(cfg);
-    if (!g_engine->start(cfg)) {
-        g_engine.reset();
-        return jsonError("OCR 引擎启动失败", 500);
+    // 设置本次会话配置（会话内部加锁，保护常驻引擎）
+    g_session.setConfig(cfg);
+
+    ocr_qf::SessionResult r = g_session.recognize(img);
+    if (!r.ok) {
+        int code = (r.error_code == 5) ? 500 : 500;
+        return jsonError(r.error, code);
     }
 
-    const auto t0 = std::chrono::steady_clock::now();
-    ocr_qf::OcrResult r = g_engine->recognize(img);
-    const auto t1 = std::chrono::steady_clock::now();
-    double ocrMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-    if (!r.ok) return jsonError("OCR 失败: " + r.error, 500);
-
-    std::string items;
-    for (size_t i = 0; i < r.blocks.size(); ++i) {
-        const auto& b = r.blocks[i];
-        char num[32], box[64];
-        std::snprintf(num, sizeof(num), "%.4f", b.confidence);
-        std::snprintf(box, sizeof(box), "[%d,%d,%d,%d]", b.x, b.y, b.w, b.h);
-        items += "{\"text\":" + ocr_qf::cli::jsonStr(b.text) + ","
-                 "\"confidence\":" + num + ","
-                 "\"box\":" + box + "}";
-        if (i + 1 < r.blocks.size()) items += ",";
+    // 翻译：门面内部复用常驻翻译器，失败不覆盖识别结果
+    if (translate && !r.original_text.empty()) {
+        ocr_qf::SessionResult t = g_session.translate(r.original_text, src, tgt);
+        r.translate_backend = t.translate_backend;
+        r.translated_text = t.translated_text;
+        r.translation_ok = t.translation_ok;
+        r.translation_error = t.translation_error;
+        r.translate_ms = t.translate_ms;
     }
-
-    std::string fullText = r.fullText();
-    double confidence = 0.0;
-    bool hasConf = !r.blocks.empty();
-    if (hasConf) {
-        double sum = 0.0;
-        for (const auto& b : r.blocks) sum += b.confidence;
-        confidence = sum / static_cast<double>(r.blocks.size());
-    }
-
-    std::string translated;
-    bool translationOk = false;
-    std::string translationError;
-    double translateMs = 0.0;
-    if (translate) {
-        auto trt = ocr_qf::createTranslator(cfg);
-        if (trt->start(cfg)) {
-            const auto t2 = std::chrono::steady_clock::now();
-            ocr_qf::TranslateResult trRes = trt->translate(fullText, cfg.source_lang, cfg.target_lang);
-            translateMs = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - t2).count();
-            trt->stop();
-            if (trRes.ok) { translated = trRes.text; translationOk = true; }
-            else translationError = trRes.error;
-        } else {
-            translationError = "翻译器启动失败";
-        }
-    }
-
-    char confNum[32];
-    std::snprintf(confNum, sizeof(confNum), "%.4f", confidence);
-    std::string j = "{"
-        "\"ok\":true,"
-        "\"engine\":" + ocr_qf::cli::jsonStr(kEngineNames[static_cast<int>(cfg.engine)]) + ","
-        "\"translate_backend\":" + ocr_qf::cli::jsonStr(kBackendNames[static_cast<int>(cfg.translate_backend)]) + ","
-        "\"original_text\":" + ocr_qf::cli::jsonStr(fullText) + ","
-        "\"blocks\":" + ocr_qf::cli::jsonArr(items) + ","
-        "\"has_confidence\":" + std::string(hasConf ? "true" : "false") + ","
-        "\"confidence\":" + confNum + ","
-        "\"translated_text\":" + ocr_qf::cli::jsonStr(translated) + ","
-        "\"translation_ok\":" + std::string(translationOk ? "true" : "false") + ","
-        "\"translation_error\":" + ocr_qf::cli::jsonStr(translationError) + ","
-        "\"ocr_ms\":" + std::to_string(ocrMs) + ","
-        "\"translate_ms\":" + std::to_string(translateMs) + "}";
-    return j;
+    return ocr_qf::toJson(r);
 }
 
 std::string doTranslate(const std::string& body) {
     std::string text = jsonField(body, "text");
     if (text.empty()) return jsonError("缺少 text 字段", 400);
 
-    // 本地配置副本，避免并发修改全局配置（数据竞争）。
     ocr_qf::AppConfig cfg = g_cfg;
-
     std::string bk = jsonField(body, "backend");
     if (!bk.empty()) {
         bool ok = false;
-        for (int k = 0; k < 4; ++k) if (bk == kBackendNames[k]) { cfg.translate_backend = static_cast<ocr_qf::TranslateBackend>(k); ok = true; }
+        for (int k = 0; k < 4; ++k)
+            if (bk == ocr_qf::kBackendNames[k]) { cfg.translate_backend = static_cast<ocr_qf::TranslateBackend>(k); ok = true; }
         if (!ok) return jsonError("未知翻译后端 '" + bk + "'", 400);
     }
     std::string src = jsonField(body, "source_lang");
@@ -353,25 +290,21 @@ std::string doTranslate(const std::string& body) {
     std::string tgt = jsonField(body, "target_lang");
     if (!tgt.empty()) cfg.target_lang = tgt;
 
-    auto trt = ocr_qf::createTranslator(cfg);
-    if (!trt->start(cfg)) return jsonError("翻译器启动失败", 500);
-    const auto t0 = std::chrono::steady_clock::now();
-    ocr_qf::TranslateResult trRes = trt->translate(text, cfg.source_lang, cfg.target_lang);
-    const auto t1 = std::chrono::steady_clock::now();
-    trt->stop();
-    double translateMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    g_session.setConfig(cfg);
+    ocr_qf::SessionResult r = g_session.translate(text, src, tgt);
 
-    if (!trRes.ok) return jsonError("翻译失败: " + trRes.error, 502);
+    // 翻译失败：仍返回 502 错误响应（与原 HTTP 契约一致）
+    if (!r.translation_ok) return jsonError("翻译失败: " + r.error, 502);
 
-    std::string j = "{"
-        "\"ok\":true,"
-        "\"backend\":" + ocr_qf::cli::jsonStr(kBackendNames[static_cast<int>(cfg.translate_backend)]) + ","
-        "\"original_text\":" + ocr_qf::cli::jsonStr(text) + ","
-        "\"translated_text\":" + ocr_qf::cli::jsonStr(trRes.text) + ","
-        "\"source_lang\":" + ocr_qf::cli::jsonStr(cfg.source_lang) + ","
-        "\"target_lang\":" + ocr_qf::cli::jsonStr(cfg.target_lang) + ","
-        "\"translate_ms\":" + std::to_string(translateMs) + "}";
-    return j;
+    ocr_qf::SessionResult out;
+    out.ok = true;
+    out.translate_backend = ocr_qf::backendName(cfg);
+    out.original_text = text;
+    out.translated_text = r.translated_text;
+    out.source_lang = cfg.source_lang;
+    out.target_lang = cfg.target_lang;
+    out.translate_ms = r.translate_ms;
+    return ocr_qf::toTranslateJson(out);
 }
 
 // ── socket 读写 ──
@@ -441,24 +374,10 @@ int main(int argc, char** argv) {
         else { ocr_qf::cli::print("错误: 未知参数 '" + a + "'\n"); return 2; }
     }
 
-    // ── 加载配置（与 CLI 一致）──
+    // ── 加载配置（统一由门面处理）──
     const std::string base = ocr_qf::cli::exeDir();
-    if (!ocr_qf::loadConfig(sc.configPath.empty() ? base + "config.ini" : sc.configPath, g_cfg)) {
-        g_cfg = ocr_qf::defaultConfig();
-        g_cfg.tiny_worker = "engines/tiny_worker/worker.py";
-        g_cfg.tiny_model_dir = "assets/models/PP-OCRv6_tiny";
-        g_cfg.paddle_exe = "engines/paddle/PaddleOCR-json.exe";
-        g_cfg.paddle_model_dir = "engines/paddle/models";
-        g_cfg.venv_python = "runtime/python/Scripts/python.exe";
-    }
-    const std::string bundledPython = base + "runtime/python/Scripts/python.exe";
-    g_cfg.venv_python = ocr_qf::cli::fileExists(bundledPython)
-        ? bundledPython : "E:/Functional/ppocr_venv/Scripts/python.exe";
-    g_cfg.venv_python = ocr_qf::cli::resolvePath(base, g_cfg.venv_python);
-    g_cfg.tiny_worker = ocr_qf::cli::resolvePath(base, g_cfg.tiny_worker);
-    g_cfg.tiny_model_dir = ocr_qf::cli::resolvePath(base, g_cfg.tiny_model_dir);
-    g_cfg.paddle_exe = ocr_qf::cli::resolvePath(base, g_cfg.paddle_exe);
-    g_cfg.paddle_model_dir = ocr_qf::cli::resolvePath(base, g_cfg.paddle_model_dir);
+    g_cfg = ocr_qf::loadRuntimeConfig(base, sc.configPath);
+    g_session.setConfig(g_cfg);
 
     // ── Winsock 初始化 ──
     WSADATA wsa;
@@ -487,8 +406,8 @@ int main(int argc, char** argv) {
     if (listen(srv, 16) != 0) { ocr_qf::cli::print("listen 失败\n"); return 1; }
 
     ocr_qf::cli::print("OCR_qf HTTP API 已启动：http://" + sc.bind + ":" + std::to_string(sc.port) + "\n");
-    ocr_qf::cli::print("引擎: " + std::string(kEngineNames[static_cast<int>(g_cfg.engine)])
-        + "  翻译后端: " + std::string(kBackendNames[static_cast<int>(g_cfg.translate_backend)]) + "\n");
+    ocr_qf::cli::print("引擎: " + ocr_qf::engineName(g_cfg)
+        + "  翻译后端: " + ocr_qf::backendName(g_cfg) + "\n");
 
     // ── 接受循环 ──
     std::atomic<bool> running{true};

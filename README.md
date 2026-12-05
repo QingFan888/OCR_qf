@@ -50,9 +50,9 @@ ninja ocr_qf_dll_test # DLL 验证宿主
 
 ```
 build/
-├── OCR_qf.exe           # GUI（需 EUI-NEO）
-├── ocr_qf_cli.exe       # CLI
-├── ocr_qf_http.exe      # HTTP 服务
+├── OCR_qf.exe           # 统一入口：默认 GUI，--cli / --http 分发（需 EUI-NEO）
+├── ocr_qf_cli.exe       # CLI（由 OCR_qf.exe --cli 转发调用）
+├── ocr_qf_http.exe      # HTTP 服务（由 OCR_qf.exe --http 转发调用）
 ├── ocr_qf_api.dll       # DLL（需 vcruntime140.dll + msvcp140.dll）
 ├── ocr_qf_dll_test.exe  # DLL 验证宿主
 ├── config.ini           # 配置文件
@@ -62,6 +62,24 @@ build/
 ```
 
 ## 使用说明
+
+### 统一入口 `OCR_qf.exe`
+
+只需记住 `OCR_qf.exe` 一个名字，它按第一个参数分发到 GUI / CLI / HTTP：
+
+| 命令 | 行为 |
+|---|---|
+| `OCR_qf.exe` / `OCR_qf.exe --gui` | 启动图形界面（默认） |
+| `OCR_qf.exe --cli <参数>` | 转发到 `ocr_qf_cli.exe`，stdout 与退出码原样透传 |
+| `OCR_qf.exe --http <参数>` | 转发到 `ocr_qf_http.exe`，常驻服务 |
+| `OCR_qf.exe --help` | 弹窗显示用法 |
+
+```bash
+OCR_qf.exe --cli --image test.png
+OCR_qf.exe --http --port 8080
+```
+
+CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口只做参数转发与退出码透传。DLL 是库，由宿主程序加载，不经过该入口。
 
 ### GUI
 
