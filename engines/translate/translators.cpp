@@ -92,13 +92,17 @@ std::string jsonGetString(const std::string& json, const std::string& key) {
     return out;
 }
 
-// 从 JSON 中提取数字值（无引号，如 "responseStatus": 200）
+// 从 JSON 中提取数字值。兼容两种形式：
+//   "responseStatus": 200   （无引号数字）
+//   "responseStatus": "403" （引号包裹的数字，MyMemory 异常时返回字符串）
 int jsonGetNumber(const std::string& json, const std::string& key) {
     std::string pat = "\"" + key + "\":";
     size_t pos = json.find(pat);
     if (pos == std::string::npos) return -1;
     pos += pat.size();
     while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    // 若值是字符串形式（引号包裹的数字），剥掉开引号再读
+    if (pos < json.size() && json[pos] == '"') ++pos;
     int val = 0;
     bool any = false;
     while (pos < json.size() && std::isdigit(static_cast<unsigned char>(json[pos]))) {
@@ -214,7 +218,9 @@ TranslateResult MyMemoryTranslator::translate(const std::string& text,
                                               const std::string& src,
                                               const std::string& tgt) {
     TranslateResult r;
-    std::string srcPart = (src == "auto" || src.empty()) ? "" : src;
+    // 源语言为 auto/空时，MyMemory 接受 "auto" 作为自动检测的源语言令牌
+    // （空串会拼出 "langpair=|zh-CN"，被 MyMemory 判为 403 INVALID LANGUAGE PAIR）。
+    std::string srcPart = (src == "auto" || src.empty()) ? "auto" : src;
     std::vector<std::string> chunks;
     for (size_t i = 0; i < text.size(); i += 500) {
         chunks.push_back(text.substr(i, 500));
@@ -222,10 +228,20 @@ TranslateResult MyMemoryTranslator::translate(const std::string& text,
     std::string result;
     for (const auto& ch : chunks) {
         std::string url = "https://api.mymemory.translated.net/get?q=" + urlEncode(ch)
-                        + "&langpair=" + srcPart + "|" + tgt;
+                        + "&langpair=" + urlEncode(srcPart) + "|" + urlEncode(tgt);
         std::string resp = httpRequest(url, "GET", "", "");
-        if (resp.empty()) { r.error = "MyMemory 请求失败"; return r; }
+        if (resp.empty()) { r.error = "MyMemory 请求失败（网络错误或超时）"; return r; }
         int status = jsonGetNumber(resp, "responseStatus");
+        if (status == 429) {
+            // 免费接口按 IP 每日限流，耗尽后需等待重置（外部限制，非代码问题）
+            r.error = "MyMemory 免费额度已用尽（每日限流，约 24 小时后重置）；"
+                      "可改用其他翻译后端（--backend onlineapi/localhttp/llamacpp）";
+            return r;
+        }
+        if (status == 403) {
+            r.error = "MyMemory 语言对无效（INVALID LANGUAGE PAIR），请检查 source_lang/target_lang 配置";
+            return r;
+        }
         if (status != 200) { r.error = "MyMemory 状态异常: " + std::to_string(status); return r; }
         std::string t = jsonGetString(resp, "translatedText");
         if (t.empty()) { r.error = "MyMemory 无译文"; return r; }
