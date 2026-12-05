@@ -53,6 +53,8 @@ AppConfig loadRuntimeConfig(const std::string& baseDir, const std::string& confi
         cfg.tiny_model_dir = "assets/models/PP-OCRv6_tiny";
         cfg.paddle_exe = "engines/paddle/PaddleOCR-json.exe";
         cfg.paddle_model_dir = "engines/paddle/models";
+        cfg.onnx_model_dir = "assets/models/PP-OCRv6_tiny";
+        cfg.onnx_runtime = "";
         cfg.venv_python = "runtime/python/Scripts/python.exe";
     }
 
@@ -65,6 +67,10 @@ AppConfig loadRuntimeConfig(const std::string& baseDir, const std::string& confi
     cfg.tiny_model_dir = cli::resolvePath(baseDir, cfg.tiny_model_dir);
     cfg.paddle_exe = cli::resolvePath(baseDir, cfg.paddle_exe);
     cfg.paddle_model_dir = cli::resolvePath(baseDir, cfg.paddle_model_dir);
+    // onnx 路径缺失（config.ini 未配置）时给默认值，保证 --engine onnx 开箱可用
+    if (cfg.onnx_model_dir.empty()) cfg.onnx_model_dir = "assets/models/PP-OCRv6_tiny";
+    cfg.onnx_model_dir = cli::resolvePath(baseDir, cfg.onnx_model_dir);
+    cfg.onnx_runtime = cli::resolvePath(baseDir, cfg.onnx_runtime);
     return cfg;
 }
 

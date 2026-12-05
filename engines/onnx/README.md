@@ -1,0 +1,180 @@
+# Onnx 引擎（原生 C++ ONNX Runtime）
+
+> 本文档说明 `onnx` 引擎的设计、依赖、det/rec 管线、配置与性能。
+>
+> 代码位置：`engines/onnx/ort_engine.{hpp,cpp}`、`engines/onnx/char_dict.hpp`、`engines/onnx/deps/`、`engines/onnx/runtime/`
+> 引擎名：`onnx`（`EngineType::Onnx`，`OnnxEngine::name() == "onnx"`）
+
+---
+
+## 1. 设计定位
+
+`onnx` 是第四个 OCR 引擎，与 `tiny` / `paddle` 使用**同一份模型**（`assets/models/PP-OCRv6_tiny` 的 `det.onnx` + `rec.onnx`），但**完全用 C++ 在进程内推理**，不依赖任何 Python 子进程。
+
+| 引擎 | 推理方式 | 模型 | 冷启动 | 子进程 |
+|---|---|---|---|---|
+| `tiny` | Python 子进程（PaddleOCR） | PP-OCRv6_tiny | 约 2–5s | 有 |
+| `paddle` | 外部 exe（PaddleOCR） | paddle 模型 | 约 3–10s | 有 |
+| `ai` | 远端大模型（LLM） | 远端 LLM | 视网络 | 有 |
+| **`onnx`** | **原生 C++ ONNX Runtime（进程内）** | **PP-OCRv6_tiny（det/rec.onnx）** | **约 0.3s** | **无** |
+
+### 核心设计要点
+
+- **ORT 动态加载**：`LoadLibrary("onnxruntime.dll")` → `OrtGetApiBase` → `GetApi(ORT_API_VERSION)`。彻底绕开本地损坏的 `lib.exe` 工具链，且不静态链接 ORT。
+- **CUDA EP 走 vtable**：`SessionOptionsAppendExecutionProvider_CUDA`（`OrtApi` 成员）；**CPU EP 是独立导出函数**（`OrtSessionOptionsAppendExecutionProvider_CPU`，经 `GetProcAddress` 获取）。
+- **GPU 可选 + 回退**：仅当 `onnxruntime_providers_cuda.dll` 存在时才注册 CUDA 执行器，缺失时回退 CPU，保证功能始终可用。
+- **无 IPC / 无子进程**：`start / recognize / stop` 全部在宿主进程内完成，零进程 fork、零序列化/网络往返。
+- **线程安全**：内部 `std::mutex` 保护，`recognize` 调用串行化（引擎非线程安全）。
+
+---
+
+## 2. 依赖
+
+| 依赖 | 位置 | 说明 |
+|---|---|---|
+| `onnxruntime.dll` | `engines/onnx/runtime/` | ONNX Runtime（ORT C API，约 21 MB） |
+| `onnxruntime_providers_shared.dll` | `engines/onnx/runtime/` | ORT provider 共享库 |
+| `opencv_world455.dll` | `engines/onnx/runtime/` | OpenCV 4.5.5（图像解码/几何，UE 构建） |
+| `opencv_world455.lib` | `engines/onnx/runtime/` | OpenCV 导入库（静态链接，运行期依赖上面的 dll） |
+| `onnxruntime_c_api.h` | `engines/onnx/deps/include/` | ORT C API 头 |
+| `opencv2/` | `engines/onnx/deps/include/` | OpenCV 头 |
+| `pyclipper/clipper.{hpp,cpp}` | `engines/onnx/deps/src/pyclipper/` | unclip 多边形扩张（DB 后处理用） |
+| `char_dict.hpp` | `engines/onnx/` | 6906 维 CTC 字符字典（index 1..6904 → `kCharDict`，6905=space） |
+
+> `onnxruntime.dll` 与 `opencv_world455.dll` 需与可执行文件（CLI/HTTP exe 或 DLL）同目录或按探测顺序找到（见 §4 配置）。
+
+---
+
+## 3. det / rec 管线（与 paddlex PP-OCRv6_tiny 对齐）
+
+参数已逐条核对 paddlex 官方源码。
+
+### 3.1 det（DB 检测）
+
+```
+图像 (H,W)
+  → detResize：limit_side_len=960 / limit_type=max / round-to-32 → (nh, nw)
+  → /255 + ImageNet mean/std (HWC→CHW)  → 张量 [1, 3, nh, nw]
+  → ORT det.onnx（输入 "x" → 输出 "fetch_name_0" [1,1,nh,nw]）
+  → DB 后处理：
+       pred > thresh(0.2) 二值化
+       → findContours → get_mini_boxes（minAreaRect + 4 顶点）
+       → box_score_fast（bbox 内 pred 加权均值 > box_thresh 0.4）
+       → unclip（pyclipper，distance = area * 1.4 / length）
+       → 坐标按 1/ratio 缩回原图
+  → 输出多边形框列表
+```
+
+| 超参 | 值 |
+|---|---|
+| `kLimitSideLen` | 960 |
+| `kThresh` | 0.2 |
+| `kBoxThresh` | 0.4 |
+| `kUnclipRatio` | 1.4 |
+| `kMaxCandidates` | 3000 |
+| `kMinSize` | 3 |
+| mean / std | ImageNet（0.485/0.456/0.406，0.229/0.224/0.225） |
+
+### 3.2 quad crop
+
+```
+多边形框 → minAreaRect → 4 顶点（sort by x + reorder）
+  → getPerspectiveTransform + warpPerspective（INTER_CUBIC）
+  → 若 h/w ≥ 1.5 → rot90（逆时针）
+```
+
+> 本 OpenCV 4.5.5（UE 构建）中 `cv::boxPoints` 触发 `_OutputArray::create` 断言，故按 `RotatedRect::points` 公式直接计算 4 顶点，规避该内部调用（`rotatedRectPoints`）。
+
+### 3.3 rec（CTC 识别）
+
+```
+crop 图 → resize 到 H=48（保持比例，≤ max_imgW=3200）
+  → /255 -0.5 /0.5（HWC→CHW）→ ToBatch（pad 到 maxW）→ 张量 [B, 3, 48, maxW]
+  → ORT rec.onnx（输入 "x" → 输出 "fetch_name_0" [B, T, 6906]）
+  → CTC decode：
+       argmax（每时间步）
+       is_remove_duplicate（去连续重复）
+       去 blank（index 0）
+       6906 维 → 字符（1..6904=字典，6905=space）
+       置信度 = 选中字符最大概率的均值
+  → 每 box 一个 OcrBlock（text / x,y,w,h / confidence）
+```
+
+| 超参 | 值 |
+|---|---|
+| `kRecH` | 48 |
+| `kMaxImgW` | 3200 |
+| `kDictSize` | 6904（输出维 = 6906 = 6904 + blank + space） |
+
+---
+
+## 4. 配置
+
+`config.ini` 中 `onnx` 引擎相关项：
+
+| 配置项 | 说明 | 默认 |
+|---|---|---|
+| `engine=Onnx` | 选用 onnx 引擎 | — |
+| `paths.onnx_model_dir` | 模型目录，需含 `det/det.onnx` 与 `rec/rec.onnx` | `assets/models/PP-OCRv6_tiny` |
+| `paths.onnx_runtime` | `onnxruntime.dll` 路径；**为空时按顺序探测**：`runtime/onnxruntime.dll` → `engines/onnx/runtime/onnxruntime.dll` → `onnxruntime.dll` | 空（自动探测） |
+
+> `onnx_model_dir` 与 tiny 引擎的 `paths.tiny_model_dir` 指向同一目录，但 tiny 走 Python 子进程，onnx 直接在进程内加载 `det/rec.onnx`。
+
+### 命令行 / API 切换
+
+- **CLI**：`ocr_qf_cli.exe --image shot.png --engine onnx --no-translate`
+- **HTTP**：`POST /ocr` 请求体 `{"image_base64":"...","engine":"onnx"}`
+- **DLL**：`ocr_qf_init` 读 `config.ini` 的 `engine=Onnx`（DLL 无 per-call 引擎参数）
+
+---
+
+## 5. 性能（`ocr_qf_bench.exe` 分段基准）
+
+`bench/bench_main.cpp` 直接调用引擎 `start / recognize / stop` 三段分别计时（CLI/HTTP/DLL 门面每次进程都重载模型，无法分段）。
+
+| 引擎 | 启动模型 start | OCR 识别 ocr | 关闭 stop |
+|---|---|---|---|
+| `tiny` | 约 6158ms | ~150–250ms | 进程回收（Python 子进程退出） |
+| `paddle` | 约 5801ms | ~150–250ms | 进程回收（外部 exe 退出） |
+| **`onnx`** | **约 308ms** | ~150–250ms | 进程内释放（无子进程） |
+
+- **冷启动差距**：onnx 冷启动（~308ms）比 tiny/paddle（~5800–6158ms）快约 **20 倍**，差距主要在 start/stop 的进程管理（fork Python/exe + 模型加载）开销。
+- **OCR 识别本身**：三家速度相近（~150–250ms），识别本身不是瓶颈。
+- **常驻场景**：onnx 在 HTTP/DLL 常驻下复用引擎，单次识别 ~0.1–0.25s，无重复启动。
+
+> 具体数值来自 `ocr_qf_bench.exe` 实测（`--runs 3` 取平均/最快）；不同硬件/图片尺寸会有差异。
+
+运行基准：
+
+```bash
+./ocr_qf_bench.exe --image shot.png --runs 3
+```
+
+---
+
+## 6. 构建与部署
+
+- CMake 目标：`OCR_qf`、`ocr_qf_cli`、`ocr_qf_http`、`ocr_qf_api`、`ocr_qf_bench` 均包含 `OCRQF_ONNX_SOURCES`（`ort_engine.cpp` + `deps/src/pyclipper/clipper.cpp`）。
+- 链接：`engines/onnx/runtime/opencv_world455.lib`（静态链接，运行期依赖 `opencv_world455.dll`）。
+- 部署：`build/` 需含 `engines/onnx/runtime/onnxruntime.dll` + `opencv_world455.dll`，与 exe/DLL 同目录（或按 `onnx_runtime` 探测）。
+- 构建命令：
+
+```bash
+cd build
+MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
+ninja OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_bench
+```
+
+---
+
+## 7. 验证（已通过）
+
+| 用例 | 预期 | 结果 |
+|---|---|---|
+| 4 引擎端到端（CLI） | tiny/paddle/ai/onnx 均识别成功 | ✅ |
+| onnx 冷启动 | ~308ms（vs tiny ~6158ms / paddle ~5801ms） | ✅ |
+| onnx OCR 识别 | 识别块 + 置信度，文本准确 | ✅ |
+| onnx GPU 回退 | 无 CUDA dll → 自动回退 CPU，识别正常 | ✅ |
+| onnx 常驻（HTTP/DLL） | 引擎复用，单次识别 ~0.1–0.25s | ✅ |
+| onnx 无 Python 依赖 | 不依赖 `runtime/python/`，进程内推理 | ✅ |
+| `ocr_qf_bench` 分段计时 | start/ocr/stop 三段独立输出 | ✅ |

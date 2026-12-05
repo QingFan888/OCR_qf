@@ -1,11 +1,11 @@
 # OCR_qf
 
-OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CLI / HTTP API / DLL** 四种部署形态，全部复用同一套核心逻辑（`core/` + `engines/`），差异仅在于部署方式。支持三种 OCR 引擎（Tiny / Paddle / AI）与四种翻译后端（MyMemory / OnlineApi / LocalHttp / LlamaCpp），内置轻量 Python 运行时，可在 Windows 上独立运行。
+OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CLI / HTTP API / DLL** 四种部署形态，全部复用同一套核心逻辑（`core/` + `engines/`），差异仅在于部署方式。支持四种 OCR 引擎（Tiny / Paddle / AI / Onnx）与四种翻译后端（MyMemory / OnlineApi / LocalHttp / LlamaCpp），内置轻量 Python 运行时，可在 Windows 上独立运行。
 
 ## 功能特性
 
 - **多形态部署**：GUI（EUI-NEO）、CLI 命令行工具、HTTP RESTful 服务、DLL 动态链接库（纯 C ABI，支持 C/C++/Python ctypes/C# P/Invoke 调用）
-- **三引擎 OCR**：Tiny（轻量、快速）、Paddle（高精度）、AI（大模型，支持 OpenAI 兼容 / Doubao / Kimi / Zhipu / Ollama）
+- **四引擎 OCR**：Tiny（轻量、Python 子进程）、Paddle（高精度、外部 exe）、AI（大模型，支持 OpenAI 兼容 / Doubao / Kimi / Zhipu / Ollama）、Onnx（原生 C++ ONNX Runtime，无 Python 子进程、GPU 可选、常驻低延迟）
 - **四翻译后端**：MyMemory（免 API Key）、OnlineApi、LocalHttp、LlamaCpp（本地大模型）
 - **多输入源**：图像文件、剪贴板图像、纯文本、剪贴板文本
 - **引擎热缓存**：常驻引擎避免重复初始化，第二次调用耗时降低约 90%
@@ -45,6 +45,7 @@ ninja ocr_qf_cli      # CLI
 ninja ocr_qf_http     # HTTP 服务
 ninja ocr_qf_api      # DLL
 ninja ocr_qf_dll_test # DLL 验证宿主
+ninja ocr_qf_bench    # 分段性能基准（start/recognize/stop 三段计时）
 ```
 
 ### 部署目录结构
@@ -56,10 +57,12 @@ build/
 ├── ocr_qf_http.exe      # HTTP 服务（由 OCR_qf.exe --http 转发调用）
 ├── ocr_qf_api.dll       # DLL（需 vcruntime140.dll + msvcp140.dll）
 ├── ocr_qf_dll_test.exe  # DLL 验证宿主
+├── ocr_qf_bench.exe     # 分段性能基准（可选）
 ├── config.ini           # 配置文件（外部入口开关 / HTTP 端口地址等）
-├── runtime/             # 内置 Python 运行时
-├── engines/             # OCR 引擎（tiny_worker / paddle / ai）
-└── assets/models/       # 模型文件、字体
+├── runtime/             # 内置 Python 运行时（tiny 引擎）
+├── engines/             # OCR 引擎（tiny_worker / paddle / onnx）
+├── onnxruntime.dll      # Onnx 引擎动态库（onnxruntime.dll + opencv_world455.dll）
+└── assets/models/       # 模型文件、字体（含 PP-OCRv6_tiny 的 det/rec.onnx）
 ```
 
 ## 使用说明
@@ -97,8 +100,11 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 ### CLI 命令行工具
 
 ```bash
-# 识别图像文件
+# 识别图像文件（默认引擎读 config.ini）
 ./ocr_qf_cli.exe --image path/to/image.png
+
+# 指定 onnx 引擎（原生 C++，无 Python 子进程）
+./ocr_qf_cli.exe --image path/to/image.png --engine onnx --no-translate
 
 # 识别剪贴板图像
 ./ocr_qf_cli.exe --clipboard-image
@@ -196,11 +202,19 @@ OCR_qf/
 │   ├── types.hpp        # 公共类型定义
 │   └── cli_utils.cpp/.hpp   # 共享工具函数
 ├── engines/          # OCR + 翻译引擎实现
-│   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型）
-│   ├── paddle/         # PaddleOCR 高精度
+│   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型，Python 子进程）
+│   ├── paddle/         # PaddleOCR 高精度（外部 exe）
 │   ├── ai/             # AI 大模型（多服务商）
+│   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）
+│   │   ├── ort_engine.cpp/.hpp  # 引擎实现（ORT C API 动态加载 + det/rec 管线）
+│   │   ├── char_dict.hpp        # 6906 维 CTC 字符字典
+│   │   ├── deps/                # ORT/OpenCV 头文件 + pyclipper 源码
+│   │   ├── runtime/             # onnxruntime.dll + opencv_world455.dll/lib
+│   │   └── README.md            # onnx 引擎说明（设计 / 管线 / 性能 / 验证）
 │   ├── tiny_worker/    # Tiny 引擎 Python 工作进程
 │   └── translate/      # 翻译后端（MyMemory/OnlineApi/LocalHttp/LlamaCpp）
+├── bench/            # 分段性能基准
+│   └── bench_main.cpp   # ocr_qf_bench：start/recognize/stop 三段计时
 ├── config/           # 配置解析
 │   └── app_config.cpp/.hpp
 ├── cli/              # CLI 命令行工具
@@ -230,7 +244,7 @@ OCR_qf/
 
 | 配置项 | 说明 |
 |---|---|
-| `engine` | OCR 引擎：`Tiny` / `Paddle` / `AI` |
+| `engine` | OCR 引擎：`Tiny` / `Paddle` / `AI` / `Onnx` |
 | `ai.provider` | AI 服务商：`OpenAiCompatible` / `Doubao` / `Kimi` / `Zhipu` / `Ollama` |
 | `translate.backend` | 翻译后端：`MyMemory` / `OnlineApi` / `LocalHttp` / `LlamaCpp` |
 | `translate.enabled` | 是否执行翻译（`1` = 开，`0` = 只识别） |
@@ -243,6 +257,8 @@ OCR_qf/
 | `ui.toast_font_size_line1` | 提示弹窗第一行（"已复制到剪贴板"）字号 |
 | `paths.tiny_worker` | Tiny 引擎 Python 工作进程路径 |
 | `paths.paddle_exe` | PaddleOCR 可执行文件路径 |
+| `paths.onnx_model_dir` | Onnx 引擎模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
+| `paths.onnx_runtime` | Onnx 引擎 `onnxruntime.dll` 路径（空时自动探测） |
 | `external.cli.enabled` | CLI 外部入口开关（`1` = 开；统一入口 `--cli` 检查此开关） |
 | `external.http.enabled` | HTTP 外部入口开关（`1` = 开；统一入口 `--http` 检查此开关） |
 | `external.dll.enabled` | DLL 外部入口开关（`1` = 开；`ocr_qf_init` 检查此开关） |
@@ -253,7 +269,8 @@ OCR_qf/
 
 | 文档 | 内容 |
 |---|---|
-| [`docs/INTEGRATION_GUIDE.md`](docs/INTEGRATION_GUIDE.md) | 四种形态总览 + 统一约定 + 全部使用说明（合并总文档） |
+| [`docs/INTEGRATION_GUIDE.md`](docs/INTEGRATION_GUIDE.md) | 四种形态总览 + 统一约定 + 四引擎对比 + 全部使用说明（合并总文档） |
 | [`docs/CLI_USAGE.md`](docs/CLI_USAGE.md) | CLI 详细说明（优缺点、用法、退出码、验证） |
 | [`docs/HTTP_API_USAGE.md`](docs/HTTP_API_USAGE.md) | HTTP API 详细说明（路由、请求/响应、错误表、验证） |
 | [`docs/DLL_USAGE.md`](docs/DLL_USAGE.md) | DLL 详细说明（接口签名、C++/Python/C# 示例、验证） |
+| [`engines/onnx/README.md`](engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、性能、验证） |

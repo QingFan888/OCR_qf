@@ -20,6 +20,7 @@ static bool strToEngine(const std::string& s, EngineType& out) {
     if (s == "Tiny")   { out = EngineType::Tiny;   return true; }
     if (s == "Paddle") { out = EngineType::Paddle; return true; }
     if (s == "AI")     { out = EngineType::AI;     return true; }
+    if (s == "Onnx")   { out = EngineType::Onnx;   return true; }
     return false;
 }
 static std::string engineToStr(EngineType e) {
@@ -27,6 +28,7 @@ static std::string engineToStr(EngineType e) {
         case EngineType::Tiny:   return "Tiny";
         case EngineType::Paddle: return "Paddle";
         case EngineType::AI:     return "AI";
+        case EngineType::Onnx:   return "Onnx";
     }
     return "Tiny";
 }
@@ -123,6 +125,10 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.paddle_exe = val;
         } else if (key == "paths.paddle_model_dir") {
             cfg.paddle_model_dir = val;
+        } else if (key == "paths.onnx_model_dir") {
+            cfg.onnx_model_dir = val;
+        } else if (key == "paths.onnx_runtime") {
+            cfg.onnx_runtime = val;
         } else if (key == "translate.mymemory_email") {
             cfg.mymemory_email = val;
         } else if (key == "translate.online_api_url") {
@@ -179,6 +185,8 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "paths.tiny_model_dir=" << cfg.tiny_model_dir << "\n";
     fout << "paths.paddle_exe=" << cfg.paddle_exe << "\n";
     fout << "paths.paddle_model_dir=" << cfg.paddle_model_dir << "\n";
+    fout << "paths.onnx_model_dir=" << cfg.onnx_model_dir << "\n";
+    fout << "paths.onnx_runtime=" << cfg.onnx_runtime << "\n";
     fout << "translate.mymemory_email=" << cfg.mymemory_email << "\n";
     fout << "translate.online_api_url=" << cfg.online_api_url << "\n";
     fout << "translate.online_api_key=" << cfg.online_api_key << "\n";

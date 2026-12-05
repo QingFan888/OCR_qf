@@ -3,7 +3,7 @@
 
 namespace ocr_qf {
 
-enum class EngineType { Tiny, Paddle, AI };
+enum class EngineType { Tiny, Paddle, AI, Onnx };
 enum class AiProvider { OpenAiCompatible, Doubao, Kimi, Zhipu, Ollama };
 enum class TranslateBackend { MyMemory, OnlineApi, LocalHttp, LlamaCpp };
 
@@ -28,6 +28,9 @@ struct AppConfig {
     float font_size = 13.0f;
     std::string venv_python, tiny_worker, tiny_model_dir;
     std::string paddle_exe, paddle_model_dir;
+    // OnnxEngine（原生 C++ ORT）：模型目录与 onnxruntime.dll 路径
+    std::string onnx_model_dir;   // 默认 assets/models/PP-OCRv6_tiny（含 det/det.onnx, rec/rec.onnx）
+    std::string onnx_runtime;     // onnxruntime.dll 路径（空则按 runtime/onnxruntime.dll 探测）
     std::string mymemory_email, online_api_url, online_api_key;
     std::string local_http_url, local_http_model;
     std::string llamacpp_exe, llamacpp_model;

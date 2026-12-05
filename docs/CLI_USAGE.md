@@ -37,7 +37,7 @@ ocr_qf_cli.exe：    core + engines   ← 只保留这两层，不依赖任何 U
 
 | 坏处 | 说明 |
 |---|---|
-| **引擎重复加载** | 每次调用都要重新 `start()` 引擎（tiny 首次约 2–5s，paddle 约 3–10s）。GUI 和 CLI 各自维护一份引擎实例，内存翻倍。 |
+| **引擎重复加载** | 每次调用都要重新 `start()` 引擎（tiny 首次约 2–5s，paddle 约 3–10s，onnx 约 0.3s 冷启动）。GUI 和 CLI 各自维护一份引擎实例，内存翻倍。 |
 | **无常驻** | CLI 是一次性进程，用完即 `stop()`，无引擎热缓存；连续多次调用开销大。 |
 | **无并发** | 每次调用是独立进程，无法共享引擎状态；高并发场景需多实例。 |
 | **部署体积** | `build/` 需同时维护 `OCR_qf.exe` 和 `ocr_qf_cli.exe`，共享同一份运行时依赖（`runtime/python/`、`assets/models/`、`engines/paddle/`）。 |
@@ -68,7 +68,7 @@ ocr_qf_cli.exe [输入] [选项]
 
 | 参数 | 说明 | 默认 |
 |---|---|---|
-| `--engine <tiny\|paddle\|ai>` | OCR 引擎 | 读 `config.ini` |
+| `--engine <tiny\|paddle\|ai\|onnx>` | OCR 引擎（`onnx` = 原生 C++ ONNX Runtime，无 Python 子进程） | 读 `config.ini` |
 | `--backend <mymemory\|onlineapi\|localhttp\|llamacpp>` | 翻译后端 | 读 `config.ini` |
 | `--source-lang <code>` | 源语言（如 `auto` / `en` / `zh-CN`） | 读 `config.ini` |
 | `--target-lang <code>` | 目标语言（如 `zh-CN` / `en`） | 读 `config.ini` |
@@ -82,6 +82,9 @@ ocr_qf_cli.exe [输入] [选项]
 ```bash
 # 识别图片（paddle 引擎，不翻译）
 ./build/ocr_qf_cli.exe --image shot.png --engine paddle --no-translate
+
+# 识别图片（onnx 引擎，原生 C++ ONNX Runtime，无 Python 子进程）
+./build/ocr_qf_cli.exe --image shot.png --engine onnx --no-translate
 
 # 剪贴板图片 → 翻译成英文
 ./build/ocr_qf_cli.exe --clipboard-image --backend mymemory --target-lang en

@@ -1,0 +1,101 @@
+// engines/onnx/ort_engine.hpp
+// 原生 C++ ONNX Runtime 引擎（ORT C API 动态加载 + OpenCV + pyclipper）。
+// 替代 Python worker 子进程，实现 det + rec 全管线（DB 检测 + CTC 识别）。
+//
+// 设计要点：
+//  - ORT 采用动态加载：LoadLibrary("onnxruntime.dll") → OrtGetApiBase → GetApi(ORT_API_VERSION)。
+//    彻底绕开本地损坏的 lib.exe 工具链，且无需静态链接 ORT。
+//  - CUDA EP 走 vtable（SessionOptionsAppendExecutionProvider_CUDA），CPU EP 是独立导出函数
+//    （OrtSessionOptionsAppendExecutionProvider_CPU，经 GetProcAddress 获取）。
+//  - GPU 不可用时回退 CPU，保证功能可用。
+#pragma once
+#include "../../core/ocr_engine.hpp"
+#include <windows.h>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <utility>
+
+// ORT C API vtable（仅前向声明 OrtApiBase/OrtApi 句柄，避免头文件依赖）
+struct OrtApiBase;
+struct OrtApi;
+struct OrtEnv;
+struct OrtSession;
+struct OrtSessionOptions;
+struct OrtMemoryInfo;
+struct OrtValue;
+struct OrtRunOptions;
+struct OrtStatus;
+struct OrtCUDAProviderOptions;
+struct OrtTensorTypeAndShapeInfo;
+
+// OpenCV 前向声明（完整定义在 .cpp 中）
+namespace cv { class Mat; }
+
+namespace ocr_qf {
+
+class OnnxEngine : public IOcrEngine {
+public:
+    OnnxEngine() = default;
+    ~OnnxEngine() override;
+
+    bool start(const AppConfig& cfg) override;
+    void stop() override;
+    OcrResult recognize(const std::vector<unsigned char>& image_data) override;
+    std::string name() const override { return "onnx"; }
+
+    // det resize 结果（paddlex limit_side_len=960, limit_type=max, round-to-32）
+    struct DetResize { int nh; int nw; double ratio_h; double ratio_w; };
+
+private:
+    // ── ORT 动态加载句柄 ──
+    HMODULE hOrt_ = nullptr;
+    const struct OrtApiBase* apiBase_ = nullptr;
+    const struct OrtApi* ort_ = nullptr;
+    OrtEnv* env_ = nullptr;
+    OrtSession* detSession_ = nullptr;
+    OrtSession* recSession_ = nullptr;
+    OrtMemoryInfo* cpuMemInfo_ = nullptr;
+    OrtRunOptions* runOpts_ = nullptr;
+    // CPU EP 独立导出函数指针（GetProcAddress）
+    OrtStatus* (*pfnCpuEP_)(struct OrtSessionOptions*, int) = nullptr;
+
+    // ── GPU 相关 ──
+    bool useGpu_ = false;
+    bool gpuReady_ = false;
+
+    bool running_ = false;
+    std::mutex mtx_;
+
+    // ── 模型路径（start 时解析，绝对路径）──
+    std::string detModelPath_;
+    std::string recModelPath_;
+
+    // ── ORT 辅助 ──
+    std::string ortError(const OrtStatus* s) const;
+    // 单次推理：输入张量名 "x"、输出张量名 "fetch_name_0"（两个模型一致）。
+    // 成功返回输出 OrtValue*（调用方负责 Release），失败返回 nullptr。
+    OrtValue* runSession(OrtSession* session,
+                         const void* inputData, size_t dataLen,
+                         const std::vector<long long>& shape);
+
+    // ── 管线步骤（与 paddlex 对齐）──
+    // det：resize(limit_side_len=960, limit_type=max, round-to-32)
+    DetResize detResize(int h, int w);
+    // det 后处理：pred>thresh → findContours → get_mini_boxes → box_score_fast
+    //   → unclip(pyclipper) → 坐标按 1/ratio 缩回原图
+    std::vector<std::vector<std::pair<int,int>>> detPostprocess(
+        const float* bitmap, int nh, int nw, int srcW, int srcH,
+        const DetResize& rs);
+    // quad crop：minAreaRect → boxPoints → sort → getPerspectiveTransform
+    bool cropQuad(const cv::Mat& full, const std::vector<std::pair<int,int>>& poly, cv::Mat& out);
+    // rec：resize 到 H=48，/255 -0.5 /0.5，pad 到 maxW
+    // CTC decode：argmax，is_remove_duplicate，ignored_tokens=[0](blank)，6906 维→字符
+    struct CtcResult { std::string text; double confidence; };
+    CtcResult ctcDecode(const float* probs, int t);
+
+    // 字符字典（index 0=blank, 1..6904=kCharDict[0..6903], 6905=space）
+    std::string dictChar(int idx) const;
+};
+
+} // namespace ocr_qf

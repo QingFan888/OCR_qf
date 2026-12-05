@@ -1,0 +1,616 @@
+// engines/onnx/ort_engine.cpp
+// 原生 C++ ONNX Runtime 引擎实现（ORT C API 动态加载 + OpenCV + pyclipper）。
+//
+// 管线（与 paddlex PP-OCRv6_tiny 对齐，参数已逐条核对官方源码）：
+//   det:  resize(960/max, round-to-32) → /255 + ImageNet mean/std (HWC→CHW)
+//          → ORT det.onnx (x[1,3,NH,NW] → fetch_name_0[1,1,NH,NW])
+//          → DBPostProcess（pred>0.2 → findContours → get_mini_boxes → box_score_fast
+//             → unclip(pyclipper 1.4) → 坐标按 1/ratio 缩回原图）
+//   rec:  crop(quad, getPerspectiveTransform, h/w>=1.5 rot90)
+//          → resize H=48（保持比例，≤max_imgW）→ /255 -0.5 /0.5 → ToBatch
+//          → ORT rec.onnx (x[B,3,48,W] → fetch_name_0[B,T,6906])
+//          → CTC decode（argmax, 去连续重复, 去 blank(0), 字符映射）
+#include "ort_engine.hpp"
+
+#include "deps/include/onnxruntime_c_api.h"
+#include "deps/include/opencv2/core.hpp"
+#include "deps/include/opencv2/imgcodecs.hpp"
+#include "deps/include/opencv2/imgproc.hpp"
+#include "deps/src/pyclipper/clipper.hpp"
+#include "char_dict.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <cstdint>
+#include <functional>
+
+// CPU EP 是独立导出函数（非 vtable 成员），本地声明。
+typedef OrtStatus* (*PfnCpuEP)(OrtSessionOptions*, int);
+
+namespace ocr_qf {
+namespace {
+
+// ── det 超参 ──
+constexpr int kLimitSideLen = 960;
+constexpr float kThresh = 0.2f;
+constexpr float kBoxThresh = 0.4f;
+constexpr float kUnclipRatio = 1.4f;
+constexpr int kMaxCandidates = 3000;
+constexpr int kMinSize = 3;
+constexpr double kDetScale = 1.0 / 255.0;
+constexpr float kMean[3] = {0.485f, 0.456f, 0.406f};
+constexpr float kStd[3] = {0.229f, 0.224f, 0.225f};
+
+// ── rec 超参 ──
+constexpr int kRecH = 48;
+constexpr int kMaxImgW = 3200;
+constexpr int kDictSize = 6904;
+
+constexpr const char* kInputName = "x";
+constexpr const char* kOutputName = "fetch_name_0";
+
+std::wstring toWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
+    return w;
+}
+
+// det resize（paddlex resize_image_type0, limit_type="max", round-to-32）
+OnnxEngine::DetResize detResize(int h, int w) {
+    double ratio = 1.0;
+    if (std::max(h, w) > kLimitSideLen) {
+        ratio = static_cast<double>(kLimitSideLen) / (h > w ? h : w);
+    }
+    int rh = static_cast<int>(h * ratio);
+    int rw = static_cast<int>(w * ratio);
+    int nh = std::max(32, static_cast<int>(std::llround(rh / 32.0)) * 32);
+    int nw = std::max(32, static_cast<int>(std::llround(rw / 32.0)) * 32);
+    return {nh, nw, static_cast<double>(nh) / h, static_cast<double>(nw) / w};
+}
+
+// 多边形面积（Shoelace）
+double polyArea(const std::vector<double>& x, const std::vector<double>& y) {
+    int n = static_cast<int>(x.size());
+    if (n < 3) return 0.0;
+    double a = 0.0;
+    for (int i = 0; i < n; ++i) {
+        int j = (i + 1) % n;
+        a += x[i] * y[j] - x[j] * y[i];
+    }
+    return std::fabs(a) * 0.5;
+}
+// 多边形周长
+double polyLength(const std::vector<double>& x, const std::vector<double>& y) {
+    int n = static_cast<int>(x.size());
+    if (n < 2) return 0.0;
+    double p = 0.0;
+    for (int i = 0; i < n; ++i) {
+        int j = (i + 1) % n;
+        p += std::hypot(x[i] - x[j], y[i] - y[j]);
+    }
+    return p;
+}
+
+// CTC index → 字符（0=blank 跳过；1..6904=字典；6905=space）
+std::string dictChar(int idx) {
+    if (idx >= 1 && idx <= kDictSize) return onnx_engine::kCharDict[idx - 1];
+    if (idx == kDictSize + 1) return " ";
+    return "";
+}
+
+// RotatedRect 四个顶点（等价 OpenCV boxPoints / RotatedRect::points）。
+// 本 OpenCV 4.5.5（UE 构建）中 cv::boxPoints 触发 _OutputArray::create 断言，
+// 故按 RotatedRect::points 公式直接计算，规避该内部调用。
+std::vector<cv::Point2f> rotatedRectPoints(const cv::RotatedRect& rr) {
+    float a = static_cast<float>(CV_PI * rr.angle / 180.0);
+    float cos = std::cos(a), sin = std::sin(a);
+    float x = rr.size.width * 0.5f * cos;
+    float y = rr.size.width * 0.5f * sin;
+    float u = -rr.size.height * 0.5f * sin;
+    float v = rr.size.height * 0.5f * cos;
+    return {
+        cv::Point2f(rr.center.x - (x + u), rr.center.y - (y + v)),
+        cv::Point2f(rr.center.x + (x - u), rr.center.y + (y - v)),
+        cv::Point2f(rr.center.x + (x + u), rr.center.y + (y + v)),
+        cv::Point2f(rr.center.x - (x - u), rr.center.y - (y - v))
+    };
+}
+
+// get_mini_boxes：minAreaRect → boxPoints → sort by x → reorder（paddlex）
+std::vector<cv::Point2f> getMiniBoxes(const std::vector<cv::Point>& contour, double& sside) {
+    cv::RotatedRect rr = cv::minAreaRect(contour);
+    std::vector<cv::Point2f> pts4 = rotatedRectPoints(rr);
+    std::sort(pts4.begin(), pts4.end(),
+              [](const cv::Point2f& a, const cv::Point2f& b) { return a.x < b.x; });
+    int i1, i4, i2, i3;
+    if (pts4[1].y > pts4[0].y) { i1 = 0; i4 = 1; } else { i1 = 1; i4 = 0; }
+    if (pts4[3].y > pts4[2].y) { i2 = 2; i3 = 3; } else { i2 = 3; i3 = 2; }
+    sside = std::min(rr.size.width, rr.size.height);
+    return {pts4[i1], pts4[i2], pts4[i3], pts4[i4]};
+}
+
+} // namespace
+
+// ════════════════════ ORT 辅助 ════════════════════
+
+std::string OnnxEngine::ortError(const OrtStatus* s) const {
+    if (!s || !ort_) return "unknown ORT error";
+    int code = ort_->GetErrorCode(s);
+    const char* msg = ort_->GetErrorMessage(s);
+    std::string out = "ORT code " + std::to_string(code);
+    if (msg) out += ": " + std::string(msg);
+    return out;
+}
+
+OrtValue* OnnxEngine::runSession(OrtSession* session,
+                                 const void* inputData, size_t dataLen,
+                                 const std::vector<long long>& shape) {
+    if (!ort_ || !session) return nullptr;
+    const std::vector<const char*> inNames{kInputName};
+    const std::vector<const char*> outNames{kOutputName};
+
+    OrtValue* input = nullptr;
+    OrtStatus* st = ort_->CreateTensorWithDataAsOrtValue(
+        cpuMemInfo_, const_cast<void*>(inputData), dataLen,
+        shape.data(), shape.size(),
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &input);
+    if (st) { ort_->ReleaseStatus(st); return nullptr; }
+
+    const std::vector<const OrtValue*> inputs{input};
+    std::vector<OrtValue*> outputs{nullptr};
+    // Run 参数顺序（见 onnxruntime_c_api.h）：
+    // session, run_options, input_names, inputs, input_len, output_names, output_names_len, outputs
+    st = ort_->Run(session, runOpts_,
+                    inNames.data(),
+                    inputs.data(), inNames.size(),
+                    outNames.data(), outNames.size(),
+                    outputs.data());
+    if (st) {
+        ort_->ReleaseStatus(st);
+        ort_->ReleaseValue(input);
+        return nullptr;
+    }
+    ort_->ReleaseValue(input);
+    return outputs[0];
+}
+
+// ════════════════════ 生命周期 ════════════════════
+
+OnnxEngine::~OnnxEngine() { stop(); }
+
+bool OnnxEngine::start(const AppConfig& cfg) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (running_) return true;
+
+    char modPath[MAX_PATH] = {0};
+    GetModuleFileNameA(nullptr, modPath, MAX_PATH);
+    std::string base = modPath;
+    auto slash = base.find_last_of('\\');
+    if (slash != std::string::npos) base = base.substr(0, slash + 1);
+
+    std::vector<std::string> candidates;
+    if (!cfg.onnx_runtime.empty()) candidates.push_back(cfg.onnx_runtime);
+    candidates.push_back(base + "runtime/onnxruntime.dll");
+    candidates.push_back(base + "engines/onnx/runtime/onnxruntime.dll");
+    candidates.push_back(base + "onnxruntime.dll");
+    std::string dllPath;
+    for (auto& p : candidates) {
+        if (!p.empty() && GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            (GetFileAttributesA(p.c_str()) & FILE_ATTRIBUTE_DIRECTORY) == 0) { dllPath = p; break; }
+    }
+    if (dllPath.empty()) dllPath = "onnxruntime.dll";
+
+    hOrt_ = LoadLibraryA(dllPath.c_str());
+    if (!hOrt_) return false;
+
+    auto pGetApiBase = reinterpret_cast<const OrtApiBase*(*)()>(
+        GetProcAddress(hOrt_, "OrtGetApiBase"));
+    if (!pGetApiBase) { FreeLibrary(hOrt_); hOrt_ = nullptr; return false; }
+    apiBase_ = pGetApiBase();
+    ort_ = apiBase_->GetApi(ORT_API_VERSION);
+    if (!ort_) { FreeLibrary(hOrt_); hOrt_ = nullptr; apiBase_ = nullptr; return false; }
+
+    pfnCpuEP_ = reinterpret_cast<PfnCpuEP>(
+        GetProcAddress(hOrt_, "OrtSessionOptionsAppendExecutionProvider_CPU"));
+
+    std::string modelDir = cfg.onnx_model_dir;
+    if (!modelDir.empty() && modelDir.back() != '\\' && modelDir.back() != '/') modelDir += "\\";
+    detModelPath_ = modelDir + "det/det.onnx";
+    recModelPath_ = modelDir + "rec/rec.onnx";
+
+    OrtStatus* st = ort_->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "ocr_qf", &env_);
+    if (st) { ort_->ReleaseStatus(st); return false; }
+
+    OrtSessionOptions* options = nullptr;
+    st = ort_->CreateSessionOptions(&options);
+    if (st) { ort_->ReleaseStatus(st); return false; }
+
+    // GPU：仅当 CUDA provider 动态库（onnxruntime_providers_cuda.dll）存在时才注册 CUDA EP，
+    // 否则 CreateSession 会因找不到该 dll 而失败（ORT 1.23 的 CUDA EP 走独立 provider dll）。
+    // 检查 exe 目录与 runtime 目录两处。
+    auto fileExists = [](const std::string& p) {
+        DWORD a = GetFileAttributesA(p.c_str());
+        return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+    bool cudaDllExists =
+        fileExists(base + "onnxruntime_providers_cuda.dll") ||
+        fileExists(base + "engines/onnx/runtime/onnxruntime_providers_cuda.dll") ||
+        fileExists(base + "runtime/onnxruntime_providers_cuda.dll");
+    if (cudaDllExists) {
+        OrtCUDAProviderOptions cudaOpts{};
+        cudaOpts.device_id = 0;
+        OrtStatus* stGpu = ort_->SessionOptionsAppendExecutionProvider_CUDA(options, &cudaOpts);
+        useGpu_ = (stGpu == nullptr);
+        if (stGpu) ort_->ReleaseStatus(stGpu);
+    } else {
+        useGpu_ = false;
+    }
+    // CPU 执行器：CUDA 未注册时作为唯一 EP 追加；注册了 CUDA 时仍追加作为后备。
+    if (pfnCpuEP_) {
+        OrtStatus* stCpu = pfnCpuEP_(options, 0);
+        if (stCpu) ort_->ReleaseStatus(stCpu);
+    }
+
+    std::wstring detW = toWide(detModelPath_);
+    std::wstring recW = toWide(recModelPath_);
+    st = ort_->CreateSession(env_, detW.c_str(), options, &detSession_);
+    if (st) {
+        ort_->ReleaseStatus(st); ort_->ReleaseSessionOptions(options); return false;
+    }
+    st = ort_->CreateSession(env_, recW.c_str(), options, &recSession_);
+    if (st) {
+        ort_->ReleaseStatus(st); ort_->ReleaseSessionOptions(options); return false;
+    }
+    ort_->ReleaseSessionOptions(options);
+
+    st = ort_->CreateMemoryInfo("Cpu", OrtDeviceAllocator, 0, OrtMemTypeDefault, &cpuMemInfo_);
+    if (st) { ort_->ReleaseStatus(st); return false; }
+    st = ort_->CreateRunOptions(&runOpts_);
+    if (st) { ort_->ReleaseStatus(st); return false; }
+
+    running_ = true;
+    return true;
+}
+
+void OnnxEngine::stop() {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (runOpts_) { ort_->ReleaseRunOptions(runOpts_); runOpts_ = nullptr; }
+    if (cpuMemInfo_) { ort_->ReleaseMemoryInfo(cpuMemInfo_); cpuMemInfo_ = nullptr; }
+    if (recSession_) { ort_->ReleaseSession(recSession_); recSession_ = nullptr; }
+    if (detSession_) { ort_->ReleaseSession(detSession_); detSession_ = nullptr; }
+    if (env_) { ort_->ReleaseEnv(env_); env_ = nullptr; }
+    if (hOrt_) { FreeLibrary(hOrt_); hOrt_ = nullptr; }
+    apiBase_ = nullptr;
+    ort_ = nullptr;
+    pfnCpuEP_ = nullptr;
+    useGpu_ = false;
+    running_ = false;
+}
+
+// ════════════════════ det 后处理 ════════════════════
+
+OnnxEngine::DetResize OnnxEngine::detResize(int h, int w) {
+    return ::ocr_qf::detResize(h, w);
+}
+
+std::vector<std::vector<std::pair<int, int>>> OnnxEngine::detPostprocess(
+        const float* bitmap, int nh, int nw, int srcW, int srcH,
+        const DetResize& rs) {
+    // 二值化：pred > thresh（paddlex segmentation）
+    cv::Mat mask(nh, nw, CV_8UC1, cv::Scalar(0));
+    for (int y = 0; y < nh; ++y)
+        for (int x = 0; x < nw; ++x)
+            if (bitmap[y * nw + x] > kThresh) mask.at<uchar>(y, x) = 255;
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(mask, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+
+    std::vector<std::vector<std::pair<int, int>>> result;
+    int num = std::min<int>(static_cast<int>(contours.size()), kMaxCandidates);
+    for (int i = 0; i < num; ++i) {
+        const std::vector<cv::Point>& contour = contours[i];
+        if (contour.size() < 3) continue;
+
+        // get_mini_boxes
+        double sside = 0.0;
+        std::vector<cv::Point2f> box4 = getMiniBoxes(contour, sside);
+        if (sside < kMinSize) continue;
+
+        // box_score_fast：bbox 内 pred 加权均值（mask=多边形）
+        float xminf = std::min({box4[0].x, box4[1].x, box4[2].x, box4[3].x});
+        float xmaxf = std::max({box4[0].x, box4[1].x, box4[2].x, box4[3].x});
+        float yminf = std::min({box4[0].y, box4[1].y, box4[2].y, box4[3].y});
+        float ymaxf = std::max({box4[0].y, box4[1].y, box4[2].y, box4[3].y});
+        int xmin = std::max(0, std::min(nw - 1, static_cast<int>(std::floor(xminf))));
+        int xmax = std::max(0, std::min(nw - 1, static_cast<int>(std::ceil(xmaxf))));
+        int ymin = std::max(0, std::min(nh - 1, static_cast<int>(std::floor(yminf))));
+        int ymax = std::max(0, std::min(nh - 1, static_cast<int>(std::ceil(ymaxf))));
+        if (xmin >= xmax || ymin >= ymax) continue;
+        int mw = xmax - xmin + 1, mh = ymax - ymin + 1;
+        cv::Mat subMask(mh, mw, CV_8UC1, cv::Scalar(0));
+        std::vector<std::vector<cv::Point>> poly;
+        std::vector<cv::Point> lp;
+        for (auto& p : box4) lp.push_back(cv::Point(static_cast<int>(p.x - xmin), static_cast<int>(p.y - ymin)));
+        poly.push_back(lp);
+        cv::fillPoly(subMask, poly, cv::Scalar(1));
+        // bitmap 子区域（非拥有，仅视图）
+        cv::Mat bitmapSub(nh, nw, CV_32FC1, const_cast<float*>(bitmap));
+        cv::Scalar m = cv::mean(bitmapSub(cv::Rect(xmin, ymin, mw, mh)), subMask);
+        double score = static_cast<double>(m.val[0]);
+        if (kBoxThresh > score) continue;
+
+        // unclip（pyclipper，distance = area * unclip_ratio / length）
+        std::vector<double> xs{box4[0].x, box4[1].x, box4[2].x, box4[3].x};
+        std::vector<double> ys{box4[0].y, box4[1].y, box4[2].y, box4[3].y};
+        double area = polyArea(xs, ys);
+        double len = polyLength(xs, ys);
+        if (len <= 0) continue;
+        double distance = area * kUnclipRatio / len;
+        ClipperLib::ClipperOffset offset(2.0, 0.25);
+        ClipperLib::Path path;
+        for (int k = 0; k < 4; ++k)
+            path << ClipperLib::IntPoint(static_cast<long long>(xs[k]), static_cast<long long>(ys[k]));
+        offset.AddPath(path, ClipperLib::jtRound, ClipperLib::etClosedPolygon);
+        ClipperLib::Paths expanded;
+        offset.Execute(expanded, distance);
+        if (expanded.empty()) continue;
+        std::vector<cv::Point> ubContour;
+        for (auto& p : expanded[0])
+            ubContour.push_back(cv::Point(static_cast<int>(std::lround(p.X)), static_cast<int>(std::lround(p.Y))));
+
+        // 再次 get_mini_boxes（unclip 后）
+        double sside2 = 0.0;
+        std::vector<cv::Point2f> ub4 = getMiniBoxes(ubContour, sside2);
+        if (sside2 < kMinSize + 2) continue;
+
+        // 坐标缩回原图（/ratio）
+        std::vector<std::pair<int, int>> polyOrig;
+        for (auto& p : ub4) {
+            int ox = static_cast<int>(std::lround(p.x / rs.ratio_w));
+            int oy = static_cast<int>(std::lround(p.y / rs.ratio_h));
+            ox = std::max(0, std::min(ox, srcW));
+            oy = std::max(0, std::min(oy, srcH));
+            polyOrig.push_back({ox, oy});
+        }
+        result.push_back(polyOrig);
+    }
+    return result;
+}
+
+// ════════════════════ crop ════════════════════
+
+bool OnnxEngine::cropQuad(const cv::Mat& full,
+                          const std::vector<std::pair<int, int>>& poly, cv::Mat& out) {
+    if (poly.size() != 4) return false;
+    // paddlex get_minarea_rect_crop：minAreaRect → boxPoints → sort → reorder
+    std::vector<cv::Point> pts;
+    for (auto& p : poly) pts.push_back(cv::Point(p.first, p.second));
+    cv::RotatedRect rr = cv::minAreaRect(pts);
+    std::vector<cv::Point2f> pts4 = rotatedRectPoints(rr);
+    std::sort(pts4.begin(), pts4.end(),
+              [](const cv::Point2f& a, const cv::Point2f& b) { return a.x < b.x; });
+    int ia, ib, ic, id;
+    if (pts4[1].y > pts4[0].y) { ia = 0; id = 1; } else { ia = 1; id = 0; }
+    if (pts4[3].y > pts4[2].y) { ib = 2; ic = 3; } else { ib = 3; ic = 2; }
+    std::vector<cv::Point2f> box = {pts4[ia], pts4[ib], pts4[ic], pts4[id]};
+
+    // paddlex get_rotate_crop_image
+    double w0 = std::hypot(box[0].x - box[1].x, box[0].y - box[1].y);
+    double w1 = std::hypot(box[3].x - box[2].x, box[3].y - box[2].y);
+    double h0 = std::hypot(box[3].x - box[0].x, box[3].y - box[0].y);
+    double h1 = std::hypot(box[2].x - box[1].x, box[2].y - box[1].y);
+    int cropW = static_cast<int>(std::max(w0, w1));
+    int cropH = static_cast<int>(std::max(h0, h1));
+    if (cropW < 1 || cropH < 1) return false;
+
+    std::vector<cv::Point2f> src = box;
+    std::vector<cv::Point2f> dst = {
+        cv::Point2f(0, 0), cv::Point2f(static_cast<float>(cropW), 0),
+        cv::Point2f(static_cast<float>(cropW), static_cast<float>(cropH)),
+        cv::Point2f(0, static_cast<float>(cropH))
+    };
+    cv::Mat M = cv::getPerspectiveTransform(src, dst);
+    cv::warpPerspective(full, out, M, cv::Size(cropW, cropH),
+                        cv::BORDER_REPLICATE, cv::INTER_CUBIC);
+    // h/w >= 1.5 → rot90（paddlex 默认逆时针）
+    if (static_cast<double>(out.rows) / out.cols >= 1.5)
+        cv::rotate(out, out, cv::ROTATE_90_COUNTERCLOCKWISE);
+    return !out.empty();
+}
+
+// ════════════════════ rec CTC decode ════════════════
+
+OnnxEngine::CtcResult OnnxEngine::ctcDecode(const float* probs, int t) {
+    std::string text;
+    int prev = -1;
+    double confSum = 0.0;
+    int confCnt = 0;
+    for (int i = 0; i < t; ++i) {
+        const float* row = probs + i * (kDictSize + 2);
+        int best = 0;
+        float bestv = row[0];
+        for (int c = 1; c <= kDictSize + 1; ++c) {
+            if (row[c] > bestv) { bestv = row[c]; best = c; }
+        }
+        if (best == 0) continue;                 // blank（ignored_tokens=[0]）
+        if (best == prev) continue;              // is_remove_duplicate
+        prev = best;
+        text += dictChar(best);
+        confSum += static_cast<double>(bestv);   // 选中字符最大概率
+        ++confCnt;
+    }
+    double confidence = confCnt > 0 ? confSum / confCnt : 0.0;
+    return {text, confidence};
+}
+
+std::string OnnxEngine::dictChar(int idx) const {
+    return ::ocr_qf::dictChar(idx);
+}
+
+// ════════════════════ recognize 主流程 ════════════════
+
+OcrResult OnnxEngine::recognize(const std::vector<unsigned char>& image_data) {
+    OcrResult result;
+    if (!running_) {
+        result.ok = false;
+        result.error = "engine not started";
+        return result;
+    }
+    std::lock_guard<std::mutex> lk(mtx_);
+
+    // 1. 解码
+    std::vector<unsigned char> buf(image_data.begin(), image_data.end());
+    cv::Mat img = cv::imdecode(cv::Mat(buf, false), cv::IMREAD_COLOR);
+    if (img.empty()) {
+        result.ok = false;
+        result.error = "image decode failed";
+        return result;
+    }
+    int H = img.rows, W = img.cols;
+
+    // 2. det resize + normalize (HWC→CHW)
+    DetResize rs = detResize(H, W);
+    cv::Mat resized;
+    cv::resize(img, resized, cv::Size(rs.nw, rs.nh), 0, 0, cv::INTER_LINEAR);
+
+    int nh = rs.nh, nw = rs.nw;
+    std::vector<float> chw(static_cast<size_t>(3) * nh * nw);
+    const cv::Mat& r = resized;
+    for (int y = 0; y < nh; ++y)
+        for (int x = 0; x < nw; ++x) {
+            cv::Vec3b px = r.at<cv::Vec3b>(y, x);
+            chw[0 * nh * nw + y * nw + x] = (static_cast<float>(px[2]) * kDetScale - kMean[0]) / kStd[0];
+            chw[1 * nh * nw + y * nw + x] = (static_cast<float>(px[1]) * kDetScale - kMean[1]) / kStd[1];
+            chw[2 * nh * nw + y * nw + x] = (static_cast<float>(px[0]) * kDetScale - kMean[2]) / kStd[2];
+        }
+
+    // 3. ORT det（dataLen 为字节数 = 元素数 * sizeof(float)）
+    OrtValue* detOut = runSession(detSession_, chw.data(), chw.size() * sizeof(float),
+                                  {1, 3, nh, nw});
+    if (!detOut) {
+        result.ok = false;
+        result.error = "det ORT run failed";
+        return result;
+    }
+    float* pred = nullptr;
+    OrtStatus* st = ort_->GetTensorMutableData(detOut, reinterpret_cast<void**>(&pred));
+    if (st || !pred) {
+        ort_->ReleaseValue(detOut);
+        result.ok = false;
+        result.error = "det output read failed";
+        return result;
+    }
+    auto polys = detPostprocess(pred, nh, nw, W, H, rs);
+    ort_->ReleaseValue(detOut);
+
+    if (polys.empty()) {
+        result.ok = true;
+        return result;
+    }
+
+    // 4. crop + rec 准备
+    std::vector<cv::Mat> crops;
+    for (auto& poly : polys) {
+        cv::Mat c;
+        if (cropQuad(img, poly, c)) crops.push_back(c);
+    }
+    if (crops.empty()) {
+        result.ok = true;
+        return result;
+    }
+
+    // rec resize 每行 → (H=48, resized_w)，记录 resized_w
+    std::vector<cv::Mat> recImgs;
+    std::vector<int> recWidths;
+    for (auto& c : crops) {
+        int ch = c.rows, cw = c.cols;
+        double ratio = static_cast<double>(cw) / ch;
+        int resized_w = static_cast<int>(std::ceil(kRecH * ratio));
+        if (resized_w > kMaxImgW) resized_w = kMaxImgW;
+        if (resized_w < 1) resized_w = 1;
+        cv::Mat ri;
+        cv::resize(c, ri, cv::Size(resized_w, kRecH), 0, 0, cv::INTER_LINEAR);
+        recImgs.push_back(ri);
+        recWidths.push_back(resized_w);
+    }
+    int maxW = *std::max_element(recWidths.begin(), recWidths.end());
+
+    // ToBatch：pad 到 maxW，/255 -0.5 /0.5，HWC→CHW，stack → [B,3,48,maxW]
+    size_t B = recImgs.size();
+    std::vector<float> batch(static_cast<size_t>(B) * 3 * kRecH * maxW, 0.0f);
+    for (size_t b = 0; b < B; ++b) {
+        const cv::Mat& im = recImgs[b];
+        int w = recWidths[b];
+        for (int y = 0; y < kRecH; ++y)
+            for (int x = 0; x < w; ++x) {
+                cv::Vec3b px = im.at<cv::Vec3b>(y, x);
+                size_t base = (b * 3 * kRecH + y) * maxW + x;
+                batch[base]             = (static_cast<float>(px[2]) / 255.0f - 0.5f) / 0.5f;
+                batch[base + kRecH * maxW] = (static_cast<float>(px[1]) / 255.0f - 0.5f) / 0.5f;
+                batch[base + 2 * kRecH * maxW] = (static_cast<float>(px[0]) / 255.0f - 0.5f) / 0.5f;
+            }
+    }
+
+    // ORT rec（batch，dataLen 为字节数）
+    OrtValue* recOut = runSession(recSession_, batch.data(), batch.size() * sizeof(float),
+                                  {static_cast<long long>(B), 3, kRecH, maxW});
+    if (!recOut) {
+        result.ok = false;
+        result.error = "rec ORT run failed";
+        return result;
+    }
+    float* probs = nullptr;
+    st = ort_->GetTensorMutableData(recOut, reinterpret_cast<void**>(&probs));
+    if (st || !probs) {
+        ort_->ReleaseValue(recOut);
+        result.ok = false;
+        result.error = "rec output read failed";
+        return result;
+    }
+    // 输出 [B, T, 6906]。T 从 ORT 输出张量形状读取（GetTensorTypeAndShape）。
+    int T = 0;
+    {
+        OrtTensorTypeAndShapeInfo* shapeInfo = nullptr;
+        if (ort_->GetTensorTypeAndShape(recOut, &shapeInfo) == nullptr && shapeInfo) {
+            size_t dimCount = 0;
+            if (ort_->GetDimensionsCount(shapeInfo, &dimCount) == nullptr && dimCount >= 2) {
+                int64_t dims[8] = {0};
+                if (ort_->GetDimensions(shapeInfo, dims, dimCount) == nullptr)
+                    T = static_cast<int>(dims[1]);
+            }
+            ort_->ReleaseTensorTypeAndShapeInfo(shapeInfo);
+        }
+    }
+    if (T <= 0) {
+        ort_->ReleaseValue(recOut);
+        result.ok = false;
+        result.error = "rec output shape invalid (T<=0)";
+        return result;
+    }
+
+    // 5. 组装结果（每 box 一个 block）
+    for (size_t b = 0; b < B; ++b) {
+        const float* rowBase = probs + b * T * (kDictSize + 2);
+        auto ctc = ctcDecode(rowBase, T);
+        const auto& poly = polys[b];
+        int minx = INT_MAX, miny = INT_MAX, maxx = 0, maxy = 0;
+        for (auto& p : poly) {
+            minx = std::min(minx, p.first); maxx = std::max(maxx, p.first);
+            miny = std::min(miny, p.second); maxy = std::max(maxy, p.second);
+        }
+        OcrBlock blk;
+        blk.text = ctc.text;
+        blk.x = minx; blk.y = miny;
+        blk.w = maxx - minx; blk.h = maxy - miny;
+        blk.confidence = ctc.confidence; // 行级置信度（CTC 选中字符最大概率均值）
+        result.blocks.push_back(std::move(blk));
+    }
+    ort_->ReleaseValue(recOut);
+    result.ok = true;
+    return result;
+}
+
+} // namespace ocr_qf

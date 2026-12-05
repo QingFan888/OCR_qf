@@ -25,7 +25,7 @@ HTTP 服务用 **Winsock 原生 socket** 手写了一个轻量 RESTful 服务，
 |---|---|---|
 | 引擎生命周期 | 每次调用重新 `start()`，用完 `stop()` | 首次请求时启动一次，之后常驻，**热缓存** |
 | 并发 | 无（每次是独立进程） | 每个连接一个线程，引擎用 `std::mutex` 互斥保护 |
-| 启动开销 | 每次 2–10s（tiny/paddle 初始化） | 只有第一次请求慢，之后直接复用 |
+| 启动开销 | 每次 0.3–10s（tiny/paddle 初始化；onnx 约 0.3s 冷启动） | 只有第一次请求慢，之后直接复用 |
 | 调用方式 | `subprocess` 起进程 | `curl` / `fetch` / `requests` 发 HTTP 请求 |
 
 ---
@@ -36,7 +36,7 @@ HTTP 服务用 **Winsock 原生 socket** 手写了一个轻量 RESTful 服务，
 
 | 好处 | 说明 |
 |---|---|
-| **引擎热缓存** | OCR 引擎只在第一次请求时启动（tiny 约 2–5s、paddle 约 3–10s），之后所有请求复用同一实例，单次识别不再叠加初始化开销。 |
+| **引擎热缓存** | OCR 引擎只在第一次请求时启动（tiny 约 2–5s、paddle 约 3–10s、onnx 约 0.3s），之后所有请求复用同一实例，单次识别不再叠加初始化开销。 |
 | **真正并发** | 每个 HTTP 连接分配一个处理线程；OCR 识别由 `std::mutex` 串行化（引擎本身非线程安全），但**翻译、网络 I/O 完全并行**，多线程吞吐明显高于"每次 fork 进程"的 CLI。 |
 | **标准 HTTP 接口** | 任何语言 / 前端 / 手机 / 浏览器都能调用（CORS `Access-Control-Allow-Origin: *` 已开，网页 JS 可直接 `fetch`）。 |
 | **进程隔离** | 与 GUI 完全独立；服务崩溃不影响 GUI，反之亦然。 |
@@ -57,7 +57,7 @@ HTTP 服务用 **Winsock 原生 socket** 手写了一个轻量 RESTful 服务，
 | **接收超时 30 s** | 大 base64 上传慢于 30 s 会断开（实测 6MB 大图正常）。 |
 | **内存随请求累积** | 引擎常驻 + 每请求临时对象，长时间高负载下内存高于 CLI 一次性模式。 |
 | **配置不热更新** | 配置在启动时读取一次；修改 `config.ini` 需重启服务（但每请求可用 JSON 字段覆盖引擎/语言参数）。 |
-| **部署体积** | `build/` 需同时维护 `OCR_qf.exe`、`ocr_qf_cli.exe`、`ocr_qf_http.exe`，共享同一份运行时依赖（`runtime/python/`、`assets/models/`、`engines/paddle/`）。 |
+| **部署体积** | `build/` 需同时维护 `OCR_qf.exe`、`ocr_qf_cli.exe`、`ocr_qf_http.exe`，共享同一份运行时依赖（`runtime/python/`、`assets/models/`、`engines/paddle/`、`engines/onnx/` + `onnxruntime.dll`）。 |
 
 > 这些局限正是**任务3（DLL）**可以补充的方向：内嵌到宿主进程，连"手动常驻"都不需要。
 
@@ -108,7 +108,7 @@ OCR_qf HTTP API 已启动：http://127.0.0.1:8080
 |---|---|---|---|
 | `image_base64` | `/ocr`、`/ocr_translate` | base64 编码的 PNG/BMP（**必填**） | — |
 | `text` | `/translate` | 待翻译文本（**必填**） | — |
-| `engine` | `/ocr`、`/ocr_translate` | `tiny` \| `paddle` \| `ai` | 读 `config.ini` |
+| `engine` | `/ocr`、`/ocr_translate` | `tiny` \| `paddle` \| `ai` \| `onnx`（`onnx` = 原生 C++ ONNX Runtime） | 读 `config.ini` |
 | `backend` | `/translate` | `mymemory` \| `onlineapi` \| `localhttp` \| `llamacpp` | 读 `config.ini` |
 | `source_lang` | 全部 | 源语言（如 `auto` / `en` / `zh-CN`） | 读 `config.ini` |
 | `target_lang` | 全部 | 目标语言（如 `zh-CN` / `en`） | 读 `config.ini` |
@@ -184,6 +184,11 @@ B64=$(base64 -w 0 shot.png)
 curl -s -X POST http://127.0.0.1:8080/ocr \
   -H "Content-Type: application/json" \
   -d "{\"image_base64\":\"$B64\",\"engine\":\"paddle\"}"
+
+# onnx 引擎（原生 C++ ONNX Runtime，无 Python 子进程）
+curl -s -X POST http://127.0.0.1:8080/ocr \
+  -H "Content-Type: application/json" \
+  -d "{\"image_base64\":\"$B64\",\"engine\":\"onnx\"}"
 
 # 纯文本翻译
 curl -s -X POST http://127.0.0.1:8080/translate \

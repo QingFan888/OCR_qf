@@ -32,7 +32,7 @@ ocr_qf_api.dll：    core + engines   ← 内嵌到宿主进程
 ### 接口设计要点
 
 - **纯 C 接口**（`extern "C"` + `__declspec(dllexport)`）：避免 C++ 名字修饰，任何语言可链接。
-- **引擎常驻**：`ocr_qf_init` 后 OCR 引擎懒加载并常驻；首次 OCR 约 2–10s，之后复用（实测热调用 0.06s）。
+- **引擎常驻**：`ocr_qf_init` 后 OCR 引擎懒加载并常驻；首次 OCR 约 0.3–10s（onnx 约 0.3s 冷启动，tiny 约 2–5s，paddle 约 3–10s），之后复用（实测热调用 0.06s）。
 - **线程安全**：内部 `std::mutex` 保护引擎与全局配置；每个调用取 `g_cfg` 本地副本，多线程调用同一 DLL 安全。
 - **结果 JSON**：与 CLI / HTTP 输出字段一致（`original_text` / `blocks` / `confidence` / `translated_text` / `translation_ok` / `translation_error` / `ocr_ms` / …），调用方统一 `json.loads`。
 - **返回值即错误码**（与 CLI 退出码体系一致），`ocr_qf_last_error()` 取错误描述。
@@ -145,7 +145,7 @@ const char* ocr_qf_last_error(void);
 | **引擎互斥串行** | 与 HTTP 服务相同：OCR 识别互斥串行，多线程并发 OCR 排队。 |
 | **宿主需管理 DLL 加载** | 需 `LoadLibrary`/`GetProcAddress`（动态）或链接期链接（静态导入库）；宿主退出前建议 `ocr_qf_shutdown()` 释放引擎子进程。 |
 | **配置不热更新** | `ocr_qf_init` 读取一次 `config.ini`；修改后需 `shutdown` + `init` 重载（或传自定义 `config_path` 重新 init）。 |
-| **部署体积** | `build/` 需同时维护四个产物 + 运行时依赖（`runtime/python/`、`engines/`、`assets/models/`、`config.ini`），DLL 场景要求它们与 DLL 同目录。 |
+| **部署体积** | `build/` 需同时维护四个产物 + 运行时依赖（`runtime/python/`、`engines/`、`assets/models/`、`engines/onnx/` + `onnxruntime.dll`、`config.ini`），DLL 场景要求它们与 DLL 同目录。 |
 | **无多实例隔离** | 同一宿主内多个模块共享一个引擎实例（单例语义），无法为不同配置建独立引擎；多配置场景应使用 HTTP（多端口）或多进程。 |
 | **跨进程不可用** | DLL 只在宿主进程内生效；跨进程调用需回退到 HTTP 服务。 |
 
@@ -163,7 +163,7 @@ ninja ocr_qf_api ocr_qf_dll_test
 
 - CMake 目标：`add_library(ocr_qf_api SHARED ...)`，链接 `winhttp`；与 CLI/HTTP 同样只含 `core + engines`。
 - 构建环境：MSVC 14.51.36231 + Ninja + cl.exe（与任务1/2 一致）。
-- 部署：`ocr_qf_api.dll` + `vcruntime140.dll` + `msvcp140.dll`（MSVC 运行时）与 `runtime/`、`engines/`、`assets/`、`config.ini` 同目录。
+- 部署：`ocr_qf_api.dll` + `vcruntime140.dll` + `msvcp140.dll`（MSVC 运行时）与 `runtime/`、`engines/`（含 `engines/onnx/` + `onnxruntime.dll`）、`assets/`、`config.ini` 同目录。
 
 ---
 

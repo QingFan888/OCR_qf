@@ -63,7 +63,7 @@ void printHelp() {
         "  --clipboard-text      剪贴板中的文字（跳过 OCR）\n"
         "\n"
         "选项:\n"
-        "  --engine <tiny|paddle|ai>   OCR 引擎（默认读 config.ini）\n"
+        "  --engine <tiny|paddle|ai|onnx>   OCR 引擎（默认读 config.ini）\n"
         "  --backend <mymemory|onlineapi|localhttp|llamacpp>  翻译后端\n"
         "  --source-lang <code>        源语言（如 auto / en / zh-CN）\n"
         "  --target-lang <code>        目标语言（如 zh-CN / en）\n"
@@ -106,7 +106,7 @@ bool parseArgs(int argc, char** argv, Options& opt) {
             std::string v = needValue("--engine");
             if (v.empty()) return false;
             bool ok = false;
-            for (int k = 0; k < 3; ++k)
+            for (int k = 0; k < 4; ++k)
                 if (v == ocr_qf::kEngineNames[k]) { opt.engineIdx = k; ok = true; }
             if (!ok) { ocr_qf::cli::print("错误: 未知引擎 '" + v + "'\n"); return false; }
         }

@@ -65,6 +65,19 @@ launcher 用 `CreateProcessW` 转发，并通过 `STARTF_USESTDHANDLES` 把父�
 
 **选型建议**：脚本 / CI / 一次性任务 → CLI；跨机器、浏览器、多客户端 → HTTP；宿主应用内嵌集成 → DLL。
 
+### 1.1 四种 OCR 引擎对比
+
+| 引擎 | 实现方式 | 模型 | 冷启动（start） | OCR 识别 | 依赖 |
+|---|---|---|---|---|---|
+| `tiny` | Python 子进程（PaddleOCR 轻量模型） | `assets/models/PP-OCRv6_tiny` | 约 2–5s | ~150–250ms | `runtime/python/` + `engines/tiny_worker/` |
+| `paddle` | 外部 exe（PaddleOCR 高精度） | `engines/paddle/models` | 约 3–10s | ~150–250ms | `engines/paddle/PaddleOCR-json.exe` |
+| `ai` | 大模型（OpenAI 兼容 / Doubao / Kimi / Zhipu / Ollama） | 远端 LLM | 视网络 | 视网络 | 远端 API（`ai.*`） |
+| `onnx` | 原生 C++ ONNX Runtime（ORT C API 动态加载，无 Python 子进程） | `assets/models/PP-OCRv6_tiny`（det/rec.onnx） | 约 0.3s | ~150–250ms | `engines/onnx/runtime/onnxruntime.dll` + `opencv_world455.dll` |
+
+- **onnx 引擎定位**：与 tiny/paddle 使用**同一份模型**（PP-OCRv6_tiny），但完全用 C++ 在进程内推理，不依赖 Python 子进程——冷启动比 tiny/paddle 快约 20 倍（~0.3s vs ~6s），OCR 识别本身三家速度相近。
+- **GPU 可选**：onnx 引擎在 `onnxruntime_providers_cuda.dll` 存在时自动启用 CUDA 执行器，缺失时回退 CPU，保证功能可用。
+- **分段基准**：`ocr_qf_bench.exe`（`bench/bench_main.cpp`）直接调用引擎 `start / recognize / stop` 三段分别计时（CLI/HTTP/DLL 的门面每次进程都重载模型，无法分段），`--image <png> --runs N` 可指定图片与次数。
+
 ---
 
 ## 2. 三者共用的约定
@@ -121,7 +134,7 @@ CLI 退出码、DLL 返回值、HTTP `error_code` 使用同一套语义：
 
 ### 2.4 引擎与并发模型
 
-- OCR 引擎（tiny / paddle / ai）启动 2–10s，**非线程安全**：HTTP 与 DLL 均用 `std::mutex` 对 OCR 调用串行化；翻译 / 网络 I/O 并行。
+- OCR 引擎（tiny / paddle / ai / onnx）启动 0.3–10s（onnx 约 0.3s 冷启动，tiny 约 2–5s，paddle 约 3–10s），**非线程安全**：HTTP 与 DLL 均用 `std::mutex` 对 OCR 调用串行化；翻译 / 网络 I/O 并行。
 - **数据竞争防护**：HTTP 与 DLL 的每次调用取 `g_cfg` 本地副本修改参数，不触碰全局配置，并发调用互不污染。
 - **异常隔离**：HTTP 处理线程异常被 `try/catch` 捕获转 500 响应，服务进程存活（已验证）；DLL 通过错误码 + 互斥保护，但异常仍可能影响宿主。
 
@@ -167,7 +180,7 @@ ocr_qf_cli.exe [输入] [选项]
 
 | 参数 | 说明 | 默认 |
 |---|---|---|
-| `--engine <tiny\|paddle\|ai>` | OCR 引擎 | 读 `config.ini` |
+| `--engine <tiny\|paddle\|ai\|onnx>` | OCR 引擎（`onnx` = 原生 C++ ONNX Runtime，无 Python 子进程） | 读 `config.ini` |
 | `--backend <mymemory\|onlineapi\|localhttp\|llamacpp>` | 翻译后端 | 读 `config.ini` |
 | `--source-lang <code>` | 源语言（如 `auto` / `en` / `zh-CN`） | 读 `config.ini` |
 | `--target-lang <code>` | 目标语言 | 读 `config.ini` |
@@ -304,7 +317,7 @@ ocr_qf_http.exe [--port <n>] [--bind <ip>] [--config <path>]
 |---|---|---|---|
 | `image_base64` | `/ocr`、`/ocr_translate` | base64 编码的 PNG/BMP（**必填**） | — |
 | `text` | `/translate` | 待翻译文本（**必填**） | — |
-| `engine` | `/ocr`、`/ocr_translate` | `tiny` \| `paddle` \| `ai` | 读 `config.ini` |
+| `engine` | `/ocr`、`/ocr_translate` | `tiny` \| `paddle` \| `ai` \| `onnx`（`onnx` = 原生 C++ ONNX Runtime） | 读 `config.ini` |
 | `backend` | `/translate` | `mymemory` \| `onlineapi` \| `localhttp` \| `llamacpp` | 读 `config.ini` |
 | `source_lang` | 全部 | 源语言 | 读 `config.ini` |
 | `target_lang` | 全部 | 目标语言 | 读 `config.ini` |
@@ -558,13 +571,13 @@ CMake 目标：`add_library(ocr_qf_api SHARED ...)`，与 CLI/HTTP 同样只含 
 
 - 环境：MSVC 14.51.36231 + Ninja + cl.exe（Windows SDK 10.0.26100.0）；`cmake --build` 在 VS Insiders 2026 下有 MSBuild 问题，直接用 `ninja`。
 - **必须显式传 `/MD /EHsc`**（CMake 4.4 未自动加）：GUI 链接 EUI-NEO 静态库否则报 `__imp_*` 未解析；在 Git Bash 下需 `MSYS2_ARG_CONV_EXCL="*"` 防止 `/MD` 被当路径转换。
-- 目标：`OCR_qf`、`ocr_qf_cli`、`ocr_qf_http`、`ocr_qf_api`（SHARED）、`ocr_qf_dll_test`；CLI/HTTP/DLL 均只链接 `core + engines`（不链接 EUI-NEO），外加 `winhttp` / `ws2_32`。
+- 目标：`OCR_qf`、`ocr_qf_cli`、`ocr_qf_http`、`ocr_qf_api`（SHARED）、`ocr_qf_dll_test`、`ocr_qf_bench`；CLI/HTTP/DLL/bench 均只链接 `core + engines`（不链接 EUI-NEO），外加 `winhttp` / `ws2_32`，onnx 引擎额外链接 `engines/onnx/runtime/opencv_world455.lib`（运行期依赖 `opencv_world455.dll`）。
 - 常用构建命令（需先导出 MSVC/SDK 的 `PATH`/`INCLUDE`/`LIB`）：
 
 ```bash
 cd build
 MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
-ninja OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_dll_test
+ninja OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_dll_test ocr_qf_bench
 ```
 
 ### 6.2 部署目录（`build/`）
@@ -576,14 +589,17 @@ build/
 ├── ocr_qf_http.exe     任务2：HTTP 服务
 ├── ocr_qf_api.dll      任务3：DLL
 ├── ocr_qf_dll_test.exe 验证宿主（可选）
+├── ocr_qf_bench.exe    分段性能基准（可选，start/recognize/stop 三段计时）
 ├── config.ini          三者共用的配置
-├── runtime/python/     内置 Python（PaddleOCR 后端）
-├── engines/            OCR 引擎（paddle 等）
-└── assets/models/      模型与字体
+├── runtime/python/     内置 Python（tiny 引擎 PaddleOCR 后端）
+├── engines/            OCR 引擎（tiny_worker / paddle / onnx）
+├── onnxruntime.dll     Onnx 引擎动态库（+ opencv_world455.dll）
+└── assets/models/      模型与字体（含 PP-OCRv6_tiny 的 det/rec.onnx）
 ```
 
 - CLI / HTTP：`config.ini` 及上述运行时目录与 exe 同目录。
 - DLL：额外需 `vcruntime140.dll` + `msvcp140.dll`（MSVC 14.51 运行时），且全部运行时目录与 DLL 同目录。
+- Onnx 引擎：需 `engines/onnx/runtime/onnxruntime.dll` + `opencv_world455.dll`（或按 `onnx_runtime` 配置项指向）；`paths.onnx_model_dir` 需含 `det/det.onnx` 与 `rec/rec.onnx`。
 
 ### 6.3 已知注意事项
 
