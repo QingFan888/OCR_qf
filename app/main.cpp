@@ -155,6 +155,48 @@ bool readTrayOnClose() {
     return true;  // 未找到该键或文件不存在 → 默认开启
 }
 
+// ── 单实例：用命名互斥体保证 OCR_qf.exe 全局唯一。
+//    dslAppConfig() 在窗口/托盘初始化前被 SDK 调用，是最早的可控注入点。
+//    若互斥体已存在（已有实例在运行），激活已有实例的窗口并退出本进程，
+//    避免重复启动出第二个窗口。互斥体句柄为静态，随进程结束自动释放。
+static HANDLE g_instanceMutex = nullptr;
+
+// EnumWindows 回调：按窗口标题前缀 "OCR QF" 匹配已有实例的窗口。
+// WNDENUMPROC 要求 __stdcall 调用约定与 BOOL 返回。
+static BOOL CALLBACK ensureSingleInstanceEnum(HWND h, LPARAM lp) {
+    HWND* out = reinterpret_cast<HWND*>(lp);
+    wchar_t buf[256];
+    if (GetWindowTextW(h, buf, 256)) {
+        if (wcsncmp(buf, L"OCR QF", 6) == 0) {
+            *out = h;
+            return FALSE;  // 停止枚举
+        }
+    }
+    return TRUE;
+}
+
+bool ensureSingleInstance() {
+    static bool checked = false;
+    if (checked) return false;  // 已检测过：首次是新实例，后续调用放行
+    checked = true;
+
+    g_instanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\OCR_QF_SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // 已有实例在运行：激活它的窗口（窗口标题可能带 " - N FPS" 后缀，
+        // 故用 EnumWindows 前缀匹配 "OCR QF"），然后退出本进程（调用方执行 ExitProcess）。
+        static HWND found = nullptr;
+        found = nullptr;
+        EnumWindows(&ensureSingleInstanceEnum, reinterpret_cast<LPARAM>(&found));
+        if (found) {
+            ShowWindow(found, SW_RESTORE);
+            SetForegroundWindow(found);
+        }
+        return true;  // 已有实例
+    }
+    // 新实例：保留互斥体句柄，正常继续启动。
+    return false;
+}
+
 // ── 引擎可用性检测 ──
 // 只有运行时文件真正存在的引擎才在 UI 中列出，避免主 zip（仅自带 onnx）
 // 却显示未下载的 tiny/paddle 选项。
@@ -889,6 +931,11 @@ void runFlow(AppState& st, int source) {
 } // namespace
 
 const DslAppConfig& dslAppConfig() {
+    // 单实例：若已有 OCR_qf.exe 在运行，激活其窗口并退出本进程（不启动第二个窗口）。
+    if (ensureSingleInstance()) {
+        ExitProcess(0);
+    }
+
     static DslAppConfig cfg;
     cfg.title("OCR QF");
     // 布局优化：窗口高度由 640 降至 560。

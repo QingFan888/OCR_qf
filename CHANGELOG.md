@@ -54,6 +54,15 @@ SDK 内置托盘的菜单文本（"Show"/"Exit"）与双击行为都硬编码在
 - 图标加载 `assets/icon.png`（相对 exe 目录解析），失败回退系统默认图标，保证托盘始终可见。
 - 验证：构建通过且无 LNK2005（`platform.obj` 的 C++ wrapper 与自写 C 桥接分属不同对象，无符号冲突）；exe 中含中文菜单字符串「显示」/「退出」，SDK 内置英文 `Show`/`Exit` 字符串已不在 exe 中，确认自写托盘接管。
 
+### 单实例（禁止重复启动）
+
+修复「再次启动 OCR_qf.exe 会开出第二个窗口」的问题，保证全局唯一实例：
+
+- 在 `dslAppConfig()`（SDK 在窗口/托盘初始化前调用，是最早可控注入点）中用 Win32 **命名互斥体** `Local\OCR_QF_SingleInstance` 检测是否已有实例在运行。
+- 若已有实例：用 `EnumWindows` 按窗口标题前缀 `OCR QF` 找到其窗口（窗口标题可能带 ` - N FPS` 后缀，故前缀匹配），`ShowWindow(SW_RESTORE)` + `SetForegroundWindow` 激活后，新进程 `ExitProcess(0)` 退出，不产生第二个窗口。
+- 新实例保留互斥体句柄（随进程结束自动释放），正常启动。
+- 实测：第 1 实例驻留；第 2 实例启动后立即退出（exit=0），进程数始终为 1。
+
 ### 发布包
 
 Release v1.0.1 含 **3 个附件**（覆盖全部四引擎开箱运行）：
