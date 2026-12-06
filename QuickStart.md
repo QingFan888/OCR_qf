@@ -1,8 +1,10 @@
-# OCR_qf v1.0.1 — 快速上手
+# OCR_qf v1.0.2 — 快速上手
 
 OCR_qf 是一个基于 C++17 的 **OCR + 翻译** 工具，核心思想是 **"一套核心逻辑，四种部署形态"**：
 `OCR_qf.exe`（GUI）/ `ocr_qf_cli.exe`（命令行）/ `ocr_qf_http.exe`（HTTP 服务）/ `ocr_qf_api.dll`（动态库）。
 内置四种 OCR 引擎：`tiny` / `paddle` / `ai` / `onnx`。
+
+v1.0.2 起 GUI 新增：**关闭时最小化到系统托盘**（点「X」缩进托盘，右键「退出」才真正退出；`config.ini` 的 `ui.tray_on_close` 控制）与**单实例**（重复启动不会开出第二个窗口，只激活已有窗口）。
 
 ## 目录布局（扁平）
 

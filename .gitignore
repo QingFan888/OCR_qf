@@ -5,6 +5,9 @@
 build/
 out/
 
+# 发布包（Release 附件，不入仓库；随 GitHub Release 发布）
+release/
+
 # Python 缓存
 __pycache__/
 *.pyc

@@ -2,6 +2,54 @@
 
 本项目遵循 [语义化版本](https://semver.org/)：`MAJOR.MINOR.PATCH`。
 
+## [v1.0.2] - 2026-12-06
+
+自写 Win32 系统托盘（中文菜单、左键恢复）、单实例互斥体，并修复悬停 ⓘ 提示的三个缺陷（图标缺圆点、悬停不生效、tooltip 被遮挡）。
+
+### 新增
+
+- **系统托盘（关闭时最小化到托盘）**：点窗口「X」不再直接退出，而是缩进系统托盘（通知区域）；仅托盘右键「退出」才真正退出。
+  - 新增配置项 `ui.tray_on_close`（默认开启），设置页「界面」卡新增「关闭时最小化到系统托盘」复选框。
+  - `dslAppConfig()` 启动时读取该开关决定是否启用托盘；关闭则点「X」直接退出（无托盘）。
+  - 托盘图标复用窗口图标 `assets/icon.png`。
+  - 开关在下次启动时生效（SDK 在窗口/托盘初始化前读取）。
+
+#### 自写 Win32 托盘（替换 SDK 内置托盘）
+
+SDK 内置托盘的菜单文本（"Show"/"Exit"）与双击行为都硬编码在预编译库 `eui_neo.lib` 里，无法直接修改（双击无响应、菜单为英文）。新增 `app/tray.cpp`，自写 Win32 `NOTIFYICON` 托盘，并在 **C 桥接层**（`eui_tray_*`）shadow 掉 `eui_neo.lib` 的内置实现——`app_main.cpp` 的「点 X → 缩进托盘」「收到 show → 恢复窗口」逻辑完全不动，只是底层实现换成自写版本。
+
+- **右键菜单中文化**：`显示` / `退出`（替代内置英文 `Show` / `Exit`）。
+- **左键单击托盘图标恢复窗口**：处理 `WM_LBUTTONUP`（双击同样触发）。
+- **关键修复**：`Shell_NotifyIcon` 未设置 `NIF_MESSAGE` 时鼠标事件不会投递到窗口过程（导致右键菜单与单击/双击全部失效）。改用规范的 `NIF_MESSAGE` + `uCallbackMessage` 回调模式后，鼠标事件正常到达。
+- 图标加载 `assets/icon.png`（相对 exe 目录解析），失败回退系统默认图标，保证托盘始终可见。
+- 验证：构建通过且无 LNK2005（`platform.obj` 的 C++ wrapper 与自写 C 桥接分属不同对象，无符号冲突）；exe 中含中文菜单字符串「显示」/「退出」，SDK 内置英文 `Show`/`Exit` 字符串已不在 exe 中，确认自写托盘接管。
+
+- **单实例（禁止重复启动）**：修复「再次启动 OCR_qf.exe 会开出第二个窗口」的问题，保证全局唯一实例：
+  - 在 `dslAppConfig()`（SDK 在窗口/托盘初始化前调用，是最早可控注入点）中用 Win32 **命名互斥体** `Local\OCR_QF_SingleInstance` 检测是否已有实例在运行。
+  - 若已有实例：用 `EnumWindows` 按窗口标题前缀 `OCR QF` 找到其窗口（窗口标题可能带 ` - N FPS` 后缀，故前缀匹配），`ShowWindow(SW_RESTORE)` + `SetForegroundWindow` 激活后，新进程 `ExitProcess(0)` 退出，不产生第二个窗口。
+  - 新实例保留互斥体句柄（随进程结束自动释放），正常启动。
+  - 实测：第 1 实例驻留；第 2 实例启动后立即退出（exit=0），进程数始终为 1。
+
+### 修复
+
+- **悬停 ⓘ 提示修复（`app/main.cpp` 的 `addInfo`）**：
+  1. **图标缺圆点**：ⓘ 原先只画圆环（`border`），看起来是空 O。新增 `id+".info.dot"` 实心圆（3.2px，圆环内下方），构成标准 ⓘ（圆环+圆点）；圆环尺寸 14px → 16px。
+  2. **悬停不生效**：ⓘ 圆环原先只有透明填充 + `interactive(true)`，无状态色 → `hasStateColors` 为 false → SDK `hoverBlend` 恒为 0 → `hoverOpacityFrom` 驱动的 tooltip 永不显示。圆环改用 `.states(idle/hover/pressed)`（正常透明 / 悬停淡色 / 按下更浓），`hasStateColors` 置位后 `hoverBlend` 正常动画，悬停淡入、移出淡出。
+  3. **tooltip 层级被遮挡**：各行 tooltip 若同 zIndex，`stable_sort` 保持文档序，行 N 的 tooltip 会被下一行文字盖住。改为递减计数器（首个 2000，逐个 -1）：文档序越靠前的行 zIndex 越高，行 N 的 tooltip 永远画在后续行之后；`subtreeMaxZIndex` 沿非 stackingContext 父链传播到 scroll 的 `.content` 层，tooltip 可盖过后续卡片。SDK 无布局坐标查询 API，故不采用顶层 overlay + 绝对定位（需硬编码 Y，脆弱）。
+  - 覆盖项：源语言、目标语言、识别后自动复制、执行翻译、关闭时最小化到系统托盘、onnxruntime.dll 路径、监听端口、绑定地址（共 8 处）。
+
+### 发布包
+
+Release v1.0.2 含 **3 个附件**（覆盖全部四引擎开箱运行）：
+
+- `OCR_qf-v1.0.2-win64.zip`（39MB，扁平布局）：6 产物（`OCR_qf.exe` / `ocr_qf_cli.exe` / `ocr_qf_http.exe` / `ocr_qf_api.dll` + `ocr_qf_api.lib` / `ocr_qf_bench.exe`）+ onnx 运行时 dll（`onnxruntime.dll` / `onnxruntime_providers_shared.dll`）+ `opencv_world455.dll` + VC 运行时（`vcruntime140.dll` / `msvcp140.dll`）+ onnx 默认模型（`assets/models/PP-OCRv6_tiny/`）+ 字体与图标（`assets/icon.png` / 2 个字体，GUI 字体与托盘图标依赖）+ `config.ini` + `QuickStart.md` + `CHANGELOG.md` + `README.md` + `LICENSE`。覆盖 **onnx** 与 **ai** 引擎开箱运行（ai 依赖外部 LLM 服务）。
+- `OCR_qf-v1.0.2-paddle-runtime-win64.zip`（132MB）：`engines/paddle/`（`PaddleOCR-json.exe` + dll + 10 语言模型权重）。覆盖 **paddle** 引擎开箱运行。
+- `OCR_qf-v1.0.2-tiny-runtime-win64.zip`（255MB）：`runtime/python`（CPU PaddlePaddle 轻量运行时）+ `engines/tiny_worker`（worker.py）。覆盖 **tiny** 引擎开箱运行（config.ini 默认引擎）。
+
+> 部署：主 zip 解压到运行目录后，按需解压对应引擎的运行时 zip 到同一目录（`engines/`、`runtime/` 子目录）。三附件均为 git 忽略的运行时大文件（仓库瘦身时移除，随 Release 发布，不入仓库）。
+
+---
+
 ## [v1.0.1] - 2026-12-06
 
 修复 GUI 版 onnx 引擎缺失，并新增四形态统一使用指南。
@@ -39,51 +87,7 @@
 
 - **识别结果卡片「复制翻译」/「复制OCR内容」按钮**：由上下堆叠（垂直）改为水平并排（`row`），节省垂直空间，两个按钮各占约半宽（`(inW-8)/2`）。
 
-### UI 微调（悬停 ⓘ 提示）
-
-- **按钮/输入框说明改为悬停 ⓘ 提示**：原先功能说明直接写在标签后的括号里（如「源语言（auto 表示自动检测）」），现标签只留短词，说明改为鼠标悬停 ⓘ 后淡入的浮层提示（可换行、尺寸随内容自适应），界面更干净。
-  - 实现：ⓘ 由圆环（`rect`，`.states(normal, hover, pressed)` 设置状态色）+ 下方实心圆点构成标准 ⓘ 图标；提示浮层为 `ignoreLayout` 浮层（不占布局空间、出现时不挤动内容），由 SDK 的 `hoverOpacityFrom(ⓘid)` 驱动显隐（悬停淡入、移出淡出）。每个字段包一层 `column` 以锚定浮层位置。
-  - **悬停生效的关键**：ⓘ 必须用 `.states()` 设置状态色（而非仅 `interactive`）。SDK 的 `hoverBlend` 仅在 `hasStateColors == true`（`.states()` 置位）且 `interactive && !disabled` 时才会从 0 动画到 1；无状态色时 `hoverBlend` 恒为 0，`hoverOpacityFrom` 驱动的 tooltip 永不显示。
-  - **tooltip 层级修复**：各行 tooltip 若同 zIndex，`stable_sort` 保持文档序，行 N 的 tooltip 会被下一行文字盖住。改为递减计数器（首个 2000，逐个 -1）：文档序越靠前的行 zIndex 越高，行 N 的 tooltip 永远画在后续行之后；`subtreeMaxZIndex` 沿非 stackingContext 父链传播到 scroll 的 `.content` 层，tooltip 可盖过后续卡片。SDK 无布局坐标查询 API，故不采用顶层 overlay + 绝对定位（需硬编码 Y，脆弱）。
-  - 覆盖项：源语言、目标语言、识别后自动复制、执行翻译、关闭时最小化到系统托盘、onnxruntime.dll 路径、监听端口、绑定地址（共 8 处）。
-
-### 系统托盘（关闭时最小化到托盘）
-
-点窗口「X」不再直接退出，而是缩进系统托盘（通知区域）；仅托盘右键「退出」才真正退出。
-
-- 新增配置项 `ui.tray_on_close`（默认开启），设置页「界面」卡新增「关闭时最小化到系统托盘」复选框。
-- `dslAppConfig()` 启动时读取该开关决定是否启用托盘；关闭则点「X」直接退出（无托盘）。
-- 托盘图标复用窗口图标 `assets/icon.png`。
-- 开关在下次启动时生效（SDK 在窗口/托盘初始化前读取）。
-
-#### 自写 Win32 托盘（替换 SDK 内置托盘）
-
-SDK 内置托盘的菜单文本（"Show"/"Exit"）与双击行为都硬编码在预编译库 `eui_neo.lib` 里，无法直接修改（双击无响应、菜单为英文）。新增 `app/tray.cpp`，自写 Win32 `NOTIFYICON` 托盘，并在 **C 桥接层**（`eui_tray_*`）shadow 掉 `eui_neo.lib` 的内置实现——`app_main.cpp` 的「点 X → 缩进托盘」「收到 show → 恢复窗口」逻辑完全不动，只是底层实现换成自写版本。
-
-- **右键菜单中文化**：`显示` / `退出`（替代内置英文 `Show` / `Exit`）。
-- **左键单击托盘图标恢复窗口**：处理 `WM_LBUTTONUP`（双击同样触发）。
-- **关键修复**：`Shell_NotifyIcon` 未设置 `NIF_MESSAGE` 时鼠标事件不会投递到窗口过程（导致右键菜单与单击/双击全部失效）。改用规范的 `NIF_MESSAGE` + `uCallbackMessage` 回调模式后，鼠标事件正常到达。
-- 图标加载 `assets/icon.png`（相对 exe 目录解析），失败回退系统默认图标，保证托盘始终可见。
-- 验证：构建通过且无 LNK2005（`platform.obj` 的 C++ wrapper 与自写 C 桥接分属不同对象，无符号冲突）；exe 中含中文菜单字符串「显示」/「退出」，SDK 内置英文 `Show`/`Exit` 字符串已不在 exe 中，确认自写托盘接管。
-
-### 单实例（禁止重复启动）
-
-修复「再次启动 OCR_qf.exe 会开出第二个窗口」的问题，保证全局唯一实例：
-
-- 在 `dslAppConfig()`（SDK 在窗口/托盘初始化前调用，是最早可控注入点）中用 Win32 **命名互斥体** `Local\OCR_QF_SingleInstance` 检测是否已有实例在运行。
-- 若已有实例：用 `EnumWindows` 按窗口标题前缀 `OCR QF` 找到其窗口（窗口标题可能带 ` - N FPS` 后缀，故前缀匹配），`ShowWindow(SW_RESTORE)` + `SetForegroundWindow` 激活后，新进程 `ExitProcess(0)` 退出，不产生第二个窗口。
-- 新实例保留互斥体句柄（随进程结束自动释放），正常启动。
-- 实测：第 1 实例驻留；第 2 实例启动后立即退出（exit=0），进程数始终为 1。
-
-### 发布包
-
-Release v1.0.1 含 **3 个附件**（覆盖全部四引擎开箱运行）：
-
-- `OCR_qf-v1.0.1-win64.zip`（58MB，扁平布局）：5 产物 + onnx 运行时 dll + onnx 默认模型 + config.ini + QuickStart.md。覆盖 **onnx** 与 **ai** 引擎开箱运行（ai 依赖外部 LLM 服务）。
-- `OCR_qf-v1.0.1-paddle-runtime-win64.zip`（132MB）：`engines/paddle/`（PaddleOCR-json.exe + 15 dll + 10 语言模型权重）。覆盖 **paddle** 引擎开箱运行。
-- `OCR_qf-v1.0.1-tiny-runtime-win64.zip`（229MB）：`runtime/python`（CPU PaddlePaddle 轻量运行时）+ `engines/tiny_worker`（worker.py）。覆盖 **tiny** 引擎开箱运行（config.ini 默认引擎）。
-
-> 部署：主 zip 解压到运行目录后，按需解压对应引擎的运行时 zip 到同一目录（`engines/`、`runtime/` 子目录）。三附件均为 git 忽略的运行时大文件（仓库瘦身时移除，随 Release 发布，不入仓库）。
+> 注：v1.0.1 tag 之后、v1.0.2 之前还落地的改动（悬停 ⓘ 提示、系统托盘、单实例）已归入上方 [v1.0.2] 小节。
 
 ---
 
