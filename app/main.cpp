@@ -197,20 +197,37 @@ bool ensureSingleInstance() {
     return false;
 }
 
+// ── 引擎路径解析：cfg 里引擎路径字段存的是原始（相对）值，真正需要绝对路径时
+//    （可用性检测、启动引擎）在这里统一按 exe 目录解析一次，返回可用的副本。
+//    这样 UI 显示 / saveConfig 回写都保留原始相对值，config.ini 永不被绝对路径污染。
+ocr_qf::AppConfig resolvedEnginePaths(const ocr_qf::AppConfig& cfg) {
+    const std::string base = exeDir();
+    ocr_qf::AppConfig r = cfg;
+    r.tiny_worker    = resolvePath(base, r.tiny_worker);
+    r.tiny_model_dir = resolvePath(base, r.tiny_model_dir);
+    r.paddle_exe     = resolvePath(base, r.paddle_exe);
+    r.paddle_model_dir = resolvePath(base, r.paddle_model_dir);
+    r.onnx_model_dir = resolvePath(base, r.onnx_model_dir);
+    r.onnx_runtime   = resolvePath(base, r.onnx_runtime);
+    return r;
+}
+
 // ── 引擎可用性检测 ──
 // 只有运行时文件真正存在的引擎才在 UI 中列出，避免主 zip（仅自带 onnx）
 // 却显示未下载的 tiny/paddle 选项。
+// cfg 里引擎路径是原始（相对）值，检测前先 resolve 成绝对路径。
 // 判定规则：
 //   · tiny   → tiny_worker 脚本存在（worker.py）
 //   · paddle → PaddleOCR-json.exe 存在
 //   · ai     → 已配置 AI API URL（AI 识别引擎依赖外部 API，无本地运行时文件）
 //   · onnx   → onnx 模型目录存在（含 det/rec 模型）
 bool engineAvailable(const ocr_qf::AppConfig& cfg, ocr_qf::EngineType t) {
+    const ocr_qf::AppConfig r = resolvedEnginePaths(cfg);
     switch (t) {
-        case ocr_qf::EngineType::Tiny:   return exists(cfg.tiny_worker);
-        case ocr_qf::EngineType::Paddle: return exists(cfg.paddle_exe);
-        case ocr_qf::EngineType::AI:     return !cfg.ai_api_url.empty();
-        case ocr_qf::EngineType::Onnx:   return exists(cfg.onnx_model_dir);
+        case ocr_qf::EngineType::Tiny:   return exists(r.tiny_worker);
+        case ocr_qf::EngineType::Paddle: return exists(r.paddle_exe);
+        case ocr_qf::EngineType::AI:     return !r.ai_api_url.empty();
+        case ocr_qf::EngineType::Onnx:   return exists(r.onnx_model_dir);
     }
     return false;
 }
@@ -277,15 +294,15 @@ void loadConfig(AppState& st) {
         ? bundledPython
         : "E:/Functional/ppocr_venv/Scripts/python.exe";
 
+    // 引擎路径字段（tiny_worker / tiny_model_dir / paddle_exe / paddle_model_dir /
+    // onnx_model_dir / onnx_runtime）保持 config.ini 里的**原始（相对）值**存入 cfg：
+    //   · UI 设置框直接显示原始值（直观、可移植）；
+    //   · saveConfig 回写原始值，不污染出厂的相对路径，整个目录搬到别处仍能跑。
+    // 真正需要绝对路径时（可用性检测、启动引擎）由 resolvedEnginePaths() 临时解析。
+    // venv_python 本质是机器相关的绝对路径（内置运行时或外部 venv），保留解析。
     cfg.venv_python = resolvePath(base, cfg.venv_python);
-    cfg.tiny_worker = resolvePath(base, cfg.tiny_worker);
-    cfg.tiny_model_dir = resolvePath(base, cfg.tiny_model_dir);
-    cfg.paddle_exe = resolvePath(base, cfg.paddle_exe);
-    cfg.paddle_model_dir = resolvePath(base, cfg.paddle_model_dir);
     // onnx 路径缺失（config.ini 未配置）时给默认值，保证 onnx 引擎开箱可用
     if (cfg.onnx_model_dir.empty()) cfg.onnx_model_dir = "assets/models/PP-OCRv6_tiny";
-    cfg.onnx_model_dir = resolvePath(base, cfg.onnx_model_dir);
-    cfg.onnx_runtime = resolvePath(base, cfg.onnx_runtime);
 
     // 配置里的引擎若运行时不存在（如主 zip 仅自带 onnx 却配了 Tiny），
     // 吸附到第一个可用引擎，保证「UI 隐藏不可用引擎」与实际运行引擎一致，
@@ -768,15 +785,18 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
 
         if (!img.empty()) {
             // ── 常驻引擎：复用同一 worker 进程，省掉每次的模型加载与进程等待 ──
+            // cfg 里引擎路径是原始（相对）值；引擎 start 需要绝对路径，
+            // 在这里解析成副本 rcfg 交给引擎，cfg（供 UI/save）保持原始值。
+            const ocr_qf::AppConfig rcfg = resolvedEnginePaths(cfg);
             const int idx = static_cast<int>(cfg.engine);
             std::string modelPath;
             switch (cfg.engine) {
-                case ocr_qf::EngineType::Tiny:   modelPath = cfg.tiny_model_dir; break;
-                case ocr_qf::EngineType::Paddle: modelPath = cfg.paddle_model_dir; break;
-                case ocr_qf::EngineType::Onnx:   modelPath = cfg.onnx_model_dir; break;
-                default:                          modelPath = cfg.paddle_model_dir; break;  // AI 无 OCR 模型
+                case ocr_qf::EngineType::Tiny:   modelPath = rcfg.tiny_model_dir; break;
+                case ocr_qf::EngineType::Paddle: modelPath = rcfg.paddle_model_dir; break;
+                case ocr_qf::EngineType::Onnx:   modelPath = rcfg.onnx_model_dir; break;
+                default:                          modelPath = rcfg.paddle_model_dir; break;  // AI 无 OCR 模型
             }
-            const std::string pythonPath = cfg.venv_python;
+            const std::string pythonPath = rcfg.venv_python;
             const bool sameEngine = (g_engine != nullptr) && (g_engineIdx == idx)
                                     && (g_engineModel == modelPath) && (g_enginePython == pythonPath);
 
@@ -789,9 +809,9 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                     engineStopMs += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - tStop0).count();
                 }
-                g_engine = ocr_qf::createOcrEngine(cfg);
+                g_engine = ocr_qf::createOcrEngine(rcfg);
                 const auto tStart = std::chrono::steady_clock::now();
-                if (!g_engine->start(cfg)) {
+                if (!g_engine->start(rcfg)) {
                     status = "错误：OCR 引擎启动失败 (" + g_engine->name() + ")";
                     g_engine.reset();
                     g_engineIdx = -1;

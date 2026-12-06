@@ -38,6 +38,13 @@ SDK 内置托盘的菜单文本（"Show"/"Exit"）与双击行为都硬编码在
   3. **tooltip 层级被遮挡**：各行 tooltip 若同 zIndex，`stable_sort` 保持文档序，行 N 的 tooltip 会被下一行文字盖住。改为递减计数器（首个 2000，逐个 -1）：文档序越靠前的行 zIndex 越高，行 N 的 tooltip 永远画在后续行之后；`subtreeMaxZIndex` 沿非 stackingContext 父链传播到 scroll 的 `.content` 层，tooltip 可盖过后续卡片。SDK 无布局坐标查询 API，故不采用顶层 overlay + 绝对定位（需硬编码 Y，脆弱）。
   - 覆盖项：源语言、目标语言、识别后自动复制、执行翻译、关闭时最小化到系统托盘、onnxruntime.dll 路径、监听端口、绑定地址（共 8 处）。
 
+- **引擎路径不再污染 config.ini（`app/main.cpp` / `config/app_config.cpp`）**：
+  - 原先 `loadConfig` 把 6 个引擎路径（`tiny_worker` / `tiny_model_dir` / `paddle_exe` / `paddle_model_dir` / `onnx_model_dir` / `onnx_runtime`）解析成绝对路径存进 `cfg`，设置框显示绝对值，且 `saveConfig` 改任意一项都会把绝对路径写回 config.ini，破坏出厂相对值、导致目录搬迁后找不到模型。
+  - 修复：`cfg` 保留**原始相对值**；新增 `resolvedEnginePaths()` 在真正需要绝对路径处（`engineAvailable` 检测、`doWork` 启动引擎）临时解析。UI 显示与 `saveConfig` 回写都用原始值，config.ini 永不被绝对路径污染，可移植。
+  - `venv_python` 例外：本质是机器相关的绝对路径（内置运行时或外部 venv），保留解析。CLI/HTTP/DLL（`core/session.cpp`）只解析内存副本、不调 `saveConfig`，不受影响。
+  - 已恢复被污染的 release `config.ini`，重构建 `OCR_qf.exe` 并重打包主 zip。
+  - 详见 `docs/decisions-engine-path.md`。
+
 ### 发布包
 
 Release v1.0.2 含 **3 个附件**（覆盖全部四引擎开箱运行）：
