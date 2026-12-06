@@ -35,6 +35,18 @@
 - **设置页「翻译参数」卡**：只列「当前翻译后端」相关字段（mymemory → 仅邮箱；onlineapi → URL+Key；localhttp → URL+模型名；llamacpp → exe+模型）。
 - 新增 `engineAvailable()` 引擎可用性检测（按运行时文件存在性判断），驱动上述条件构建。
 
+### UI 微调（识别结果按钮）
+
+- **识别结果卡片「复制翻译」/「复制OCR内容」按钮**：由上下堆叠（垂直）改为水平并排（`row`），节省垂直空间，两个按钮各占约半宽（`(inW-8)/2`）。
+
+### UI 微调（悬停 ⓘ 提示）
+
+- **按钮/输入框说明改为悬停 ⓘ 提示**：原先功能说明直接写在标签后的括号里（如「源语言（auto 表示自动检测）」），现标签只留短词，说明改为鼠标悬停 ⓘ 后淡入的浮层提示（可换行、尺寸随内容自适应），界面更干净。
+  - 实现：ⓘ 由圆环（`rect`，`.states(normal, hover, pressed)` 设置状态色）+ 下方实心圆点构成标准 ⓘ 图标；提示浮层为 `ignoreLayout` 浮层（不占布局空间、出现时不挤动内容），由 SDK 的 `hoverOpacityFrom(ⓘid)` 驱动显隐（悬停淡入、移出淡出）。每个字段包一层 `column` 以锚定浮层位置。
+  - **悬停生效的关键**：ⓘ 必须用 `.states()` 设置状态色（而非仅 `interactive`）。SDK 的 `hoverBlend` 仅在 `hasStateColors == true`（`.states()` 置位）且 `interactive && !disabled` 时才会从 0 动画到 1；无状态色时 `hoverBlend` 恒为 0，`hoverOpacityFrom` 驱动的 tooltip 永不显示。
+  - **tooltip 层级修复**：各行 tooltip 若同 zIndex，`stable_sort` 保持文档序，行 N 的 tooltip 会被下一行文字盖住。改为递减计数器（首个 2000，逐个 -1）：文档序越靠前的行 zIndex 越高，行 N 的 tooltip 永远画在后续行之后；`subtreeMaxZIndex` 沿非 stackingContext 父链传播到 scroll 的 `.content` 层，tooltip 可盖过后续卡片。SDK 无布局坐标查询 API，故不采用顶层 overlay + 绝对定位（需硬编码 Y，脆弱）。
+  - 覆盖项：源语言、目标语言、识别后自动复制、执行翻译、关闭时最小化到系统托盘、onnxruntime.dll 路径、监听端口、绑定地址（共 8 处）。
+
 ### 系统托盘（关闭时最小化到托盘）
 
 点窗口「X」不再直接退出，而是缩进系统托盘（通知区域）；仅托盘右键「退出」才真正退出。

@@ -1111,7 +1111,67 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                            .width(core::SizeValue::fill()).wrap(true)
                            .color(components::theme::withOpacity(th.text, 0.62f)).build();
                     };
-                    auto addInput = [&](const char* id, const char* label, std::string& field) {
+                    // ── ⓘ + 悬停提示 ──
+                    // ⓘ = 圆环(O) + 下方实心圆点，构成标准 ⓘ 图标。
+                    // 圆环 rect 是悬停源：必须设置 state colors（正常透明 / 悬停淡色），
+                    // 否则 hasStateColors 为 false，Runtime 不会驱动 hoverBlend，tooltip 永不显隐。
+                    // tooltip 是 ignoreLayout 浮层，由 hoverOpacityFrom(ⓘid) 控制显隐：悬停 ⓘ 时淡入、移出淡出。
+                    // 二者都作为「字段列」的浮层子节点，位置相对该列原点，不占用布局空间。
+                    // 层级：tooltip 的 zIndex 用递减计数器（文档序越靠前的行越高）。
+                    // 原因：若各行 tooltip 同 zIndex，stable_sort 保持文档序，行 N 的 tooltip
+                    // 仍画在行 N+1 之前 → 被下一行文字盖住。递减后行 N 的 tooltip 永远画在
+                    // 后续行之后，且 subtreeMaxZIndex 传播到 scroll .content 层，可盖过后续卡片。
+                    int tipZ = 2000;
+                    auto addInfo = [&](const char* id, const char* tip, float rowH, float tipTopY) {
+                        const float infoSize = 16.0f;
+                        const float ringX = inW - infoSize - 2.0f;
+                        const float ringY = (rowH - infoSize) * 0.5f;
+                        const core::Color idleFill = components::theme::color(0.0f, 0.0f, 0.0f, 0.0f);
+                        const core::Color hoverFill = components::theme::withAlpha(thAccent, 0.16f);
+                        const core::Color pressedFill = components::theme::withAlpha(thAccent, 0.28f);
+                        // 圆环（O）：透明填充 + 强调色描边；悬停时淡色填充（驱动 hoverBlend）
+                        ui2.rect(std::string(id) + ".info")
+                            .ignoreLayout(true)
+                            .x(ringX).y(ringY)
+                            .size(infoSize, infoSize).radius(infoSize * 0.5f)
+                            .states(idleFill, hoverFill, pressedFill)
+                            .border(1.2f, thAccent)
+                            .build();
+                        // 圆点（i 的下半）：实心小圆，叠在圆环内下方
+                        const float dot = 3.2f;
+                        ui2.rect(std::string(id) + ".info.dot")
+                            .ignoreLayout(true)
+                            .x(ringX + (infoSize - dot) * 0.5f).y(ringY + infoSize - dot - 3.5f)
+                            .size(dot, dot).radius(dot * 0.5f)
+                            .color(thAccent)
+                            .build();
+                        auto tipBg = th.dark
+                            ? core::mixColor(th.surface, components::theme::color(0.0f, 0.0f, 0.0f), 0.18f)
+                            : components::theme::color(1.0f, 1.0f, 1.0f, 0.96f);
+                        ui2.stack(std::string(id) + ".tip")
+                            .ignoreLayout(true)
+                            .x(0.0f).y(tipTopY)
+                            .width(core::SizeValue::fill()).padding(6.0f)
+                            .zIndex(--tipZ)
+                            .hoverOpacityFrom(std::string(id) + ".info")
+                            .content([&] {
+                                ui2.rect(std::string(id) + ".tip.bg")
+                                    .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+                                    .color(tipBg).radius(6.0f)
+                                    .border(1.0f, components::theme::withOpacity(th.border, 0.76f))
+                                    .shadow(12.0f, 4.0f, components::theme::color(0.0f, 0.0f, 0.0f, 0.16f))
+                                    .build();
+                                ui2.text(std::string(id) + ".tip.text")
+                                    .text(tip).fontSize(font(11.0f))
+                                    .width(core::SizeValue::fill()).wrap(true)
+                                    .color(components::theme::withOpacity(th.text, 0.92f))
+                                    .horizontalAlign(core::HorizontalAlign::Left)
+                                    .build();
+                            })
+                            .build();
+                    };
+                    // 标签 + 输入框，写入当前作用域（由调用处决定父容器）
+                    auto buildInputPair = [&](const char* id, const char* label, std::string& field) {
                         ui2.text(std::string(id) + ".label")
                             .text(label).fontSize(font(12.0f))
                             .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
@@ -1126,6 +1186,33 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
                         });
                         in.build();
+                    };
+                    auto addInput = [&](const char* id, const char* label, std::string& field, const char* tip = "") {
+                        if (tip && tip[0]) {
+                            // 带说明：包一层列，ⓘ/tooltip 作为该列的浮层子节点
+                            ui2.column(std::string(id) + ".wrap").width(inW).gap(8.0f)
+                                .content([&] {
+                                    buildInputPair(id, label, field);
+                                    addInfo(id, tip, 16.0f, 16.0f);
+                                })
+                                .build();
+                        } else {
+                            buildInputPair(id, label, field);
+                        }
+                    };
+                    // 复选框 + 悬停提示：包一层列，ⓘ/tooltip 作为该列的浮层子节点
+                    auto addCheckboxWithTip = [&](const char* id, const char* label, bool checked,
+                                                  std::function<void(bool)> onChange, const char* tip) {
+                        ui2.column(std::string(id) + ".wrap").width(inW).gap(8.0f)
+                            .content([&] {
+                                auto chk = components::checkbox(ui2, id);
+                                chk.text(label).checked(checked)
+                                    .size(inW, 32.0f).fontSize(font(13.0f)).theme(th);
+                                chk.onChange(onChange);
+                                chk.build();
+                                addInfo(id, tip, 32.0f, 32.0f);
+                            })
+                            .build();
                     };
 
                     if (rs.currentTab == 0) {
@@ -1188,8 +1275,10 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             });
                             segTrans.build();
 
-                            addInput("input_src_lang", "源语言（auto 表示自动检测）", st.cfg.source_lang);
-                            addInput("input_target_lang", "目标语言（如 zh-CN）", st.cfg.target_lang);
+                            addInput("input_src_lang", "源语言", st.cfg.source_lang,
+                                    "auto 表示自动检测，也可填写 zh-CN / en 等");
+                            addInput("input_target_lang", "目标语言", st.cfg.target_lang,
+                                    "如 zh-CN，目标语言的 BCP-47 代码");
                         });
 
                         // ── 卡片 2：执行 ──
@@ -1221,43 +1310,49 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                         // ── 卡片 3：结果 ──
                         addCard("card_result", "识别结果", [&]() {
                             // 复制按钮放在卡片最上方，避免 OCR/译文很长时按钮被推到底部、需要滚动很久才能点到。
-                            // 拆分为两个按钮：复制 OCR 原文 / 复制译文。
+                            // 两个按钮水平并排（row），节省垂直空间。
                             // 用主题强调色（primary，蓝色）区别于「截图选项」的中性输入按钮。
-                            auto btnCopyOcr = components::button(ui2, "btn_copy_ocr");
-                            btnCopyOcr.icon(0xF0C5).text("复制OCR内容")
-                                   .size(inW, 38.0f).fontSize(font(14.0f)).theme(th, true);
-                            btnCopyOcr.onClick([&st]() {
-                                std::string text;
-                                {
-                                    std::lock_guard<std::mutex> lock(g_stateMtx);
-                                    text = st.originalText;
-                                }
-                                if (!text.empty()) {
-                                    setClipboardText(text);
-                                    std::lock_guard<std::mutex> lock(g_stateMtx);
-                                    st.status = "OCR 内容已复制到剪贴板";
-                                    app::requestUpdate();
-                                }
-                            });
-                            btnCopyOcr.build();
+                            const float btnGap = 8.0f;
+                            const float halfW = (inW - btnGap) / 2.0f;
 
-                            auto btnCopyTrans = components::button(ui2, "btn_copy_trans");
-                            btnCopyTrans.icon(0xF0C5).text("复制翻译")
-                                   .size(inW, 38.0f).fontSize(font(14.0f)).theme(th, true);
-                            btnCopyTrans.onClick([&st]() {
-                                std::string text;
-                                {
-                                    std::lock_guard<std::mutex> lock(g_stateMtx);
-                                    text = st.translatedText;
-                                }
-                                if (!text.empty()) {
-                                    setClipboardText(text);
-                                    std::lock_guard<std::mutex> lock(g_stateMtx);
-                                    st.status = "译文已复制到剪贴板";
-                                    app::requestUpdate();
-                                }
-                            });
-                            btnCopyTrans.build();
+                            ui2.row("btn_copy_row").width(inW).gap(btnGap)
+                               .content([&] {
+                                auto btnCopyOcr = components::button(ui2, "btn_copy_ocr");
+                                btnCopyOcr.icon(0xF0C5).text("复制OCR内容")
+                                       .size(halfW, 38.0f).fontSize(font(14.0f)).theme(th, true);
+                                btnCopyOcr.onClick([&st]() {
+                                    std::string text;
+                                    {
+                                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                                        text = st.originalText;
+                                    }
+                                    if (!text.empty()) {
+                                        setClipboardText(text);
+                                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                                        st.status = "OCR 内容已复制到剪贴板";
+                                        app::requestUpdate();
+                                    }
+                                });
+                                btnCopyOcr.build();
+
+                                auto btnCopyTrans = components::button(ui2, "btn_copy_trans");
+                                btnCopyTrans.icon(0xF0C5).text("复制翻译")
+                                       .size(halfW, 38.0f).fontSize(font(14.0f)).theme(th, true);
+                                btnCopyTrans.onClick([&st]() {
+                                    std::string text;
+                                    {
+                                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                                        text = st.translatedText;
+                                    }
+                                    if (!text.empty()) {
+                                        setClipboardText(text);
+                                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                                        st.status = "译文已复制到剪贴板";
+                                        app::requestUpdate();
+                                    }
+                                });
+                                btnCopyTrans.build();
+                            }).build();
 
                             ui2.text("lbl_orig").text("── 原文 ──").fontSize(font(12.0f))
                                .color(components::theme::withOpacity(th.text, 0.72f))
@@ -1416,18 +1511,14 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             // 开启：点窗口「X」缩进托盘（驻留通知区域），仅托盘右键「退出」才真正退出；
                             // 关闭：点「X」直接退出。注意：SDK 在启动时读取该值决定是否创建托盘，
                             // 因此改动在「下次启动」生效（本提示让用户知悉）。
-                            auto chkTray = components::checkbox(ui2, "chk_tray_on_close");
-                            chkTray.text("关闭时最小化到系统托盘（托盘右键可退出）")
-                                .checked(st.cfg.tray_on_close)
-                                .size(inW, 32.0f).fontSize(font(13.0f)).theme(th);
-                            chkTray.onChange([&st](bool on) {
-                                std::lock_guard<std::mutex> lock(g_stateMtx);
-                                st.cfg.tray_on_close = on;
-                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                                app::requestUpdate();
-                            });
-                            chkTray.build();
-                            hint("hint_tray", "托盘开关在下次启动时生效：开启后点「X」缩进托盘，托盘右键「退出」才退出。");
+                            addCheckboxWithTip("chk_tray_on_close", "关闭时最小化到系统托盘", st.cfg.tray_on_close,
+                                [&st](bool on) {
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                                    st.cfg.tray_on_close = on;
+                                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                    app::requestUpdate();
+                                },
+                                "开启后点「X」缩进托盘驻留，仅托盘右键「退出」才退出；开关在下次启动时生效。");
                         });
 
                         // AI 识别卡：仅当已配置 AI API URL（AI 引擎可用）时才显示，
@@ -1473,33 +1564,29 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                 }
                                 if (engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx)) {
                                     addInput("set_onnx_model", "onnx 模型目录（det/rec）", st.cfg.onnx_model_dir);
-                                    addInput("set_onnx_runtime", "onnxruntime.dll 路径（空则自动探测）", st.cfg.onnx_runtime);
+                                    addInput("set_onnx_runtime", "onnxruntime.dll 路径", st.cfg.onnx_runtime,
+                                            "留空则自动探测系统路径");
                                 }
                             });
                         }
 
                         addCard("card_translate", "翻译参数", [&]() {
-                            auto chkAutoCopy = components::checkbox(ui2, "chk_auto_copy");
-                            chkAutoCopy.text("识别后自动复制（翻译有效则复制译文，否则复制原文）")
-                                .checked(st.cfg.auto_copy)
-                                .size(inW, 32.0f).fontSize(font(13.0f)).theme(th);
-                            chkAutoCopy.onChange([&st](bool on) {
-                                std::lock_guard<std::mutex> lock(g_stateMtx);
-                                st.cfg.auto_copy = on;
-                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                                app::requestUpdate();
-                            });
-                            chkAutoCopy.build();
-                            auto chkTranslate = components::checkbox(ui2, "chk_translate");
-                            chkTranslate.text("执行翻译（关闭后只出识别结果）")
-                                .checked(st.cfg.enable_translate)
-                                .size(inW, 32.0f).fontSize(font(13.0f)).theme(th);
-                            chkTranslate.onChange([&st](bool on) {
-                                st.cfg.enable_translate = on;
-                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                                app::requestUpdate();
-                            });
-                            chkTranslate.build();
+                            addCheckboxWithTip("chk_auto_copy", "识别后自动复制", st.cfg.auto_copy,
+                                [&st](bool on) {
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                                    st.cfg.auto_copy = on;
+                                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                    app::requestUpdate();
+                                },
+                                "识别完成后自动复制到剪贴板：翻译有效则复制译文，否则复制原文。");
+                            addCheckboxWithTip("chk_translate", "执行翻译", st.cfg.enable_translate,
+                                [&st](bool on) {
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                                    st.cfg.enable_translate = on;
+                                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                    app::requestUpdate();
+                                },
+                                "关闭后只输出识别结果，不进行翻译。");
                             // 翻译参数卡：只列出「当前翻译后端」相关字段，减少无关输入。
                             // 四个后端各自只暴露自己的必填项，避免一次性铺开 6 个字段。
                             switch (rs.cfg.translate_backend) {
@@ -1532,24 +1619,36 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
 
                         // 外部入口输入框：与设置页 addInput 相同，但额外 requestUpdate
                         // 让「当前地址」状态行立即刷新
-                        auto extInput = [&](const char* id, const char* label, std::string& field) {
-                            ui2.text(std::string(id) + ".label")
-                                .text(label).fontSize(font(12.0f))
-                                .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
-                                .color(components::theme::withOpacity(th.text, 0.72f))
-                                .horizontalAlign(core::HorizontalAlign::Left).build();
-                            auto in = components::input(ui2, id);
-                            in.size(inW, 34.0f).fontSize(font(13.0f))
-                              .value(field).placeholder(label).theme(th);
-                            in.onChange([&st, &field](const std::string& v) {
-                                {
-                                    std::lock_guard<std::mutex> lock(g_stateMtx);
-                                    field = v;
-                                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                                }
-                                app::requestUpdate();
-                            });
-                            in.build();
+                        auto extInput = [&](const char* id, const char* label, std::string& field, const char* tip = "") {
+                            auto buildPair = [&]() {
+                                ui2.text(std::string(id) + ".label")
+                                    .text(label).fontSize(font(12.0f))
+                                    .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
+                                    .color(components::theme::withOpacity(th.text, 0.72f))
+                                    .horizontalAlign(core::HorizontalAlign::Left).build();
+                                auto in = components::input(ui2, id);
+                                in.size(inW, 34.0f).fontSize(font(13.0f))
+                                  .value(field).placeholder(label).theme(th);
+                                in.onChange([&st, &field](const std::string& v) {
+                                    {
+                                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                                        field = v;
+                                        ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                    }
+                                    app::requestUpdate();
+                                });
+                                in.build();
+                            };
+                            if (tip && tip[0]) {
+                                ui2.column(std::string(id) + ".wrap").width(inW).gap(8.0f)
+                                    .content([&] {
+                                        buildPair();
+                                        addInfo(id, tip, 16.0f, 16.0f);
+                                    })
+                                    .build();
+                            } else {
+                                buildPair();
+                            }
                         };
 
                         auto extCard = [&](const char* id, const char* title,
@@ -1596,10 +1695,12 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                     + "  |  开关：" + (st.cfg.external_http ? "开启" : "关闭"),
                                 [&st](bool on) { st.cfg.external_http = on; },
                                 [&st, &extInput]() {
-                                    extInput("ext_http_port", "监听端口（1-65535，默认 8080）",
-                                              st.cfg.external_http_port);
-                                    extInput("ext_http_bind", "绑定地址（默认 127.0.0.1，仅本机）",
-                                              st.cfg.external_http_bind);
+                                    extInput("ext_http_port", "监听端口",
+                                              st.cfg.external_http_port,
+                                              "范围 1-65535，默认 8080；修改后需重启 HTTP 服务生效");
+                                    extInput("ext_http_bind", "绑定地址",
+                                              st.cfg.external_http_bind,
+                                              "默认 127.0.0.1（仅本机）；修改后需重启 HTTP 服务生效");
                                 });
 
                         extCard("ext_dll", "DLL 动态链接库",
