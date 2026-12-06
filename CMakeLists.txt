@@ -27,6 +27,7 @@ add_executable(OCR_qf
     app/launcher.cpp      # 统一入口：--cli / --http 转发，默认 GUI
     app/main.cpp
     app/screen_capture.cpp
+    app/tray.cpp          # 自写 Win32 系统托盘（shadow 掉 eui_neo.lib 内置托盘）
     config/app_config.cpp
     core/ocr_engine.cpp
     core/translator.cpp

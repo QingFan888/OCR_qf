@@ -26,6 +26,9 @@ struct AppConfig {
     std::string target_lang = "zh-CN";
     // 结果文本字号（逻辑像素），可在「设置」页用滑块调整，自动保存到 config.ini
     float font_size = 13.0f;
+    // 关闭时最小化到系统托盘（而非退出）。开启后点窗口「X」缩进托盘，
+    // 仅托盘右键「退出」才真正退出；关闭则点「X」直接退出。默认开启。
+    bool tray_on_close = true;
     std::string venv_python, tiny_worker, tiny_model_dir;
     std::string paddle_exe, paddle_model_dir;
     // OnnxEngine（原生 C++ ORT）：模型目录与 onnxruntime.dll 路径

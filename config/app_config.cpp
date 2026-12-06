@@ -109,6 +109,8 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.auto_copy = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "ui.font_size") {
             try { cfg.font_size = std::stof(val); } catch (...) {}
+        } else if (key == "ui.tray_on_close") {
+            cfg.tray_on_close = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "ui.toast_duration_sec") {
             try { cfg.toast_duration_sec = std::stof(val); } catch (...) {}
         } else if (key == "ui.toast_font_size_line1") {
@@ -177,6 +179,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "translate.target_lang=" << cfg.target_lang << "\n";
     fout << "ui.auto_copy=" << (cfg.auto_copy ? "1" : "0") << "\n";
     fout << "ui.font_size=" << cfg.font_size << "\n";
+    fout << "ui.tray_on_close=" << (cfg.tray_on_close ? "1" : "0") << "\n";
     fout << "ui.toast_duration_sec=" << cfg.toast_duration_sec << "\n";
     fout << "ui.toast_font_size_line1=" << cfg.toast_font_size_line1 << "\n";
     fout << "ui.toast_font_size=" << cfg.toast_font_size << "\n";

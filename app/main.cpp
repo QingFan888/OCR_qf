@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -131,6 +132,56 @@ bool exists(const std::string& path) {
     return !path.empty() && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
+// ── 托盘开关：dslAppConfig() 在窗口/托盘初始化前被 SDK 读取（早于 compose 里的 loadConfig），
+//    因此这里直接从 config.ini 读取 ui.tray_on_close，决定启动时是否启用系统托盘。
+//    缺省/键缺失 → 默认开启（点「X」缩进托盘，托盘右键「退出」才退出）。
+bool readTrayOnClose() {
+    std::ifstream f(exeDir() + "config.ini");
+    std::string line;
+    while (std::getline(f, line)) {
+        const auto p = line.find('=');
+        if (p == std::string::npos) continue;
+        std::string k = line.substr(0, p);
+        auto trim = [](std::string s) {
+            const auto b = s.find_first_not_of(" \t\r\n");
+            if (b == std::string::npos) return std::string();
+            const auto e = s.find_last_not_of(" \t\r\n");
+            return s.substr(b, e - b + 1);
+        };
+        if (trim(k) != "ui.tray_on_close") continue;
+        std::string v = trim(line.substr(p + 1));
+        return !(v == "0" || v == "false" || v == "False" || v == "no");
+    }
+    return true;  // 未找到该键或文件不存在 → 默认开启
+}
+
+// ── 引擎可用性检测 ──
+// 只有运行时文件真正存在的引擎才在 UI 中列出，避免主 zip（仅自带 onnx）
+// 却显示未下载的 tiny/paddle 选项。
+// 判定规则：
+//   · tiny   → tiny_worker 脚本存在（worker.py）
+//   · paddle → PaddleOCR-json.exe 存在
+//   · ai     → 已配置 AI API URL（AI 识别引擎依赖外部 API，无本地运行时文件）
+//   · onnx   → onnx 模型目录存在（含 det/rec 模型）
+bool engineAvailable(const ocr_qf::AppConfig& cfg, ocr_qf::EngineType t) {
+    switch (t) {
+        case ocr_qf::EngineType::Tiny:   return exists(cfg.tiny_worker);
+        case ocr_qf::EngineType::Paddle: return exists(cfg.paddle_exe);
+        case ocr_qf::EngineType::AI:     return !cfg.ai_api_url.empty();
+        case ocr_qf::EngineType::Onnx:   return exists(cfg.onnx_model_dir);
+    }
+    return false;
+}
+
+// 当前已可用引擎的数量（用于识别页「单引擎徽章 vs 多引擎分段」切换）。
+int countAvailableEngines(const ocr_qf::AppConfig& cfg) {
+    int n = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (engineAvailable(cfg, static_cast<ocr_qf::EngineType>(i))) ++n;
+    }
+    return n;
+}
+
 // ── 外部入口状态检测 ──
 // 检测指定进程是否在运行（用于判断 HTTP 服务是否已开启）。
 bool processRunning(const wchar_t* exeName) {
@@ -193,6 +244,18 @@ void loadConfig(AppState& st) {
     if (cfg.onnx_model_dir.empty()) cfg.onnx_model_dir = "assets/models/PP-OCRv6_tiny";
     cfg.onnx_model_dir = resolvePath(base, cfg.onnx_model_dir);
     cfg.onnx_runtime = resolvePath(base, cfg.onnx_runtime);
+
+    // 配置里的引擎若运行时不存在（如主 zip 仅自带 onnx 却配了 Tiny），
+    // 吸附到第一个可用引擎，保证「UI 隐藏不可用引擎」与实际运行引擎一致，
+    // 避免主 zip 开箱即报「引擎启动失败」。
+    if (!engineAvailable(cfg, cfg.engine)) {
+        for (int i = 0; i < 4; ++i) {
+            if (engineAvailable(cfg, static_cast<ocr_qf::EngineType>(i))) {
+                cfg.engine = static_cast<ocr_qf::EngineType>(i);
+                break;
+            }
+        }
+    }
 
     st.cfg = cfg;
     st.busy = false;
@@ -834,6 +897,14 @@ const DslAppConfig& dslAppConfig() {
     cfg.windowSize(900, 560);
     cfg.centerWindow();
     cfg.fonts("assets/YouSheBiaoTiHei-2.ttf", "assets/Font Awesome 7 Free-Solid-900.otf");
+    // ── 系统托盘（关闭时最小化到托盘）──
+    // SDK 在此处（窗口/托盘初始化前）读取 trayEnabled()，决定是否创建托盘并
+    // 启用「点窗口 X → 缩进托盘」拦截 + 托盘右键「退出」才真正退出。
+    // 由 config.ini 的 ui.tray_on_close 控制；关闭则点 X 直接退出（无托盘）。
+    // 托盘图标复用窗口图标 assets/icon.png（trayIconPath 空时 SDK 回退到 iconPath）。
+    if (readTrayOnClose()) {
+        cfg.tray(true).trayTitle("OCR QF");
+    }
     return cfg;
 }
 
@@ -1013,17 +1084,50 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                     if (rs.currentTab == 0) {
                         // ── 卡片 1：识别配置 ──
                         addCard("card_config", "识别配置", [&]() {
-                            auto segEngine = components::segmented(ui2, "seg_engine");
-                            segEngine.items({"tiny", "paddle", "ai", "onnx"})
-                                      .selected(static_cast<int>(st.cfg.engine))
-                                      .size(inW, 38.0f).fontSize(font(13.0f)).theme(th);
-                            segEngine.onChange([&st](int idx) {
-                                std::lock_guard<std::mutex> lock(g_stateMtx);
-                                st.cfg.engine = static_cast<ocr_qf::EngineType>(idx);
-                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                                app::requestUpdate();
-                            });
-                            segEngine.build();
+                            // 只列出运行时真正已安装的引擎（主 zip 仅自带 onnx）。
+                            // 收集可用引擎索引：
+                            std::vector<int> avail;
+                            for (int i = 0; i < 4; ++i) {
+                                if (engineAvailable(rs.cfg, static_cast<ocr_qf::EngineType>(i)))
+                                    avail.push_back(i);
+                            }
+                            const int cur = static_cast<int>(rs.cfg.engine);
+
+                            if (avail.size() <= 1) {
+                                // 单引擎（或无引擎）→ 徽章显示当前引擎名，不再铺开分段。
+                                // 无可用引擎时回退显示当前配置名，避免空徽章。
+                                const char* name = (avail.size() == 1)
+                                    ? kEngineNames[avail[0]]
+                                    : kEngineNames[cur];
+                                ui2.text("engine_badge")
+                                   .text(std::string("当前引擎：") + name)
+                                   .fontSize(font(14.0f)).fontWeight(700)
+                                   .color(thAccent)
+                                   .horizontalAlign(core::HorizontalAlign::Left).build();
+                            } else {
+                                // 多引擎 → 仅列出已安装引擎的分段控件。
+                                std::vector<std::string> names;
+                                names.reserve(avail.size());
+                                for (int i : avail) names.push_back(kEngineNames[i]);
+                                // 当前引擎在可用列表中的下标（若当前引擎不可用则回退到第一个）
+                                int selIdx = 0;
+                                for (size_t k = 0; k < avail.size(); ++k) {
+                                    if (avail[k] == cur) { selIdx = static_cast<int>(k); break; }
+                                }
+                                auto segEngine = components::segmented(ui2, "seg_engine");
+                                segEngine.items(names).selected(selIdx)
+                                          .size(inW, 38.0f).fontSize(font(13.0f)).theme(th);
+                                segEngine.onChange([&st, avail](int idx) {
+                                    // 把分段下标映射回真实 EngineType
+                                    if (idx < 0 || idx >= (int)avail.size()) return;
+                                    const int real = avail[idx];
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                                    st.cfg.engine = static_cast<ocr_qf::EngineType>(real);
+                                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                    app::requestUpdate();
+                                });
+                                segEngine.build();
+                            }
 
                             auto segTrans = components::segmented(ui2, "seg_trans");
                             segTrans.items({"mymemory", "onlineapi", "localhttp", "llamacpp"})
@@ -1260,36 +1364,72 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                 app::requestUpdate();
                             });
                             toastFsSlider.build();
-                        });
 
-                        addCard("card_ai", "AI 识别", [&]() {
-                            auto segAi = components::segmented(ui2, "seg_ai_provider");
-                            // 5 个分段，长标签（OpenAiCompatible）在大字号下会互相重叠：
-                            // 用简短名 "OpenAI" 并把字号基数降到 11，保证大字号下不溢出。
-                            segAi.items({"OpenAI", "Doubao", "Kimi", "Zhipu", "Ollama"})
-                                  .selected(static_cast<int>(st.cfg.ai_provider))
-                                  .size(inW, 38.0f).fontSize(font(11.0f)).theme(th);
-                            segAi.onChange([&st](int idx) {
+                            // ── 关闭时最小化到系统托盘 ──
+                            // 开启：点窗口「X」缩进托盘（驻留通知区域），仅托盘右键「退出」才真正退出；
+                            // 关闭：点「X」直接退出。注意：SDK 在启动时读取该值决定是否创建托盘，
+                            // 因此改动在「下次启动」生效（本提示让用户知悉）。
+                            auto chkTray = components::checkbox(ui2, "chk_tray_on_close");
+                            chkTray.text("关闭时最小化到系统托盘（托盘右键可退出）")
+                                .checked(st.cfg.tray_on_close)
+                                .size(inW, 32.0f).fontSize(font(13.0f)).theme(th);
+                            chkTray.onChange([&st](bool on) {
                                 std::lock_guard<std::mutex> lock(g_stateMtx);
-                                st.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
+                                st.cfg.tray_on_close = on;
                                 ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
                                 app::requestUpdate();
                             });
-                            segAi.build();
-                            addInput("set_ai_url", "AI API URL", st.cfg.ai_api_url);
-                            addInput("set_ai_key", "AI API Key", st.cfg.ai_api_key);
-                            addInput("set_ai_model", "AI 模型名", st.cfg.ai_model);
+                            chkTray.build();
+                            hint("hint_tray", "托盘开关在下次启动时生效：开启后点「X」缩进托盘，托盘右键「退出」才退出。");
                         });
 
-                        addCard("card_paths", "引擎路径", [&]() {
-                            addInput("set_venv", "Python 解释器 / 轻量运行时", st.cfg.venv_python);
-                            addInput("set_tiny_worker", "tiny worker 脚本", st.cfg.tiny_worker);
-                            addInput("set_tiny_model", "tiny 模型目录", st.cfg.tiny_model_dir);
-                            addInput("set_paddle_exe", "PaddleOCR-json.exe", st.cfg.paddle_exe);
-                            addInput("set_paddle_model", "PaddleOCR 模型目录", st.cfg.paddle_model_dir);
-                            addInput("set_onnx_model", "onnx 模型目录（det/rec）", st.cfg.onnx_model_dir);
-                            addInput("set_onnx_runtime", "onnxruntime.dll 路径（空则自动探测）", st.cfg.onnx_runtime);
-                        });
+                        // AI 识别卡：仅当已配置 AI API URL（AI 引擎可用）时才显示，
+                        // 主 zip 默认未配置 AI → 隐藏整卡，减少无关选项。
+                        if (engineAvailable(rs.cfg, ocr_qf::EngineType::AI)) {
+                            addCard("card_ai", "AI 识别", [&]() {
+                                auto segAi = components::segmented(ui2, "seg_ai_provider");
+                                // 5 个分段，长标签（OpenAiCompatible）在大字号下会互相重叠：
+                                // 用简短名 "OpenAI" 并把字号基数降到 11，保证大字号下不溢出。
+                                segAi.items({"OpenAI", "Doubao", "Kimi", "Zhipu", "Ollama"})
+                                      .selected(static_cast<int>(st.cfg.ai_provider))
+                                      .size(inW, 38.0f).fontSize(font(11.0f)).theme(th);
+                                segAi.onChange([&st](int idx) {
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                                    st.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
+                                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                    app::requestUpdate();
+                                });
+                                segAi.build();
+                                addInput("set_ai_url", "AI API URL", st.cfg.ai_api_url);
+                                addInput("set_ai_key", "AI API Key", st.cfg.ai_api_key);
+                                addInput("set_ai_model", "AI 模型名", st.cfg.ai_model);
+                            });
+                        }
+
+                        // 引擎路径卡：只列出「已安装引擎」的路径项。
+                        // 主 zip 仅自带 onnx → 只剩 2 个输入框（onnx 模型目录 + onnxruntime.dll），
+                        // 未下载的 tiny/paddle 路径不再显示。
+                        // 用局部计数判断是否至少有一个引擎可用，避免空卡片。
+                        const bool anyEngine = engineAvailable(rs.cfg, ocr_qf::EngineType::Tiny)
+                                            || engineAvailable(rs.cfg, ocr_qf::EngineType::Paddle)
+                                            || engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx);
+                        if (anyEngine) {
+                            addCard("card_paths", "引擎路径", [&]() {
+                                if (engineAvailable(rs.cfg, ocr_qf::EngineType::Tiny)) {
+                                    addInput("set_venv", "Python 解释器 / 轻量运行时", st.cfg.venv_python);
+                                    addInput("set_tiny_worker", "tiny worker 脚本", st.cfg.tiny_worker);
+                                    addInput("set_tiny_model", "tiny 模型目录", st.cfg.tiny_model_dir);
+                                }
+                                if (engineAvailable(rs.cfg, ocr_qf::EngineType::Paddle)) {
+                                    addInput("set_paddle_exe", "PaddleOCR-json.exe", st.cfg.paddle_exe);
+                                    addInput("set_paddle_model", "PaddleOCR 模型目录", st.cfg.paddle_model_dir);
+                                }
+                                if (engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx)) {
+                                    addInput("set_onnx_model", "onnx 模型目录（det/rec）", st.cfg.onnx_model_dir);
+                                    addInput("set_onnx_runtime", "onnxruntime.dll 路径（空则自动探测）", st.cfg.onnx_runtime);
+                                }
+                            });
+                        }
 
                         addCard("card_translate", "翻译参数", [&]() {
                             auto chkAutoCopy = components::checkbox(ui2, "chk_auto_copy");
@@ -1313,13 +1453,25 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                 app::requestUpdate();
                             });
                             chkTranslate.build();
-                            addInput("set_myemail", "MyMemory 邮箱（可选）", st.cfg.mymemory_email);
-                            addInput("set_online_url", "在线 API URL", st.cfg.online_api_url);
-                            addInput("set_online_key", "在线 API Key", st.cfg.online_api_key);
-                            addInput("set_local_url", "本地 HTTP URL", st.cfg.local_http_url);
-                            addInput("set_local_model", "本地 HTTP 模型名", st.cfg.local_http_model);
-                            addInput("set_llama_exe", "llama.cpp 可执行文件", st.cfg.llamacpp_exe);
-                            addInput("set_llama_model", "llama.cpp GGUF 模型", st.cfg.llamacpp_model);
+                            // 翻译参数卡：只列出「当前翻译后端」相关字段，减少无关输入。
+                            // 四个后端各自只暴露自己的必填项，避免一次性铺开 6 个字段。
+                            switch (rs.cfg.translate_backend) {
+                                case ocr_qf::TranslateBackend::MyMemory:
+                                    addInput("set_myemail", "MyMemory 邮箱（可选）", st.cfg.mymemory_email);
+                                    break;
+                                case ocr_qf::TranslateBackend::OnlineApi:
+                                    addInput("set_online_url", "在线 API URL", st.cfg.online_api_url);
+                                    addInput("set_online_key", "在线 API Key", st.cfg.online_api_key);
+                                    break;
+                                case ocr_qf::TranslateBackend::LocalHttp:
+                                    addInput("set_local_url", "本地 HTTP URL", st.cfg.local_http_url);
+                                    addInput("set_local_model", "本地 HTTP 模型名", st.cfg.local_http_model);
+                                    break;
+                                case ocr_qf::TranslateBackend::LlamaCpp:
+                                    addInput("set_llama_exe", "llama.cpp 可执行文件", st.cfg.llamacpp_exe);
+                                    addInput("set_llama_model", "llama.cpp GGUF 模型", st.cfg.llamacpp_model);
+                                    break;
+                            }
                         });
                     } else {
                         // ══════ 外部入口页：CLI / HTTP / DLL 开关 + 服务地址 + 自动检测 ══════
