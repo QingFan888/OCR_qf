@@ -50,6 +50,11 @@ constexpr unsigned int kLeakGateMs = 300;
 // 结束标志：用户完成选择（单击/拖拽/右键/Esc）后置位，让消息循环退出。
 bool g_overlayDone = false;
 
+// 取消标志：用户主动取消（Esc/右键）时置位，与「正常完成选择」区分开。
+// captureScreenRegion 据此硬性短路——取消时绝不返回选区、绝不触发后续识别，
+// 即使存在残留的鼠标/键盘事件或脏状态也不会误识别。
+bool g_cancelled = false;
+
 // 覆盖窗口与它的透明位图资源。
 HWND g_overlay = nullptr;
 HDC g_ovDC = nullptr;
@@ -60,6 +65,18 @@ int g_ovH = 0;
 
 // 暗化系数（0..255）。越小越暗，选区外区域按此系数压暗（Snipaste/Greenshot 的“变暗”效果）。
 constexpr int kDim = 100;  // ≈ 0.39 亮度
+
+// ── 十字准星（解决「暗遮罩盖住系统光标」问题）──
+// 背景：grabScreen 用 BitBlt 抓屏，系统光标不会被抓进截图；覆盖窗铺满全屏暗化后，
+// 十字光标落在暗区上对比度低、显得发暗，影响用户判断。
+// 方案：在覆盖层上自绘高对比十字准星（白底 + 黑描边 + 中心圆环），实时跟随鼠标；
+// 并在准星中心留 4px 透明间隙，让系统十字光标完整露出。准星始终清晰，不依赖系统光标。
+POINT g_cursor = {0, 0};        // 最近一次 WM_MOUSEMOVE 的鼠标位置（覆盖层坐标 == 屏幕坐标）
+bool  g_cursorValid = false;    // 是否已有有效鼠标位置（避免首帧在原点画准星）
+constexpr int kCrossHalf   = 24;   // 准星半长（横线/竖线各延伸 24px）
+constexpr int kCrossThick  = 3;    // 准星线宽
+constexpr int kCrossGap    = 4;    // 中心透明间隙半宽（让系统光标露出）
+constexpr int kCrossRingR  = 7;    // 中心圆环半径
 
 // 把屏幕区域（24 位 DIB 像素）编码成 BMP 文件字节。
 std::vector<unsigned char> regionToBmp(int x, int y, int w, int h) {
@@ -179,7 +196,10 @@ void pushOverlay() {
     ReleaseDC(g_overlay, winDC);
 }
 
-// 重绘覆盖层：整屏铺暗化背景 → 选区内还原原图（bright punch-through）→ 描边。
+// 前向声明：drawOverlay 内部要调用 drawCrosshairAt（定义在其后）。
+void drawCrosshairAt(int cx, int cy);
+
+// 重绘覆盖层：整屏铺暗化背景 → 选区内还原原图（bright punch-through）→ 描边 → 十字准星。
 // 覆盖层位于 (0,0) 且全屏，故覆盖层像素坐标 == 屏幕坐标。
 void drawOverlay(int x1, int y1, int x2, int y2) {
     if (!g_ovBuf) return;
@@ -234,7 +254,101 @@ void drawOverlay(int x1, int y1, int x2, int y2) {
     line(x2, y1, x2, y2);
     line(x1, y2, x2, y2);
 
+    // 4) 自绘十字准星（高对比，解决暗遮罩盖住系统光标的问题）。
+    // 仅在已有有效鼠标位置时绘制（避免首帧在 (0,0) 画准星）。
+    if (g_cursorValid) drawCrosshairAt(g_cursor.x, g_cursor.y);
+
     pushOverlay();
+}
+
+// 在 g_ovBuf 上以 (cx,cy) 为中心绘制十字准星：
+//   · 白色实心线 + 1px 黑描边（暗/亮背景上都清晰）；
+//   · 横竖线在中心留 kCrossGap 透明间隙，让系统十字光标完整露出；
+//   · 中心画一个白色圆环（黑描边）作为精确聚焦点。
+// 直接写 g_ovBuf（32 位 ARGB，0xAARRGGBB），由调用方负责 pushOverlay。
+void drawCrosshairAt(int cx, int cy) {
+    if (!g_ovBuf) return;
+    const unsigned int WHITE = 0xFFFFFFFFu;
+    const unsigned int BLACK = 0xFF000000u;
+    const int half = kCrossHalf;
+
+    // 在 [x0,x1) × [y0,y1) 矩形内填色（边界钳制到画布）。
+    auto fillRect = [&](int x0, int y0, int x1, int y1, unsigned int color) {
+        if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+        if (x1 > g_ovW) x1 = g_ovW; if (y1 > g_ovH) y1 = g_ovH;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                g_ovBuf[(size_t)y * g_ovW + x] = color;
+    };
+    // 单像素写色（边界钳制）。
+    auto setPx = [&](int x, int y, unsigned int color) {
+        if (x < 0 || x >= g_ovW || y < 0 || y >= g_ovH) return;
+        g_ovBuf[(size_t)y * g_ovW + x] = color;
+    };
+
+    // ── 横线（左段 + 右段，中心留间隙）──
+    // 白线主体：y ∈ [cy-1, cy+1]（厚 3），x 从 cx-half 到 cx-gap / cx+gap 到 cx+half。
+    fillRect(cx - half, cy - 1, cx - kCrossGap, cy + 2, WHITE);   // 左段白线
+    fillRect(cx + kCrossGap, cy - 1, cx + half + 1, cy + 2, WHITE); // 右段白线
+    // 黑描边：白线上下各 1px。
+    fillRect(cx - half - 1, cy - 2, cx - kCrossGap, cy - 1, BLACK);
+    fillRect(cx - half - 1, cy + 2, cx - kCrossGap, cy + 3, BLACK);
+    fillRect(cx + kCrossGap, cy - 2, cx + half + 2, cy - 1, BLACK);
+    fillRect(cx + kCrossGap, cy + 2, cx + half + 2, cy + 3, BLACK);
+    // 黑描边：白线左右端头各 1px。
+    fillRect(cx - half - 1, cy - 2, cx - half, cy + 3, BLACK);
+    fillRect(cx + half + 1, cy - 2, cx + half + 2, cy + 3, BLACK);
+
+    // ── 竖线（上段 + 下段，中心留间隙）──
+    fillRect(cx - 1, cy - half, cx + 2, cy - kCrossGap, WHITE);   // 上段白线
+    fillRect(cx - 1, cy + kCrossGap, cx + 2, cy + half + 1, WHITE); // 下段白线
+    fillRect(cx - 2, cy - half - 1, cx - 1, cy - kCrossGap, BLACK);
+    fillRect(cx + 2, cy - half - 1, cx + 3, cy - kCrossGap, BLACK);
+    fillRect(cx - 2, cy + kCrossGap, cx - 1, cy + half + 2, BLACK);
+    fillRect(cx + 2, cy + kCrossGap, cx + 3, cy + half + 2, BLACK);
+    fillRect(cx - 2, cy - half - 1, cx + 3, cy - half, BLACK);
+    fillRect(cx - 2, cy + half + 1, cx + 3, cy + half + 2, BLACK);
+
+    // ── 中心圆环（白环 + 黑描边，半径 kCrossRingR）──
+    // 中点圆算法画外圆（黑）与内圆（白），环宽 2px；中心留空让系统光标露出。
+    const int R = kCrossRingR;
+    int rx = R, ry = 0, err = 1 - R;
+    auto ringPixel = [&](int dx, int dy, unsigned int color) {
+        setPx(cx + dx, cy + dy, color); setPx(cx - dx, cy + dy, color);
+        setPx(cx + dx, cy - dy, color); setPx(cx - dx, cy - dy, color);
+    };
+    while (rx >= ry) {
+        // 外圈黑、内一圈白（形成黑描边 + 白环）。
+        ringPixel(rx, ry, BLACK); ringPixel(rx - 1, ry, WHITE);
+        ringPixel(ry, rx, BLACK); ringPixel(ry, rx - 1, WHITE);
+        ry++;
+        if (err < 0) err += 2 * ry + 1;
+        else { rx--; err += 2 * (ry - rx) + 1; }
+    }
+}
+
+// 用当前鼠标位置重绘覆盖层（含准星）。供 WM_MOUSEMOVE 调用。
+void redrawWithCursor() {
+    if (!g_cursorValid) return;
+    // 复用 drawOverlay 的选区逻辑：当前无选区时传 (0,0,0,0)（不还原任何区域，纯暗背景 + 准星）。
+    if (g_selValid) drawOverlay(g_selRect.left, g_selRect.top, g_selRect.right, g_selRect.bottom);
+    else            drawOverlay(0, 0, 0, 0);
+}
+
+// ── 取消收口 ──
+// 用户主动取消（Esc/右键）时统一调用：置取消标志 → 释放鼠标捕获 → 复位全部交互状态。
+// 关键：取消可能发生在「拖拽框选进行中」（鼠标仍按住、已 SetCapture、g_selValid 可能已置位），
+// 若不释放捕获、不清选区，会残留脏状态，后续事件可能误判为「有选区」而触发识别。
+// 这里一次性把状态清干净，并置 g_cancelled，让 captureScreenRegion 硬性短路、绝不识别。
+void cancelSelection(HWND hwnd) {
+    dlog("cancelSelection: user cancelled (Esc/right-click) -> abort, no recognition");
+    g_cancelled = true;          // 显式取消标志：captureScreenRegion 据此短路。
+    g_selValid = false;          // 清除选区有效性：取消后无任何选区可识别。
+    g_selRect = RECT{};          // 清空选区矩形：杜绝残留旧选区被误用。
+    g_pressActive = false;       // 复位「被接受的按下」：拖拽中取消也一并清掉。
+    g_phase = 0;                 // 复位交互阶段。
+    if (hwnd && GetCapture() == hwnd) ReleaseCapture();  // 释放鼠标捕获（拖拽中取消的关键）。
+    g_overlayDone = true;        // 结束消息循环。
 }
 
 LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -259,6 +373,9 @@ LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         case WM_MOUSEMOVE: {
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            // 追踪鼠标位置，供自绘十字准星使用（覆盖层全屏，客户坐标 == 屏幕坐标）。
+            g_cursor = pt;
+            g_cursorValid = true;
             // 仅当「被接受的」按下正在进行时，才判定/绘制选框。
             if (g_pressActive && g_phase == 0) {
                 int dx = pt.x - g_dragStart.x;
@@ -273,8 +390,11 @@ LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 if (x2 - x1 > 4 && y2 - y1 > 4) {
                     g_selRect = {x1, y1, x2, y2};
                     g_selValid = true;
-                    drawOverlay(x1, y1, x2, y2);
+                    drawOverlay(x1, y1, x2, y2);   // 内部会重绘准星
                 }
+            } else {
+                // 未框选（未按住 / 未达拖拽阈值）：仅重绘准星，使其跟随鼠标。
+                redrawWithCursor();
             }
             return 0;
         }
@@ -317,10 +437,15 @@ LRESULT CALLBACK overlayProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             // 不擦背景（避免闪烁/抹掉内容）；内容完全由 drawOverlay + WM_PAINT 管理。
             return 1;
         case WM_RBUTTONDOWN:
-            g_overlayDone = true;
+            // 右键取消：无论当前是否处于拖拽框选中，都走统一收口——
+            // 释放捕获、清选区、置取消标志，确保绝不触发后续识别。
+            cancelSelection(hwnd);
             return 0;
         case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE) g_overlayDone = true;
+            if (wParam == VK_ESCAPE) {
+                // Esc 取消：同上，拖拽中按 Esc 也会立即终止选区并阻止识别。
+                cancelSelection(hwnd);
+            }
             return 0;
         default:
             return DefWindowProc(hwnd, msg, wParam, lParam);
@@ -336,7 +461,9 @@ std::vector<unsigned char> captureScreenRegion() {
     g_phase = 0;
     g_overlayDone = false;
     g_pressActive = false;
+    g_cancelled = false;   // 复位取消标志：本次会话默认非取消。
     g_ovShownTick = 0;
+    g_selRect = RECT{};    // 复位选区矩形：杜绝上一次会话的残留选区被误用。
 
     const int w = GetSystemMetrics(SM_CXSCREEN);
     const int h = GetSystemMetrics(SM_CYSCREEN);
@@ -391,6 +518,12 @@ std::vector<unsigned char> captureScreenRegion() {
     }
 
     // 4) 首次绘制：整屏铺暗化背景 → 显示，让覆盖层立即可见（屏幕变暗）。
+    // 先用 GetCursorPos 初始化鼠标位置，让十字准星在首帧就出现在光标处
+    // （否则要等第一次 WM_MOUSEMOVE 才绘制准星）。覆盖层全屏，屏幕坐标 == 客户坐标。
+    {
+        POINT cur = {};
+        if (GetCursorPos(&cur)) { g_cursor = cur; g_cursorValid = true; }
+    }
     drawOverlay(0, 0, 0, 0);
     ShowWindow(g_overlay, SW_SHOW);
     g_ovShownTick = GetTickCount();  // 防串扰时间门的起点：覆盖窗真正可见的时刻。
@@ -458,6 +591,15 @@ std::vector<unsigned char> captureScreenRegion() {
     DeleteDC(g_ovDC);
     DeleteObject(g_ovBmp);
     g_ovDC = nullptr; g_ovBmp = nullptr; g_ovBuf = nullptr;
+
+    // 7) 取消硬性短路：用户主动取消（Esc/右键）时，无论 g_selValid 状态如何，
+    //    一律返回空、绝不进入识别。这是防止「拖动中取消仍识别」的最后一道保险——
+    //    即使取消瞬间有残留事件把 g_selValid 重新置位，这里也会拦截。
+    if (g_cancelled) {
+        dlog("final: CANCELLED -> return empty, skip recognition (selValid="
+             + std::to_string((int)g_selValid) + ")");
+        return {};
+    }
 
     dlog("final: g_selValid=" + std::to_string((int)g_selValid)
          + " selRect=(" + std::to_string(g_selRect.left) + "," + std::to_string(g_selRect.top)

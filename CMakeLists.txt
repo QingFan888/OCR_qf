@@ -17,9 +17,10 @@ find_package(EuiNeo CONFIG REQUIRED PATHS "${EUI_NEO_DIR}" NO_DEFAULT_PATH)
 
 # OnnxEngine（原生 C++ ORT）：OpenCV world 导入库（静态链接，运行期依赖 opencv_world455.dll）
 set(OCRQF_OPENCV_LIB "${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/runtime/opencv_world455.lib")
-# OnnxEngine 源码（ORT C API 动态加载 + pyclipper）
+# OnnxEngine 源码（ORT C API 动态加载 + pyclipper + 分块滑窗几何辅助）
 set(OCRQF_ONNX_SOURCES
     engines/onnx/ort_engine.cpp
+    engines/onnx/det_tile.cpp
     engines/onnx/deps/src/pyclipper/clipper.cpp
 )
 
@@ -31,6 +32,7 @@ add_executable(OCR_qf
     config/app_config.cpp
     core/ocr_engine.cpp
     core/translator.cpp
+    core/text_fix.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
     engines/ai/ai_engine.cpp
@@ -39,6 +41,7 @@ add_executable(OCR_qf
 )
 
 target_include_directories(OCR_qf PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
+target_compile_options(OCR_qf PRIVATE /utf-8)
 
 # 定义 EUI_APP_RUNNER_LIBRARY：SDK 注入的 app_main.cpp 不再生成 main()，
 # 由 launcher.cpp 提供 main()，实现 GUI / CLI / HTTP 单一入口分发。
@@ -65,6 +68,7 @@ add_executable(ocr_qf_cli
     core/ocr_engine.cpp
     core/translator.cpp
     core/cli_utils.cpp
+    core/text_fix.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -86,6 +90,7 @@ add_executable(ocr_qf_http
     core/ocr_engine.cpp
     core/translator.cpp
     core/cli_utils.cpp
+    core/text_fix.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -107,6 +112,7 @@ add_library(ocr_qf_api SHARED
     core/ocr_engine.cpp
     core/translator.cpp
     core/cli_utils.cpp
+    core/text_fix.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -137,6 +143,16 @@ target_compile_options(capture_test PRIVATE /utf-8)
 target_compile_definitions(capture_test PRIVATE NOMINMAX)
 target_link_libraries(capture_test PRIVATE user32 gdi32)
 
+# 取消逻辑验证：注入「拖动中取消」「松开后取消」两种场景，确认均返回空（不触发识别）。
+add_executable(capture_cancel_test
+    app/screen_capture.cpp
+    app/capture_cancel_test.cpp
+)
+target_include_directories(capture_cancel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(capture_cancel_test PRIVATE /utf-8)
+target_compile_definitions(capture_cancel_test PRIVATE NOMINMAX)
+target_link_libraries(capture_cancel_test PRIVATE user32 gdi32)
+
 # 分段性能基准：对每个引擎分别测量 start/recognize/stop 三段耗时
 add_executable(ocr_qf_bench
     bench/bench_main.cpp
@@ -144,6 +160,7 @@ add_executable(ocr_qf_bench
     core/ocr_engine.cpp
     core/translator.cpp
     core/cli_utils.cpp
+    core/text_fix.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -155,6 +172,34 @@ target_include_directories(ocr_qf_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CM
 target_compile_options(ocr_qf_bench PRIVATE /utf-8)
 target_compile_definitions(ocr_qf_bench PRIVATE NOMINMAX)
 target_link_libraries(ocr_qf_bench PRIVATE winhttp ${OCRQF_OPENCV_LIB})
+
+# 阅读顺序测试（纯逻辑）：验证 sortInReadingOrder 与 fullText 段落拼接。
+add_executable(reading_order_test
+    app/reading_order_test.cpp
+)
+target_include_directories(reading_order_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(reading_order_test PRIVATE /utf-8)
+target_compile_definitions(reading_order_test PRIVATE NOMINMAX)
+# 控制台输出按 UTF-8 打印，避免中文断言标签乱码
+
+# l/1 混淆纠正测试（纯逻辑）：验证 fixOneToEll 只纠正字母间的 '1'。
+add_executable(text_fix_test
+    app/text_fix_test.cpp
+    core/text_fix.cpp
+)
+target_include_directories(text_fix_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(text_fix_test PRIVATE /utf-8)
+target_compile_definitions(text_fix_test PRIVATE NOMINMAX)
+
+# det 分块滑窗几何测试（纯逻辑，不依赖 ORT/OpenCV）：
+# 验证 planTiles 分块规划、polyIoU 多边形交并比、dedupByIou 跨块去重。
+add_executable(tile_dedup_test
+    app/tile_dedup_test.cpp
+    engines/onnx/det_tile.cpp
+)
+target_include_directories(tile_dedup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(tile_dedup_test PRIVATE /utf-8)
+target_compile_definitions(tile_dedup_test PRIVATE NOMINMAX)
 
 # 物理点击复现（SendInput，真实输入路径）：验证覆盖窗能否收到「真实物理点击」。
 add_executable(capture_phys_test

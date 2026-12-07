@@ -34,6 +34,11 @@ struct AppConfig {
     // OnnxEngine（原生 C++ ORT）：模型目录与 onnxruntime.dll 路径
     std::string onnx_model_dir;   // 默认 assets/models/PP-OCRv6_tiny（含 det/det.onnx, rec/rec.onnx）
     std::string onnx_runtime;     // onnxruntime.dll 路径（空则按 runtime/onnxruntime.dll 探测）
+    // onnx 分块检测（det tiling）块大小（像素边长）。
+    // 0 = 关闭（整图检测，原有行为）；>0 时大图按该边长切带重叠（重叠=块/4）的块
+    // 分别过 det 再跨块去重合并，绕开 det 960px 缩放上限导致的小字漏检。
+    // 推荐默认 512。仅 onnx 引擎生效，其他引擎忽略。
+    int det_tile_size = 0;
     std::string mymemory_email, online_api_url, online_api_key;
     std::string local_http_url, local_http_model;
     std::string llamacpp_exe, llamacpp_model;

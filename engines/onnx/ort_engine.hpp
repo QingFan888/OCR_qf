@@ -33,6 +33,7 @@ struct OrtTensorTypeAndShapeInfo;
 namespace cv { class Mat; }
 
 namespace ocr_qf {
+namespace det_tile { struct TileRect; struct Poly; }
 
 class OnnxEngine : public IOcrEngine {
 public:
@@ -48,6 +49,11 @@ public:
     struct DetResize { int nh; int nw; double ratio_h; double ratio_w; };
 
 private:
+    // 单个分块检测：tile（原图坐标）→ 检测框列表（原图坐标，含 score）。
+    // 块边长 ≤kLimitSideLen 时不再二次缩放，避免小字被缩糊。
+    // 要求调用方已持有 mtx_。失败返回 false（polys 为空）。
+    bool detectOneTile(const det_tile::TileRect& tile, const cv::Mat& img,
+                       std::vector<det_tile::Poly>& polys);
     // ── ORT 动态加载句柄 ──
     HMODULE hOrt_ = nullptr;
     const struct OrtApiBase* apiBase_ = nullptr;
@@ -71,6 +77,10 @@ private:
     std::string detModelPath_;
     std::string recModelPath_;
 
+    // ── 分块检测（start 时从 cfg.det_tile_size 快照；recognize 每次再快照一次，
+    //    运行中改设置也能即时生效，无需重启引擎）──
+    int tileCfgSize_ = 0;
+
     // ── ORT 辅助 ──
     std::string ortError(const OrtStatus* s) const;
     // 单次推理：输入张量名 "x"、输出张量名 "fetch_name_0"（两个模型一致）。
@@ -83,10 +93,12 @@ private:
     // det：resize(limit_side_len=960, limit_type=max, round-to-32)
     DetResize detResize(int h, int w);
     // det 后处理：pred>thresh → findContours → get_mini_boxes → box_score_fast
-    //   → unclip(pyclipper) → 坐标按 1/ratio 缩回原图
+    //   → unclip(pyclipper) → 坐标按 1/ratio 缩回原图。
+    //   scores（可选）：与返回多边形一一对应的框置信度（box_score_fast 均值），
+    //   供分块去重做 NMS 优先级排序。
     std::vector<std::vector<std::pair<int,int>>> detPostprocess(
         const float* bitmap, int nh, int nw, int srcW, int srcH,
-        const DetResize& rs);
+        const DetResize& rs, std::vector<double>* scores = nullptr);
     // quad crop：minAreaRect → boxPoints → sort → getPerspectiveTransform
     bool cropQuad(const cv::Mat& full, const std::vector<std::pair<int,int>>& poly, cv::Mat& out);
     // rec：resize 到 H=48，/255 -0.5 /0.5，pad 到 maxW

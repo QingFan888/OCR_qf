@@ -3,6 +3,7 @@
 #include "core/ocr_engine.hpp"
 #include "core/translator.hpp"
 #include "core/types.hpp"
+#include "core/text_fix.hpp"
 #include "screen_capture.hpp"
 #include "diag_log.hpp"
 
@@ -40,6 +41,12 @@ struct AppState {
     double totalMs = 0.0;        // 拿到输入后的总耗时
     double confidence = 0.0;   // 块置信度均值
     bool hasConfidence = false; // 文字输入源无块，无可信度
+    bool lowConfidence = false; // 本次 OCR 平均可信度低于阈值（结果需人工审核，UI 黄色高亮）
+    bool lOneSuspect = false;   // 本次识别存在「疑似 l/1 混淆」块（字母间 1，如 fu1Text），需人工审核
+    // 原文分段渲染：每段文本 + 对应块索引。UI 仅对「问题块」段（块级低置信度
+    // 或 l/1 嫌疑）渲染警示黄，其余段保持正常色，便于快速定位问题位置。
+    // 与 originalText 的文本拼接完全一致（buildSegmented 是 fullText 的内部实现）。
+    std::vector<ocr_qf::SegmentedText::Seg> segs;
     bool translationOk = false; // 本次运行翻译是否成功（用于「识别后自动复制」选择复制内容）
 };
 
@@ -49,6 +56,15 @@ const char* kEngineNames[] = {"tiny", "paddle", "ai", "onnx"};
 const char* kBackendNames[] = {"mymemory", "onlineapi", "localhttp", "llamacpp"};
 const char* kSourceNames[] = {"截图", "剪贴板图", "剪贴板文字"};
 const char* kAiProviderNames[] = {"OpenAiCompatible", "Doubao", "Kimi", "Zhipu", "Ollama"};
+
+// 低可信度阈值：OCR 块平均可信度低于此值时，判定结果可靠性不足，
+// 在「识别结果」卡片加黄色高亮提示，便于人工审核。
+constexpr double kLowConfidenceThreshold = 0.75;
+
+// 块级低置信度阈值：单个识别块置信度低于此值时，该块在原文中渲染警示黄。
+// 与均值阈值分开：均值 0.75 是「整体可靠性」线，块级 0.75 是「单行可疑」线，
+// 二者相同但语义独立，便于单独调整（如只对最差的行标黄可下调至 0.6）。
+constexpr double kBlockLowConfidenceThreshold = 0.75;
 
 std::atomic<bool> g_busy{false};
 bool g_configLoaded = false;
@@ -80,6 +96,9 @@ struct RenderState {
     double totalMs = 0.0;
     double confidence = 0.0;
     bool hasConfidence = false;
+    bool lowConfidence = false;
+    bool lOneSuspect = false;
+    std::vector<ocr_qf::SegmentedText::Seg> segs;
     bool translationOk = false;
 };
 
@@ -100,6 +119,9 @@ RenderState snapshotState(const AppState& st) {
     rs.totalMs = st.totalMs;
     rs.confidence = st.confidence;
     rs.hasConfidence = st.hasConfidence;
+    rs.lowConfidence = st.lowConfidence;
+    rs.lOneSuspect = st.lOneSuspect;
+    rs.segs = st.segs;
     rs.translationOk = st.translationOk;
     return rs;
 }
@@ -111,6 +133,7 @@ std::unique_ptr<ocr_qf::IOcrEngine> g_engine;
 int g_engineIdx = -1;          // 当前常驻引擎类型索引（-1 表示尚未创建）
 std::string g_engineModel;      // 当前常驻引擎的模型路径
 std::string g_enginePython;     // 当前常驻引擎的 Python 解释器路径
+int g_engineTileSize = 0;       // 当前常驻引擎的 det 分块块大小（改动需重建引擎）
 
 std::string exeDir() {
     char buf[MAX_PATH] = {};
@@ -709,6 +732,9 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
     double totalMs = 0.0;
     double confidence = 0.0;
     bool hasConfidence = false;
+    bool lowConfidence = false;
+    bool lOneSuspect = false;
+    std::vector<ocr_qf::SegmentedText::Seg> segs;
     bool translationOk = false;
 
     // 把「忙碌标志复位 + 刷新界面」收口，避免任何提前返回把按钮永久锁死。
@@ -727,6 +753,9 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             st.totalMs = totalMs;
             st.confidence = confidence;
             st.hasConfidence = hasConfidence;
+            st.lowConfidence = lowConfidence;
+            st.lOneSuspect = lOneSuspect;
+            st.segs = std::move(segs);
             st.translationOk = translationOk;
         }
         g_busy.store(false, std::memory_order_relaxed);
@@ -750,8 +779,22 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 // 截图已由 worker 线程完成并通过 shot 传入；这里直接使用。
                 img = std::move(shot);
                 if (img.empty()) {
-                    diag::log("doWork: shot EMPTY -> 截图被取消/未选中区域");
-                    status = "错误：截图被取消或未选中区域";
+                    // shot 为空 = 用户取消（Esc/右键）或未选中区域。
+                    // 取消是用户的正常操作，不应显示「错误」状态（那会让界面看起来像出错），
+                    // 而是静默恢复到初始状态：清空结果、复位忙碌标志、回到待命提示。
+                    // captureScreenRegion 已对取消做硬性短路（返回空），这里绝不触发识别。
+                    diag::log("doWork: shot EMPTY -> 截图已取消/未选中区域，静默恢复（不识别）");
+                    status = "已取消截图";
+                    originalText.clear();
+                    translatedText.clear();
+                    blocks.clear();
+                    segs.clear();
+                    engineStartMs = ocrMs = engineStopMs = translateMs = totalMs = 0.0;
+                    confidence = 0.0;
+                    hasConfidence = false;
+                    lowConfidence = false;
+                    lOneSuspect = false;
+                    translationOk = false;
                     finish();
                     return;
                 }
@@ -797,8 +840,11 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 default:                          modelPath = rcfg.paddle_model_dir; break;  // AI 无 OCR 模型
             }
             const std::string pythonPath = rcfg.venv_python;
+            // 引擎复用条件追加 det_tile_size：设置页改了分块块大小后，
+            // 旧引擎实例的 start 快照已过期，必须重建才能生效。
             const bool sameEngine = (g_engine != nullptr) && (g_engineIdx == idx)
-                                    && (g_engineModel == modelPath) && (g_enginePython == pythonPath);
+                                    && (g_engineModel == modelPath) && (g_enginePython == pythonPath)
+                                    && (g_engineTileSize == rcfg.det_tile_size);
 
             diag::log("doWork: sameEngine=" + std::to_string(sameEngine ? 1 : 0) + " engineIdx=" + std::to_string(idx));
             if (!sameEngine) {
@@ -823,6 +869,7 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 g_engineIdx = idx;
                 g_engineModel = modelPath;
                 g_enginePython = pythonPath;
+                g_engineTileSize = rcfg.det_tile_size;
             }
 
             const auto tOcr = std::chrono::steady_clock::now();
@@ -836,7 +883,11 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 finish();
                 return;
             }
-            originalText = r.fullText();
+            // 分段拼接：segs 与 originalText 文本完全一致（buildSegmented 是
+            // fullText 的内部实现）。UI 据此仅对「问题块」段渲染警示黄。
+            auto segmented = r.buildSegmented();
+            originalText = r.fullTextOf(segmented);
+            segs = std::move(segmented.segs);
             blocks = r.blocks;
             // 可信度：各识别块置信度的算术平均
             if (!r.blocks.empty()) {
@@ -844,11 +895,22 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 for (const auto& b : r.blocks) sum += b.confidence;
                 confidence = sum / static_cast<double>(r.blocks.size());
                 hasConfidence = true;
+                // 低于阈值 → 标记低可信度，UI 黄色高亮提示人工审核
+                lowConfidence = confidence < kLowConfidenceThreshold;
+                // l/1 混淆检测：任一块含「字母间 1」（如 fu1Text）也标记需审核。
+                // 不自动替换（无法确定原图是单个 l 还是被吞的 ll），只提示人工核对。
+                if (!lOneSuspect) {
+                    for (const auto& b : r.blocks)
+                        if (ocr_qf::looksLikeOneForEll(b.text)) { lOneSuspect = true; break; }
+                }
             }
         } else {
             originalText = txt;
-            // 剪贴板文字输入无识别块，无可信度
+            segs.clear(); // 剪贴板文字输入无块级信息，原文整体按正常色渲染
+            // 剪贴板文字输入无识别块，无可信度（也无需低可信度/l1 高亮）
             hasConfidence = false;
+            lowConfidence = false;
+            lOneSuspect = false;
         }
 
         if (!originalText.empty() && !cfg.target_lang.empty() && cfg.enable_translate) {
@@ -996,6 +1058,9 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
     //    提亮到 (110,170,255) 后，在 surface 上达 6.31:1、在背景上达 7.35:1，均达标。
     //    primary 仍保留用于填充/按钮等非文字强调，避免改变整体配色。
     const auto thAccent = components::theme::color(110.0f / 255.0f, 170.0f / 255.0f, 1.0f);
+    // ── 低可信度警示色：琥珀黄。用于「可信度偏低」的高亮（警示横幅文字 + 可信度磁贴），
+    //    与 thAccent 蓝色强调区分，提示用户该结果需人工审核。
+    const auto thWarn = components::theme::color(255.0f / 255.0f, 193.0f / 255.0f, 7.0f / 255.0f);
 
     // ── 全局基准字号：所有文本按 13.0 为基准等比缩放 ──
     const float fs = rs.cfg.font_size;          // 用户可调基准字号
@@ -1327,8 +1392,56 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             hint("hint_rec", "截图：弹出全屏选择层，左键单击取窗口/元素或长按拖拽框选，Esc/右键取消。粘贴：读取剪贴板中的图片/文字。");
                         });
 
+                        // ── 需审核标志：OCR 平均可信度低于阈值、或存在疑似 l/1 混淆块。
+                        //    仅用于结果卡片顶部警示横幅（概览提示）；原文与磁贴不再整体变色，
+                        //    问题定位由原文中「按块着色」的警示黄段承担。
+                        const bool needReview = rs.hasConfidence && (rs.lowConfidence || rs.lOneSuspect);
+
                         // ── 卡片 3：结果 ──
                         addCard("card_result", "识别结果", [&]() {
+                            // ── 需审核警示横幅：置顶黄色提示，提醒用户结果可靠性不足、需人工审核。
+                            //    文案与实际标黄范围对齐：仅当存在具体可疑块时才提示「已标黄」。
+                            if (needReview) {
+                                // 是否存在具体问题块（块级低置信度或 l/1 嫌疑）
+                                bool hasBlockIssue = false;
+                                if (rs.hasConfidence && !rs.segs.empty()) {
+                                    for (const auto& b : rs.blocks)
+                                        if (b.confidence < kBlockLowConfidenceThreshold ||
+                                            ocr_qf::looksLikeOneForEll(b.text)) { hasBlockIssue = true; break; }
+                                }
+                                char warnBuf[112];
+                                if (rs.lOneSuspect && !rs.lowConfidence) {
+                                    std::snprintf(warnBuf, sizeof(warnBuf),
+                                                  "⚠ 检测到疑似 l/1 混淆（如 1 误识为 l），问题处已标黄，建议人工核对");
+                                } else if (rs.lOneSuspect && rs.lowConfidence) {
+                                    std::snprintf(warnBuf, sizeof(warnBuf),
+                                                  "⚠ 可信度较低（%.0f%%）且疑似 l/1 混淆，问题处已标黄，建议人工核对",
+                                                  rs.confidence * 100.0);
+                                } else if (hasBlockIssue) {
+                                    std::snprintf(warnBuf, sizeof(warnBuf),
+                                                  "⚠ 部分行可信度较低，问题行已标黄，建议人工核对");
+                                } else {
+                                    std::snprintf(warnBuf, sizeof(warnBuf),
+                                                  "⚠ 识别可信度较低（%.0f%%），结果可能有误，建议人工核对",
+                                                  rs.confidence * 100.0);
+                                }
+                                ui2.stack("warn_conf_row").width(inW).height(34.0f)
+                                   .content([&] {
+                                    // 底色垫底（rect 填满），文字叠放其上居中
+                                    ui2.rect("warn_conf_bg")
+                                       .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+                                       .color(components::theme::withAlpha(thWarn, 0.16f))
+                                       .radius(8.0f).build();
+                                    ui2.text("warn_conf_txt")
+                                       .text(warnBuf).fontSize(font(13.0f)).fontWeight(700)
+                                       .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+                                       .wrap(true)
+                                       .color(thWarn)
+                                       .horizontalAlign(core::HorizontalAlign::Center)
+                                       .verticalAlign(core::VerticalAlign::Center).build();
+                                }).build();
+                            }
+
                             // 复制按钮放在卡片最上方，避免 OCR/译文很长时按钮被推到底部、需要滚动很久才能点到。
                             // 两个按钮水平并排（row），节省垂直空间。
                             // 用主题强调色（primary，蓝色）区别于「截图选项」的中性输入按钮。
@@ -1377,10 +1490,54 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                             ui2.text("lbl_orig").text("── 原文 ──").fontSize(font(12.0f))
                                .color(components::theme::withOpacity(th.text, 0.72f))
                                .horizontalAlign(core::HorizontalAlign::Left).build();
-                            ui2.text("txt_orig")
-                               .text(rs.originalText.empty() ? "(无)" : rs.originalText)
-                               .fontSize(font(13.0f)).width(core::SizeValue::fill())
-                               .maxLines(0).wrap(true).color(th.text).build();
+                            // ── 原文渲染：仅对「问题块」段着警示黄，其余段保持正常色 ──
+                            // 问题块判定（与顶部横幅同源）：
+                            //   · 块级低置信度：单块 confidence < kBlockLowConfidenceThreshold
+                            //   · l/1 混淆嫌疑：块文本含「字母间 1」（如 fu1Text）
+                            // 无分段信息（剪贴板文字/旧数据）或无可疑块时，原文整体正常色。
+                            auto blockIsSuspicious = [&](const ocr_qf::OcrBlock& b) {
+                                return b.confidence < kBlockLowConfidenceThreshold ||
+                                       ocr_qf::looksLikeOneForEll(b.text);
+                            };
+                            const bool hasSegs = rs.hasConfidence && !rs.segs.empty() &&
+                                                 rs.segs.size() == rs.blocks.size();
+                            bool anySuspicious = false;
+                            if (hasSegs) {
+                                for (size_t i = 0; i < rs.segs.size(); ++i) {
+                                    const int bi = rs.segs[i].blockIndex;
+                                    if (bi >= 0 && bi < static_cast<int>(rs.blocks.size()) &&
+                                        blockIsSuspicious(rs.blocks[bi])) { anySuspicious = true; break; }
+                                }
+                            }
+                            if (rs.originalText.empty()) {
+                                ui2.text("txt_orig").text("(无)")
+                                   .fontSize(font(13.0f)).width(core::SizeValue::fill())
+                                   .maxLines(0).wrap(true).color(th.text).build();
+                            } else if (hasSegs && anySuspicious) {
+                                // 按块分段渲染：问题块段警示黄，正常块段正常色。
+                                // 段内换行（\n）保留在段文本里，视觉上与整体渲染一致。
+                                ui2.column("orig_segs").width(core::SizeValue::fill()).gap(0.0f)
+                                   .content([&] {
+                                    for (size_t i = 0; i < rs.segs.size(); ++i) {
+                                        const int bi = rs.segs[i].blockIndex;
+                                        const bool suspect = bi >= 0 &&
+                                            bi < static_cast<int>(rs.blocks.size()) &&
+                                            blockIsSuspicious(rs.blocks[bi]);
+                                        ui2.text("orig_seg_" + std::to_string(i))
+                                           .text(rs.segs[i].text)
+                                           .fontSize(font(13.0f))
+                                           .width(core::SizeValue::fill())
+                                           .maxLines(0).wrap(true)
+                                           .color(suspect ? thWarn : th.text).build();
+                                    }
+                                }).build();
+                            } else {
+                                // 无可疑块（或无分段信息）：整体正常色，不做任何变色
+                                ui2.text("txt_orig")
+                                   .text(rs.originalText)
+                                   .fontSize(font(13.0f)).width(core::SizeValue::fill())
+                                   .maxLines(0).wrap(true).color(th.text).build();
+                            }
 
                             ui2.text("lbl_trans").text("── 译文 ──").fontSize(font(12.0f))
                                .color(components::theme::withOpacity(th.text, 0.72f))
@@ -1395,8 +1552,11 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                         addCard("card_metrics", "性能指标", [&]() {
                             const float gap = 10.0f;
                             const float third = (inW - 2.0f * gap) / 3.0f;
+                            // valueColorOverride：非空则用它渲染数值（如低可信度用警示黄），
+                            // 否则按 emphasize 决定（强调=白字，普通=蓝强调字）。
                             auto tile = [&](const std::string& id, const char* label,
-                                            const std::string& value, bool emphasize) {
+                                            const std::string& value, bool emphasize,
+                                            const core::Color* valueColorOverride = nullptr) {
                                 auto t = ui2.stack(id)
                                     .width(third).height(52.0f);
                                 t.content([&] {
@@ -1413,10 +1573,13 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                            .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
                                            .color(components::theme::withOpacity(th.text, 0.72f))
                                            .horizontalAlign(core::HorizontalAlign::Center).build();
+                                        const core::Color valColor = valueColorOverride
+                                            ? *valueColorOverride
+                                            : (emphasize ? th.text : thAccent);
                                         ui2.text(id + ".value")
                                            .text(value).fontSize(font(15.0f)).fontWeight(700)
                                            .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
-                                           .color(emphasize ? th.text : thAccent)
+                                           .color(valColor)
                                            .horizontalAlign(core::HorizontalAlign::Center).build();
                                     });
                                 });
@@ -1427,6 +1590,8 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                 ui2.column("mcol_1").width(third).gap(gap)
                                    .alignItems(core::Align::CENTER).content([&] {
                                         tile("m_start", "引擎启动", fmtMs(rs.engineStartMs), false);
+                                        // 可信度磁贴保持正常样式（不再整体变色）：
+                                        // 问题定位靠原文中按块着色的警示黄段，磁贴只作数值展示。
                                         tile("m_conf", "可信度", fmtConfidence(rs), false);
                                     });
                                 ui2.column("mcol_2").width(third).gap(gap)
@@ -1541,28 +1706,31 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                 "开启后点「X」缩进托盘驻留，仅托盘右键「退出」才退出；开关在下次启动时生效。");
                         });
 
-                        // AI 识别卡：仅当已配置 AI API URL（AI 引擎可用）时才显示，
-                        // 主 zip 默认未配置 AI → 隐藏整卡，减少无关选项。
-                        if (engineAvailable(rs.cfg, ocr_qf::EngineType::AI)) {
-                            addCard("card_ai", "AI 识别", [&]() {
-                                auto segAi = components::segmented(ui2, "seg_ai_provider");
-                                // 5 个分段，长标签（OpenAiCompatible）在大字号下会互相重叠：
-                                // 用简短名 "OpenAI" 并把字号基数降到 11，保证大字号下不溢出。
-                                segAi.items({"OpenAI", "Doubao", "Kimi", "Zhipu", "Ollama"})
-                                      .selected(static_cast<int>(st.cfg.ai_provider))
-                                      .size(inW, 38.0f).fontSize(font(11.0f)).theme(th);
-                                segAi.onChange([&st](int idx) {
-                                    std::lock_guard<std::mutex> lock(g_stateMtx);
-                                    st.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
-                                    ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
-                                    app::requestUpdate();
-                                });
-                                segAi.build();
-                                addInput("set_ai_url", "AI API URL", st.cfg.ai_api_url);
-                                addInput("set_ai_key", "AI API Key", st.cfg.ai_api_key);
-                                addInput("set_ai_model", "AI 模型名", st.cfg.ai_model);
+                        // AI 识别卡：始终显示（不再以「URL 已配置」为显示前提）。
+                        // 旧逻辑用 engineAvailable(AI)（即 ai_api_url 非空）做门槛，会形成死循环：
+                        // URL 为空 → 卡片隐藏 → 没地方填 URL → AI 永远不可用。
+                        // 改为常显，默认空值，用户可主动配置；配好 URL 后 AI 引擎才进入识别页引擎列表。
+                        addCard("card_ai", "AI 识别", [&]() {
+                            auto segAi = components::segmented(ui2, "seg_ai_provider");
+                            // 5 个分段，长标签（OpenAiCompatible）在大字号下会互相重叠：
+                            // 用简短名 "OpenAI" 并把字号基数降到 11，保证大字号下不溢出。
+                            segAi.items({"OpenAI", "Doubao", "Kimi", "Zhipu", "Ollama"})
+                                  .selected(static_cast<int>(st.cfg.ai_provider))
+                                  .size(inW, 38.0f).fontSize(font(11.0f)).theme(th);
+                            segAi.onChange([&st](int idx) {
+                                std::lock_guard<std::mutex> lock(g_stateMtx);
+                                st.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
+                                ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                app::requestUpdate();
                             });
-                        }
+                            segAi.build();
+                            addInput("set_ai_url", "AI API URL", st.cfg.ai_api_url,
+                                    "OpenAI 兼容 vision 接口地址（如 http://127.0.0.1:11434/v1/chat/completions）。填写后 AI 引擎才会出现在识别页引擎列表。");
+                            addInput("set_ai_key", "AI API Key", st.cfg.ai_api_key,
+                                    "可选。本地服务（如 Ollama）通常留空；云端 API 填对应的密钥。");
+                            addInput("set_ai_model", "AI 模型名", st.cfg.ai_model,
+                                    "视觉模型名称（如 qwen2.5-vl、gpt-4o、glm-4v 等）。");
+                        });
 
                         // 引擎路径卡：只列出「已安装引擎」的路径项。
                         // 主 zip 仅自带 onnx → 只剩 2 个输入框（onnx 模型目录 + onnxruntime.dll），
@@ -1586,6 +1754,58 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                                     addInput("set_onnx_model", "onnx 模型目录（det/rec）", st.cfg.onnx_model_dir);
                                     addInput("set_onnx_runtime", "onnxruntime.dll 路径", st.cfg.onnx_runtime,
                                             "留空则自动探测系统路径");
+
+                                    // ── 分块检测（det tiling）──
+                                    // 大图按块分别过 det 再跨块去重，绕开 960px 缩放上限，
+                                    // 提升整屏/大图场景的小字检出率。默认关闭（0）。
+                                    addCheckboxWithTip("chk_det_tile", "大图分块检测（onnx）",
+                                        st.cfg.det_tile_size > 0,
+                                        [&st](bool on) {
+                                            std::lock_guard<std::mutex> lock(g_stateMtx);
+                                            // 开 → 恢复推荐默认 512；关 → 0（整图检测）
+                                            st.cfg.det_tile_size = on ? 512 : 0;
+                                            ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                            app::requestUpdate();
+                                        },
+                                        "开启后，宽或高超过 1200px 的图按块分别检测再合并，"
+                                        "小字更准但耗时增加；仅 onnx 引擎生效。");
+
+                                    // 块大小输入：int 语义，手动构造输入框（addInput 绑定的是 string&）。
+                                    // onChange 解析 + 钳制 64~4096 后写 st.cfg；非法输入不写入。
+                                    // ⓘ 浮层必须包在列容器内（相对列原点定位），与 addInput 带 tip 的写法一致。
+                                    ui2.column("set_det_tile_size.wrap").width(inW).gap(8.0f)
+                                       .content([&] {
+                                        ui2.text("set_det_tile_size.label")
+                                           .text("分块块大小（px）").fontSize(font(12.0f))
+                                           .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
+                                           .color(components::theme::withOpacity(th.text, 0.72f))
+                                           .horizontalAlign(core::HorizontalAlign::Left).build();
+                                        auto tileIn = components::input(ui2, "set_det_tile_size");
+                                        {
+                                            char tileBuf[16];
+                                            std::snprintf(tileBuf, sizeof(tileBuf), "%d", st.cfg.det_tile_size);
+                                            tileIn.size(inW, 34.0f).fontSize(font(13.0f))
+                                                  .value(tileBuf).placeholder("512").theme(th);
+                                        }
+                                        tileIn.onChange([&st](const std::string& v) {
+                                            std::lock_guard<std::mutex> lock(g_stateMtx);
+                                            try {
+                                                int parsed = std::stoi(v);
+                                                // 钳制到引擎支持的 64~4096（0 保留为「关闭」语义）
+                                                if (parsed == 0) st.cfg.det_tile_size = 0;
+                                                else st.cfg.det_tile_size = std::max(64, std::min(4096, parsed));
+                                            } catch (...) {
+                                                // 非法输入：不改动配置
+                                            }
+                                            ocr_qf::saveConfig(exeDir() + "config.ini", st.cfg);
+                                            app::requestUpdate();
+                                        });
+                                        tileIn.build();
+                                        addInfo("set_det_tile_size",
+                                                "推荐 512。范围 64~4096，超范围自动钳制；0 = 关闭分块。改动后下次识别生效。",
+                                                16.0f, 16.0f);
+                                       })
+                                       .build();
                                 }
                             });
                         }

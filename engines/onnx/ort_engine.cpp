@@ -18,6 +18,7 @@
 #include "deps/include/opencv2/imgproc.hpp"
 #include "deps/src/pyclipper/clipper.hpp"
 #include "char_dict.hpp"
+#include "det_tile.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -46,6 +47,17 @@ constexpr float kStd[3] = {0.229f, 0.224f, 0.225f};
 constexpr int kRecH = 48;
 constexpr int kMaxImgW = 3200;
 constexpr int kDictSize = 6904;
+
+// ── 分块检测（det tiling）参数 ──
+// 任一维度超过该尺寸才启用分块：小图整图检测本就低于 960 缩放阈值，分块无收益。
+constexpr int kTileMinDim = 1200;
+// 分块块大小上下限（防御性钳制；UI 侧另有 0~4096 约束）
+constexpr int kTileMin = 64;
+constexpr int kTileMax = 4096;
+// 跨块去重的 IoU 阈值：重叠区同一框被两块检出时 IoU 较高（实测分块边界
+// 处约 0.3~0.5），相邻不重叠的文字框 IoU 通常 <0.2。取 0.3 既能消解
+// 分块边界重复检出，又不会误并相邻文字行。
+constexpr double kTileDedupIou = 0.3;
 
 constexpr const char* kInputName = "x";
 constexpr const char* kOutputName = "fetch_name_0";
@@ -221,6 +233,9 @@ bool OnnxEngine::start(const AppConfig& cfg) {
     detModelPath_ = modelDir + "det/det.onnx";
     recModelPath_ = modelDir + "rec/rec.onnx";
 
+    // 分块块大小快照：0/负值 = 关闭（整图检测）。recognize 内还会再钳制一次。
+    tileCfgSize_ = cfg.det_tile_size;
+
     OrtStatus* st = ort_->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "ocr_qf", &env_);
     if (st) { ort_->ReleaseStatus(st); return false; }
 
@@ -298,7 +313,7 @@ OnnxEngine::DetResize OnnxEngine::detResize(int h, int w) {
 
 std::vector<std::vector<std::pair<int, int>>> OnnxEngine::detPostprocess(
         const float* bitmap, int nh, int nw, int srcW, int srcH,
-        const DetResize& rs) {
+        const DetResize& rs, std::vector<double>* scores) {
     // 二值化：pred > thresh（paddlex segmentation）
     cv::Mat mask(nh, nw, CV_8UC1, cv::Scalar(0));
     for (int y = 0; y < nh; ++y)
@@ -341,6 +356,8 @@ std::vector<std::vector<std::pair<int, int>>> OnnxEngine::detPostprocess(
         cv::Scalar m = cv::mean(bitmapSub(cv::Rect(xmin, ymin, mw, mh)), subMask);
         double score = static_cast<double>(m.val[0]);
         if (kBoxThresh > score) continue;
+        // 记录框置信度（供分块去重 NMS 排序；整图路径不传 scores 则无额外开销）
+        if (scores) scores->push_back(score);
 
         // unclip（pyclipper，distance = area * unclip_ratio / length）
         std::vector<double> xs{box4[0].x, box4[1].x, box4[2].x, box4[3].x};
@@ -378,6 +395,64 @@ std::vector<std::vector<std::pair<int, int>>> OnnxEngine::detPostprocess(
         result.push_back(polyOrig);
     }
     return result;
+}
+
+// ════════════════════ 分块检测（det tiling）════════════════════
+// 单个分块：tile（原图坐标）→ 框列表（原图坐标 + 置信度）。
+// 关键点：块边长 ≤kLimitSideLen 时跳过 resize，让块以原始分辨率进 det，
+// 这正是分块相对整图检测的核心收益（绕开 960px 缩放上限）。
+// 要求调用方已持有 mtx_。
+
+bool OnnxEngine::detectOneTile(const det_tile::TileRect& tile, const cv::Mat& img,
+                               std::vector<det_tile::Poly>& polys) {
+    // 1. 截取块（坐标钳制在图内）
+    int x0 = std::max(0, std::min(tile.x0, img.cols));
+    int y0 = std::max(0, std::min(tile.y0, img.rows));
+    int x1 = std::max(x0, std::min(tile.x1, img.cols));
+    int y1 = std::max(y0, std::min(tile.y1, img.rows));
+    if (x1 <= x0 || y1 <= y0) return false;
+    cv::Mat sub = img(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+    int subH = sub.rows, subW = sub.cols;
+
+    // 2. resize：仅当块超过 det 缩放上限才缩（否则保持原分辨率）
+    DetResize rs = detResize(subH, subW);
+    bool needResize = (rs.nh != subH || rs.nw != subW);
+    cv::Mat resized;
+    if (needResize) cv::resize(sub, resized, cv::Size(rs.nw, rs.nh), 0, 0, cv::INTER_LINEAR);
+    const cv::Mat& r = needResize ? resized : sub;
+    int nh = r.rows, nw = r.cols;
+
+    // 3. normalize（HWC→CHW，BGR→RGB）+ ORT det
+    std::vector<float> chw(static_cast<size_t>(3) * nh * nw);
+    for (int y = 0; y < nh; ++y)
+        for (int x = 0; x < nw; ++x) {
+            cv::Vec3b px = r.at<cv::Vec3b>(y, x);
+            chw[0 * nh * nw + y * nw + x] = (static_cast<float>(px[2]) * kDetScale - kMean[0]) / kStd[0];
+            chw[1 * nh * nw + y * nw + x] = (static_cast<float>(px[1]) * kDetScale - kMean[1]) / kStd[1];
+            chw[2 * nh * nw + y * nw + x] = (static_cast<float>(px[0]) * kDetScale - kMean[2]) / kStd[2];
+        }
+    OrtValue* detOut = runSession(detSession_, chw.data(), chw.size() * sizeof(float),
+                                  {1, 3, nh, nw});
+    if (!detOut) return false;
+    float* pred = nullptr;
+    OrtStatus* st = ort_->GetTensorMutableData(detOut, reinterpret_cast<void**>(&pred));
+    if (st || !pred) {
+        ort_->ReleaseValue(detOut);
+        return false;
+    }
+    std::vector<double> boxScores;
+    auto raw = detPostprocess(pred, nh, nw, subW, subH, rs, &boxScores);
+    ort_->ReleaseValue(detOut);
+
+    // 4. 坐标映射回原图 + 打包（块局部 → 原图偏移）
+    for (size_t i = 0; i < raw.size(); ++i) {
+        det_tile::Poly p;
+        p.score = (i < boxScores.size()) ? boxScores[i] : 0.0;
+        for (auto& pt : raw[i])
+            p.pts.push_back({pt.first + x0, pt.second + y0});
+        polys.push_back(std::move(p));
+    }
+    return true;
 }
 
 // ════════════════════ crop ════════════════════
@@ -471,40 +546,70 @@ OcrResult OnnxEngine::recognize(const std::vector<unsigned char>& image_data) {
     }
     int H = img.rows, W = img.cols;
 
-    // 2. det resize + normalize (HWC→CHW)
-    DetResize rs = detResize(H, W);
-    cv::Mat resized;
-    cv::resize(img, resized, cv::Size(rs.nw, rs.nh), 0, 0, cv::INTER_LINEAR);
+    // 2. det：整图（原行为）或分块滑窗（det_tile_size>0 且图超过分块阈值）。
+    //    分块绕开 det 960px 缩放上限：每块以原始分辨率进 det，小字不再被缩糊。
+    //    跨块去重（IoU 贪心 NMS）消解重叠区的重复检出。
+    const int tileSize = std::max(0, std::min(tileCfgSize_, kTileMax));
+    const bool doTile = (tileSize >= kTileMin)
+                        && (W > kTileMinDim || H > kTileMinDim);
+    std::vector<std::vector<std::pair<int, int>>> polys;
 
-    int nh = rs.nh, nw = rs.nw;
-    std::vector<float> chw(static_cast<size_t>(3) * nh * nw);
-    const cv::Mat& r = resized;
-    for (int y = 0; y < nh; ++y)
-        for (int x = 0; x < nw; ++x) {
-            cv::Vec3b px = r.at<cv::Vec3b>(y, x);
-            chw[0 * nh * nw + y * nw + x] = (static_cast<float>(px[2]) * kDetScale - kMean[0]) / kStd[0];
-            chw[1 * nh * nw + y * nw + x] = (static_cast<float>(px[1]) * kDetScale - kMean[1]) / kStd[1];
-            chw[2 * nh * nw + y * nw + x] = (static_cast<float>(px[0]) * kDetScale - kMean[2]) / kStd[2];
+    if (doTile) {
+        auto tiles = det_tile::planTiles(W, H, tileSize);
+        std::vector<det_tile::Poly> all;
+        bool anyOk = false;
+        for (auto& t : tiles) {
+            std::vector<det_tile::Poly> tilePolys;
+            if (detectOneTile(t, img, tilePolys)) {
+                anyOk = true;
+                for (auto& p : tilePolys) all.push_back(std::move(p));
+            }
         }
+        if (!anyOk) {
+            result.ok = false;
+            result.error = "det tile ORT run failed";
+            return result;
+        }
+        // 跨块去重：重叠区同一框被两块检出 → 保留置信度高者
+        auto keep = det_tile::dedupByIou(all, kTileDedupIou);
+        polys.reserve(keep.size());
+        for (size_t k : keep) polys.push_back(all[k].pts);
+    } else {
+        // 整图路径（与原实现一致）
+        DetResize rs = detResize(H, W);
+        cv::Mat resized;
+        cv::resize(img, resized, cv::Size(rs.nw, rs.nh), 0, 0, cv::INTER_LINEAR);
 
-    // 3. ORT det（dataLen 为字节数 = 元素数 * sizeof(float)）
-    OrtValue* detOut = runSession(detSession_, chw.data(), chw.size() * sizeof(float),
-                                  {1, 3, nh, nw});
-    if (!detOut) {
-        result.ok = false;
-        result.error = "det ORT run failed";
-        return result;
-    }
-    float* pred = nullptr;
-    OrtStatus* st = ort_->GetTensorMutableData(detOut, reinterpret_cast<void**>(&pred));
-    if (st || !pred) {
+        int nh = rs.nh, nw = rs.nw;
+        std::vector<float> chw(static_cast<size_t>(3) * nh * nw);
+        const cv::Mat& r = resized;
+        for (int y = 0; y < nh; ++y)
+            for (int x = 0; x < nw; ++x) {
+                cv::Vec3b px = r.at<cv::Vec3b>(y, x);
+                chw[0 * nh * nw + y * nw + x] = (static_cast<float>(px[2]) * kDetScale - kMean[0]) / kStd[0];
+                chw[1 * nh * nw + y * nw + x] = (static_cast<float>(px[1]) * kDetScale - kMean[1]) / kStd[1];
+                chw[2 * nh * nw + y * nw + x] = (static_cast<float>(px[0]) * kDetScale - kMean[2]) / kStd[2];
+            }
+
+        // ORT det（dataLen 为字节数 = 元素数 * sizeof(float)）
+        OrtValue* detOut = runSession(detSession_, chw.data(), chw.size() * sizeof(float),
+                                      {1, 3, nh, nw});
+        if (!detOut) {
+            result.ok = false;
+            result.error = "det ORT run failed";
+            return result;
+        }
+        float* pred = nullptr;
+        OrtStatus* st = ort_->GetTensorMutableData(detOut, reinterpret_cast<void**>(&pred));
+        if (st || !pred) {
+            ort_->ReleaseValue(detOut);
+            result.ok = false;
+            result.error = "det output read failed";
+            return result;
+        }
+        polys = detPostprocess(pred, nh, nw, W, H, rs);
         ort_->ReleaseValue(detOut);
-        result.ok = false;
-        result.error = "det output read failed";
-        return result;
     }
-    auto polys = detPostprocess(pred, nh, nw, W, H, rs);
-    ort_->ReleaseValue(detOut);
 
     if (polys.empty()) {
         result.ok = true;
@@ -563,7 +668,7 @@ OcrResult OnnxEngine::recognize(const std::vector<unsigned char>& image_data) {
         return result;
     }
     float* probs = nullptr;
-    st = ort_->GetTensorMutableData(recOut, reinterpret_cast<void**>(&probs));
+    OrtStatus* st = ort_->GetTensorMutableData(recOut, reinterpret_cast<void**>(&probs));
     if (st || !probs) {
         ort_->ReleaseValue(recOut);
         result.ok = false;
@@ -609,6 +714,9 @@ OcrResult OnnxEngine::recognize(const std::vector<unsigned char>& image_data) {
         result.blocks.push_back(std::move(blk));
     }
     ort_->ReleaseValue(recOut);
+    // 检测框原始顺序（findContours）不代表阅读顺序，
+    // 这里按 行聚类→行内 x→行按 y 重排，保证 fullText 输出可读。
+    result.sortInReadingOrder();
     result.ok = true;
     return result;
 }

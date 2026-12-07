@@ -131,6 +131,12 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.onnx_model_dir = val;
         } else if (key == "paths.onnx_runtime") {
             cfg.onnx_runtime = val;
+        } else if (key == "det.tile_size") {
+            // 分块检测块大小（像素）。非法/负值回落为 0（关闭），保持旧行为。
+            try {
+                int v = std::stoi(val);
+                cfg.det_tile_size = (v > 0) ? v : 0;
+            } catch (...) { cfg.det_tile_size = 0; }
         } else if (key == "translate.mymemory_email") {
             cfg.mymemory_email = val;
         } else if (key == "translate.online_api_url") {
@@ -166,7 +172,7 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
     return true;
 }
 
-// 将配置写入 key=value 文本文件（全部 20 个 key）
+// 将配置写入 key=value 文本文件（全部 35 个 key）
 bool saveConfig(const std::string& path, const AppConfig& cfg) {
     std::ofstream fout(path);
     if (!fout) return false;
@@ -190,6 +196,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "paths.paddle_model_dir=" << cfg.paddle_model_dir << "\n";
     fout << "paths.onnx_model_dir=" << cfg.onnx_model_dir << "\n";
     fout << "paths.onnx_runtime=" << cfg.onnx_runtime << "\n";
+    fout << "det.tile_size=" << cfg.det_tile_size << "\n";
     fout << "translate.mymemory_email=" << cfg.mymemory_email << "\n";
     fout << "translate.online_api_url=" << cfg.online_api_url << "\n";
     fout << "translate.online_api_key=" << cfg.online_api_key << "\n";

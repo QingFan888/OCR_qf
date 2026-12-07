@@ -214,6 +214,8 @@ OcrResult PaddleEngine::recognize(const std::vector<unsigned char>& pngBytes) {
     if (code == 101) { r.ok = true; return r; }
     if (code != 100) { r.error = "PaddleOCR 返回码 " + std::to_string(code); return r; }
     r.blocks = parseBlocks(jsonArray(resp));
+    // 子进程输出顺序不保证阅读顺序，按行聚类重排
+    r.sortInReadingOrder();
     r.ok = true;
     return r;
 }
