@@ -4,7 +4,7 @@
 
 ## [v1.0.3] - 2026-12-07
 
-排版纠错与识别准确率优化：阅读顺序排序、段落聚合、低置信度/l1 混淆黄色高亮、onnx 大图分块检测、低置信度二次识别与定向增强预处理；GUI 按职责拆分（main.cpp 1900+ 行 → 7 个模块），并新增截图遮罩亮度下调。
+排版纠错与识别准确率优化：阅读顺序排序、段落聚合、低置信度/l1 混淆黄色高亮、onnx 大图分块检测、低置信度二次识别与定向增强预处理；GUI 按职责拆分（main.cpp 1900+ 行 → 7 个模块），并新增结果区清空按钮、原文/译文独立折叠与截图遮罩亮度下调。
 
 ### 新增
 
@@ -19,6 +19,8 @@
 - **ORT 会话选项调优**（`ort_engine.cpp` + `app_config.*`）：start() 中新增 `SetIntraOpNumThreads`（`rec.intra_threads`，0=自动/物理核数，1~256）、`SetSessionGraphOptimizationLevel`（`rec.graph_opt`，0=ORT_ALL 默认 / 1=ORT_EXTENDED）与 `EnableMemPattern`（内存模式优化，固定 H=48 的 rec 输入受益）。实测 32 核机器 800×640 图：默认 32 线程 ocr ~381ms，设 4 线程 ~56ms、8 线程 ~49ms（**约 8 倍提速**）；ORT_EXTENDED 对 tiny 模型无收益（保持 0）。GUI「设置 → 引擎」页新增「扩展图优化」开关与「推理线程数」输入框（0=自动）。会话选项只在 CreateSession 时生效，**改配置需重启引擎**。
 - **GUI 代码拆分**（`app/ui/`）：原 `app/main.cpp` 1900+ 行按职责拆为 7 个文件——`ui_state`（状态/锁/引擎缓存/配置）、`ui_flow`（runFlow/doWork/剪贴板/Toast/刷新线程）、`ui_names`（名称表）、`ui_widgets`（卡片/ⓘ 提示/输入框/复选框）、`ui_recognize_page`（识别页）、`ui_settings_page`（设置页）、`ui_external_page`（外部入口页）；`main.cpp` 仅保留入口 + compose 骨架 + 侧边栏（约 325 行）。页面渲染统一 `renderXxxPage(ui, rs, live, style, inW)` 接口，跨线程规则与拆分前一致。
 - **配置校验集中化（validateConfig）**（`config/app_config.*`）：新增 `validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、`ui.font_size`/`toast_*` 等），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次——GUI onChange 路径与 CLI/HTTP/DLL 读配置路径共用同一套钳制规则，config.ini 永远合法；设置页三处手动 onChange（块大小/阈值/线程数）改调统一 clamp 函数，消除重复的边界逻辑。纯逻辑部分有独立单元测试 `validate_config_test`（51 断言，含 loadConfig 越界回落与 saveConfig 落盘钳制）。
+- **结果区「清空」按钮**（`app/ui/ui_recognize_page.cpp`）：复制按钮行由 2 个等分（`halfW`）改为 3 个等分（`thirdW = (inW - 2*btnGap)/3`，字号 14→13），新增「清空」（图标 `0xF1F8`，中性主题）。点击清空 `originalText` / `translatedText` / `blocks` / `segs` / `confidence` / `hasConfidence` / `lowConfidence` / `lOneSuspect` / `translationOk` 与五个耗时字段，并重置折叠状态，状态栏置「已清空识别结果」；性能磁贴归零后显示 `—`。
+- **原文 / 译文独立折叠展开**（`app/ui/ui_recognize_page.cpp` + `ui_state.*`）：`AppState` / `RenderState` 各新增 `collapseOrig` / `collapseTrans`（`snapshotState()` 同步）。原文与译文各改为「标签行（`── 原文 ──` + 右侧 `btn_fold_orig` / `btn_fold_trans`，56×24）+ 内容区」结构，折叠时仅隐藏内容区、标签行保留；两区块互不影响，清空结果时一并复位为展开。
 - **截图遮罩变暗程度下调**（`app/screen_capture.cpp`）：暗化系数 `kDim` 由 100（≈0.39 亮度）提升至 150（≈0.59 亮度），选区外区域按 `kDim/255` 等比压暗三通道（不改色彩比例）。保留「选区明亮、选区外变暗」的对比语义，同时框选取景时能看清周围内容。
 - **测试**：新增 `reading_order_test`（20 断言）、`text_fix_test`（12 断言）、`tile_dedup_test`（22 断言）、`refine_select_test`（15 断言）、`block_dedup_test`（28 断言）、`validate_config_test`（51 断言）、`capture_cancel_test`（截图取消 2 场景）；全部 PASS。
 

@@ -170,17 +170,17 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
             }).build();
         }
 
-        // 复制按钮放在卡片最上方，避免 OCR/译文很长时按钮被推到底部、需要滚动很久才能点到。
-        // 两个按钮水平并排（row），节省垂直空间。
-        // 用主题强调色（primary，蓝色）区别于「截图选项」的中性输入按钮。
+        // 复制/清空按钮放在卡片最上方，避免 OCR/译文很长时按钮被推到底部、需要滚动很久才能点到。
+        // 三个按钮水平并排（row），节省垂直空间。
+        // 复制按钮用主题强调色（primary，蓝色）；清空为中性主题，与其区分。
         const float btnGap = 8.0f;
-        const float halfW = (inW - btnGap) / 2.0f;
+        const float thirdW = (inW - 2.0f * btnGap) / 3.0f;
 
         ui.row("btn_copy_row").width(inW).gap(btnGap)
            .content([&] {
             auto btnCopyOcr = components::button(ui, "btn_copy_ocr");
             btnCopyOcr.icon(0xF0C5).text("复制OCR内容")
-                   .size(halfW, 38.0f).fontSize(widgets::scaledFont(style.fs, 14.0f)).theme(th, true);
+                   .size(thirdW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, true);
             btnCopyOcr.onClick([&live]() {
                 std::string text;
                 {
@@ -198,7 +198,7 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
 
             auto btnCopyTrans = components::button(ui, "btn_copy_trans");
             btnCopyTrans.icon(0xF0C5).text("复制翻译")
-                   .size(halfW, 38.0f).fontSize(widgets::scaledFont(style.fs, 14.0f)).theme(th, true);
+                   .size(thirdW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, true);
             btnCopyTrans.onClick([&live]() {
                 std::string text;
                 {
@@ -213,16 +213,39 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 }
             });
             btnCopyTrans.build();
+
+            // 清空：清除当前显示的所有识别结果内容（原文/译文/块/分段/
+            // 可信度/警示标志/性能磁贴），并重置折叠状态。性能磁贴归零后
+            // 显示 "—"（fmtMs/fmtConfidence 对 0 值的行为见其实现）。
+            auto btnClear = components::button(ui, "btn_clear");
+            btnClear.icon(0xF1F8).text("清空")
+                   .size(thirdW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, false);
+            btnClear.onClick([&live]() {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                live.originalText.clear();
+                live.translatedText.clear();
+                live.blocks.clear();
+                live.segs.clear();
+                live.confidence = 0.0;
+                live.hasConfidence = false;
+                live.lowConfidence = false;
+                live.lOneSuspect = false;
+                live.translationOk = false;
+                live.engineStartMs = 0.0;
+                live.ocrMs = 0.0;
+                live.engineStopMs = 0.0;
+                live.translateMs = 0.0;
+                live.totalMs = 0.0;
+                live.collapseOrig = false;
+                live.collapseTrans = false;
+                live.status = "已清空识别结果";
+                app::requestUpdate();
+            });
+            btnClear.build();
         }).build();
 
-        ui.text("lbl_orig").text("── 原文 ──").fontSize(widgets::scaledFont(style.fs, 12.0f))
-           .color(components::theme::withOpacity(th.text, 0.72f))
-           .horizontalAlign(core::HorizontalAlign::Left).build();
-        // ── 原文渲染：仅对「问题块」段着警示黄，其余段保持正常色 ──
-        // 问题块判定（与顶部横幅同源）：
-        //   · 块级低置信度：单块 confidence < kBlockLowConfidenceThreshold
-        //   · l/1 混淆嫌疑：块文本含「字母间 1」（如 fu1Text）
-        // 无分段信息（剪贴板文字/旧数据）或无可疑块时，原文整体正常色。
+        // ── 问题块判定（与顶部横幅同源）：块级低置信度 或 l/1 混淆嫌疑。
+        //    仅用于原文分段渲染的「按块着色」：问题块段警示黄，其余正常色。
         auto blockIsSuspicious = [&](const ocr_qf::OcrBlock& b) {
             return b.confidence < kBlockLowConfidenceThreshold ||
                    ocr_qf::looksLikeOneForEll(b.text);
@@ -237,43 +260,94 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     blockIsSuspicious(rs.blocks[bi])) { anySuspicious = true; break; }
             }
         }
-        if (rs.originalText.empty()) {
-            ui.text("txt_orig").text("(无)")
-               .fontSize(widgets::scaledFont(style.fs, 13.0f)).width(core::SizeValue::fill())
-               .maxLines(0).wrap(true).color(th.text).build();
-        } else if (hasSegs && anySuspicious) {
-            // 按块分段渲染：问题块段警示黄，正常块段正常色。
-            // 段内换行（\n）保留在段文本里，视觉上与整体渲染一致。
-            ui.column("orig_segs").width(core::SizeValue::fill()).gap(0.0f)
+
+        // ── 原文区块：标签行（含折叠按钮）+ 内容区 ──
+        // 折叠状态存 AppState（collapseOrig），点击标签行右侧按钮切换；
+        // 折叠时只隐藏内容区，标签行保留（用户能看到「原文」仍在）。
+        {
+            const float fs13 = widgets::scaledFont(style.fs, 13.0f);
+            // 标签行：左「── 原文 ──」+ 右折叠按钮（row 内水平排列）。
+            ui.row("orig_head").width(inW).gap(8.0f)
+               .alignItems(core::Align::CENTER)
                .content([&] {
-                for (size_t i = 0; i < rs.segs.size(); ++i) {
-                    const int bi = rs.segs[i].blockIndex;
-                    const bool suspect = bi >= 0 &&
-                        bi < static_cast<int>(rs.blocks.size()) &&
-                        blockIsSuspicious(rs.blocks[bi]);
-                    ui.text("orig_seg_" + std::to_string(i))
-                       .text(rs.segs[i].text)
-                       .fontSize(widgets::scaledFont(style.fs, 13.0f))
-                       .width(core::SizeValue::fill())
-                       .maxLines(0).wrap(true)
-                       .color(suspect ? thWarn : th.text).build();
-                }
+                ui.text("lbl_orig").text("── 原文 ──")
+                   .fontSize(widgets::scaledFont(style.fs, 12.0f))
+                   .color(components::theme::withOpacity(th.text, 0.72f))
+                   .horizontalAlign(core::HorizontalAlign::Left).build();
+                auto btnFold = components::button(ui, "btn_fold_orig");
+                btnFold.text(rs.collapseOrig ? "展开" : "折叠")
+                       .size(56.0f, 24.0f).fontSize(widgets::scaledFont(style.fs, 11.0f))
+                       .theme(th, false);
+                btnFold.onClick([&live]() {
+                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                    live.collapseOrig = !live.collapseOrig;
+                    app::requestUpdate();
+                });
+                btnFold.build();
             }).build();
-        } else {
-            // 无可疑块（或无分段信息）：整体正常色，不做任何变色
-            ui.text("txt_orig")
-               .text(rs.originalText)
-               .fontSize(widgets::scaledFont(style.fs, 13.0f)).width(core::SizeValue::fill())
-               .maxLines(0).wrap(true).color(th.text).build();
+
+            if (!rs.collapseOrig) {
+                if (rs.originalText.empty()) {
+                    ui.text("txt_orig").text("(无)")
+                       .fontSize(fs13).width(core::SizeValue::fill())
+                       .maxLines(0).wrap(true).color(th.text).build();
+                } else if (hasSegs && anySuspicious) {
+                    // 按块分段渲染：问题块段警示黄，正常块段正常色。
+                    // 段内换行（\n）保留在段文本里，视觉上与整体渲染一致。
+                    ui.column("orig_segs").width(core::SizeValue::fill()).gap(0.0f)
+                       .content([&] {
+                        for (size_t i = 0; i < rs.segs.size(); ++i) {
+                            const int bi = rs.segs[i].blockIndex;
+                            const bool suspect = bi >= 0 &&
+                                bi < static_cast<int>(rs.blocks.size()) &&
+                                blockIsSuspicious(rs.blocks[bi]);
+                            ui.text("orig_seg_" + std::to_string(i))
+                               .text(rs.segs[i].text)
+                               .fontSize(fs13)
+                               .width(core::SizeValue::fill())
+                               .maxLines(0).wrap(true)
+                               .color(suspect ? thWarn : th.text).build();
+                        }
+                    }).build();
+                } else {
+                    // 无可疑块（或无分段信息）：整体正常色，不做任何变色。
+                    ui.text("txt_orig")
+                       .text(rs.originalText)
+                       .fontSize(fs13).width(core::SizeValue::fill())
+                       .maxLines(0).wrap(true).color(th.text).build();
+                }
+            }
         }
 
-        ui.text("lbl_trans").text("── 译文 ──").fontSize(widgets::scaledFont(style.fs, 12.0f))
-           .color(components::theme::withOpacity(th.text, 0.72f))
-           .horizontalAlign(core::HorizontalAlign::Left).build();
-        ui.text("txt_trans")
-           .text(rs.translatedText.empty() ? "(无)" : rs.translatedText)
-           .fontSize(widgets::scaledFont(style.fs, 13.0f)).width(core::SizeValue::fill())
-           .maxLines(0).wrap(true).color(th.text).build();
+        // ── 译文区块：标签行（含折叠按钮）+ 内容区 ──
+        {
+            ui.row("trans_head").width(inW).gap(8.0f)
+               .alignItems(core::Align::CENTER)
+               .content([&] {
+                ui.text("lbl_trans").text("── 译文 ──")
+                   .fontSize(widgets::scaledFont(style.fs, 12.0f))
+                   .color(components::theme::withOpacity(th.text, 0.72f))
+                   .horizontalAlign(core::HorizontalAlign::Left).build();
+                auto btnFold = components::button(ui, "btn_fold_trans");
+                btnFold.text(rs.collapseTrans ? "展开" : "折叠")
+                       .size(56.0f, 24.0f).fontSize(widgets::scaledFont(style.fs, 11.0f))
+                       .theme(th, false);
+                btnFold.onClick([&live]() {
+                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                    live.collapseTrans = !live.collapseTrans;
+                    app::requestUpdate();
+                });
+                btnFold.build();
+            }).build();
+
+            if (!rs.collapseTrans) {
+                ui.text("txt_trans")
+                   .text(rs.translatedText.empty() ? "(无)" : rs.translatedText)
+                   .fontSize(widgets::scaledFont(style.fs, 13.0f))
+                   .width(core::SizeValue::fill())
+                   .maxLines(0).wrap(true).color(th.text).build();
+            }
+        }
     });
 
     // ── 卡片 4：性能指标（2×2 磁贴）──

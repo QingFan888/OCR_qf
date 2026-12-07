@@ -81,7 +81,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `app/ui/ui_flow.{hpp,cpp}` | `runFlow` / `doWork`（OCR 主流程）、剪贴板、Toast 弹窗、刷新线程 |
 | `app/ui/ui_names.hpp` | 引擎/后端/输入源名称表（`inline constexpr`） |
 | `app/ui/ui_widgets.{hpp,cpp}` | 通用构件：`addCard` / `addInfo`（ⓘ 提示浮层）/ `addInput` / `addCheckboxWithTip`、`Style`、`SetCtx` |
-| `app/ui/ui_recognize_page.{hpp,cpp}` | 识别页：结果卡片、警示横幅、分段渲染、复制按钮、性能磁贴 |
+| `app/ui/ui_recognize_page.{hpp,cpp}` | 识别页：结果卡片、警示横幅、分段渲染、复制/清空按钮、原文与译文折叠、性能磁贴 |
 | `app/ui/ui_settings_page.{hpp,cpp}` | 设置页：界面 / AI / 引擎路径（含分块检测）/ 翻译参数 |
 | `app/ui/ui_external_page.{hpp,cpp}` | 外部入口页：CLI / HTTP / DLL 开关、HTTP 端口地址 |
 
