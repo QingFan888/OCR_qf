@@ -39,6 +39,7 @@
 | `onnxruntime_c_api.h` | `engines/onnx/deps/include/` | ORT C API 头 |
 | `opencv2/` | `engines/onnx/deps/include/` | OpenCV 头 |
 | `pyclipper/clipper.{hpp,cpp}` | `engines/onnx/deps/src/pyclipper/` | unclip 多边形扩张（DB 后处理用） |
+| `det_tile.{hpp,cpp}` | `engines/onnx/` | det 分块滑窗纯几何辅助（分块规划 / 多边形 IoU / 跨块去重，见 §3.4） |
 | `char_dict.hpp` | `engines/onnx/` | 6906 维 CTC 字符字典（index 1..6904 → `kCharDict`，6905=space） |
 
 > `onnxruntime.dll` 与 `opencv_world455.dll` 需与可执行文件（CLI/HTTP exe 或 DLL）同目录或按探测顺序找到（见 §4 配置）。
@@ -106,6 +107,30 @@ crop 图 → resize 到 H=48（保持比例，≤ max_imgW=3200）
 | `kMaxImgW` | 3200 |
 | `kDictSize` | 6904（输出维 = 6906 = 6904 + blank + space） |
 
+### 3.4 det 分块滑窗（大图小字增强）
+
+整图检测受 `kLimitSideLen=960` 缩放上限约束：宽或高超过 960px 的图会被等比缩小，**小字被缩糊导致漏检**。分块检测绕开该限制：每块以**原始分辨率**进 det（≤960px 时跳过二次缩放），再跨块去重合并。
+
+```
+det.tile_size > 0 且（宽 > 1200px 或 高 > 1200px）时启用
+  → det_tile::planTiles(W, H, tile)：按 tile 边长切带重叠（重叠 = tile/4）的网格，行优先
+  → 每块 detectOneTile：原分辨率 det.onnx → DB 后处理 → 多边形坐标偏移映射回原图
+  → det_tile::dedupByIou(all, 0.3)：跨块去重（贪心 NMS，重叠区同一框保留置信度高者）
+  → 合并后的多边形进入后续 crop/rec（与整图路径一致）
+```
+
+| 超参 | 值 | 说明 |
+|---|---|---|
+| `det.tile_size`（配置） | `0`（默认关闭） | 分块边长；推荐 `512`；范围 64~4096，超范围自动钳制 |
+| `kTileMin` | 64 | 分块最小边长 |
+| `kTileMax` | 4096 | 分块最大边长 |
+| `kTileMinDim` | 1200 | 触发门槛：图宽或高 > 1200px 才分块 |
+| `kTileDedupIou` | 0.3 | 跨块去重 IoU 阈值 |
+
+**与阅读顺序排序的配合**：分块切开的两半块水平重叠 IoU 仅 0.14~0.24，去重阈值 0.3 无法合并；`sortInReadingOrder()` 的行重建阶段用"中线接近 + 水平有交集"判定把两半块**合并回整行**（西文补空格、中文直拼、去前导空格防双空格），保证文本不丢、不重复、不双空格。
+
+> 分块只作用于 det 阶段，rec 不变（crop 后本来就到 48px 高）。开启分块后识别耗时增加（块数 × det 推理），小图（≤1200px）不触发。
+
 ---
 
 ## 4. 配置
@@ -117,6 +142,7 @@ crop 图 → resize 到 H=48（保持比例，≤ max_imgW=3200）
 | `engine=Onnx` | 选用 onnx 引擎 | — |
 | `paths.onnx_model_dir` | 模型目录，需含 `det/det.onnx` 与 `rec/rec.onnx` | `assets/models/PP-OCRv6_tiny` |
 | `paths.onnx_runtime` | `onnxruntime.dll` 路径；**为空时按顺序探测**：`runtime/onnxruntime.dll` → `engines/onnx/runtime/onnxruntime.dll` → `onnxruntime.dll` | 空（自动探测） |
+| `det.tile_size` | 分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 推荐；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效（见 §3.4） | `0` |
 
 > `onnx_model_dir` 与 tiny 引擎的 `paths.tiny_model_dir` 指向同一目录，但 tiny 走 Python 子进程，onnx 直接在进程内加载 `det/rec.onnx`。
 
@@ -178,3 +204,5 @@ ninja OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_bench
 | onnx 常驻（HTTP/DLL） | 引擎复用，单次识别 ~0.1–0.25s | ✅ |
 | onnx 无 Python 依赖 | 不依赖 `runtime/python/`，进程内推理 | ✅ |
 | `ocr_qf_bench` 分段计时 | start/ocr/stop 三段独立输出 | ✅ |
+| `tile_dedup_test` 单元测试 | 分块规划 / 多边形 IoU / 跨块去重全部 PASS | ✅ |
+| 分块端到端（1400×900 图，`det.tile_size=512`） | 5 行正确合并、单空格、阅读顺序正确 | ✅ |

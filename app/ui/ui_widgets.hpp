@@ -1,0 +1,82 @@
+#pragma once
+// ─────────────────────────────────────────────────────────────────────────────
+// ui_widgets.hpp — 通用 UI 构件：卡片容器、说明文字、ⓘ 悬停提示浮层、
+// 输入框（可选带提示）、复选框（带提示）、格式化辅助。
+// 从原 app/main.cpp 的 compose 内联 lambda 提升为独立函数（2026-12-07 重构）。
+// 行为与原内联版本一致；提示浮层（addInfo）保留原注释中的层级/zIndex 设计说明。
+// ─────────────────────────────────────────────────────────────────────────────
+
+#include "eui_neo.h"
+#include "app/ui/ui_state.hpp"
+
+#include <functional>
+#include <string>
+
+namespace app {
+namespace widgets {
+
+// 主题与字号缩放：所有构件共用。
+struct Style {
+    // 主题 token 集合（components::theme::dark() 的返回值）
+    const components::theme::ThemeColorTokens& th;
+    const core::Color& thAccent; // 文字强调色（比 primary 蓝更亮，满足 WCAG AA）
+    float fs;                    // 用户可调基准字号（ui.font_size）
+};
+
+// ── 设置项写回回调：字段写回 + saveConfig（加 g_stateMtx 锁）+ 可选刷新 ──
+// addInput / addCheckboxWithTip / slider 的 onChange 统一走这里，
+// 避免每个页面各自重复写「锁 + saveConfig + requestUpdate」样板。
+struct SetCtx {
+    AppState* st;               // GUI 全局状态（含 cfg）
+    int& tipZ;                  // ⓘ 浮层 zIndex 递减计数器（跨卡片共享）
+    bool refresh = true;        // 写回后是否 requestUpdate（滑块/复选框=true，文本输入=false 避免打断输入）
+};
+
+// 按基准字号等比缩放：scaledFont(fs, base) = base * (fs / 13.0f)
+float scaledFont(float fs, float base);
+
+// ── 通用卡片容器：标题 + 主体 ──
+// 卡片内容容器是 Stack（子节点叠放）：标题与主体必须放进同一个 Column 才会
+// 纵向排列，否则两者会重叠在同一行。
+void addCard(eui::Ui& ui, const std::string& id, const char* title,
+             const Style& style, float width, std::function<void()> body);
+
+// 说明文字（灰色小字，自动换行）
+void hint(eui::Ui& ui, const char* id, const char* text, const Style& style);
+
+// ⓘ + 悬停提示
+// ⓘ = 圆环(O) + 下方实心圆点，构成标准 ⓘ 图标。
+// 圆环 rect 是悬停源：必须设置 state colors（正常透明 / 悬停淡色），
+// 否则 hasStateColors 为 false，Runtime 不会驱动 hoverBlend，tooltip 永不显隐。
+// tooltip 是 ignoreLayout 浮层，由 hoverOpacityFrom(ⓘid) 控制显隐：悬停 ⓘ 时淡入、移出淡出。
+// 二者都作为「字段列」的浮层子节点，位置相对该列原点，不占用布局空间。
+// 层级：tooltip 的 zIndex 用递减计数器（文档序越靠前的行越高）。
+// 原因：若各行 tooltip 同 zIndex，stable_sort 保持文档序，行 N 的 tooltip
+// 仍画在行 N+1 之前 → 被下一行文字盖住。递减后行 N 的 tooltip 永远画在
+// 后续行之后，且 subtreeMaxZIndex 传播到 scroll .content 层，可盖过后续卡片。
+// tipZ 为调用方维护的递减计数器（跨卡片共享，避免同卡片多行互相覆盖）。
+// rowH/tipTopY：ⓘ 所在行高与浮层顶部 Y（相对字段列原点）。
+void addInfo(eui::Ui& ui, const char* id, const char* tip, float rowH, float tipTopY,
+             const Style& style, float inW, int& tipZ);
+
+// 标签 + 输入框（写入当前作用域，由调用处决定父容器）。
+// 绑定 string& 字段：onChange 时写回字段并 saveConfig（加 g_stateMtx 锁）。
+// ctx.refresh=false（默认）：文本输入不主动刷新界面，避免打断输入。
+// 带 tip 时包一层列，ⓘ/tooltip 作为该列浮层子节点（与 addInfo 写法一致）。
+void addInput(eui::Ui& ui, const char* id, const char* label, std::string& field,
+              const Style& style, float inW, const SetCtx& ctx, const char* tip = "");
+
+// 复选框 + 悬停提示：包一层列，ⓘ/tooltip 作为该列浮层子节点。
+// onChange 回调由调用方提供（通常写 cfg + saveConfig + requestUpdate）。
+void addCheckboxWithTip(eui::Ui& ui, const char* id, const char* label, bool checked,
+                        std::function<void(bool)> onChange, const char* tip,
+                        const Style& style, float inW, int& tipZ);
+
+// 毫秒 -> "1.234 s" / "456 ms"，便于阅读
+std::string fmtMs(double ms);
+
+// 可信度 [0,1] -> 百分比文本（无块信息时返回 "—"）
+std::string fmtConfidence(const RenderState& rs);
+
+} // namespace widgets
+} // namespace app

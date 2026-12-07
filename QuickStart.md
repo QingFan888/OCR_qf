@@ -5,6 +5,7 @@ OCR_qf 是一个基于 C++17 的 **OCR + 翻译** 工具，核心思想是 **"�
 内置四种 OCR 引擎：`tiny` / `paddle` / `ai` / `onnx`。
 
 v1.0.2 起 GUI 新增：**关闭时最小化到系统托盘**（点「X」缩进托盘，右键「退出」才真正退出；`config.ini` 的 `ui.tray_on_close` 控制）与**单实例**（重复启动不会开出第二个窗口，只激活已有窗口）。
+v1.0.3 起新增：**识别排版纠错**（阅读顺序排序 + 段落聚合，`fullText` 输出）、**低置信度/l1 混淆按块黄色高亮**（结果卡警示横幅 + 分段着色）、**onnx 大图分块检测**（`det.tile_size`，推荐 512，设置页可开关）。
 
 ## 目录布局（扁平）
 
@@ -31,7 +32,7 @@ v1.0.2 起 GUI 新增：**关闭时最小化到系统托盘**（点「X」缩进
 ## 第一步：GUI
 
 双击 `OCR_qf.exe` 启动图形界面（EUI-NEO）。截图 → 选引擎（tiny/paddle/ai/onnx）→ 识别 → 翻译 → 复制到剪贴板。
-在「设置」页可调整字体大小、引擎路径（含 onnx 模型目录 / onnxruntime.dll 路径）。
+在「设置」页可调整字体大小、引擎路径（含 onnx 模型目录 / onnxruntime.dll 路径）与大图分块检测开关。
 
 ## 第二步：CLI（最快上手）
 
@@ -39,29 +40,36 @@ v1.0.2 起 GUI 新增：**关闭时最小化到系统托盘**（点「X」缩进
 ocr_qf_cli.exe --engine onnx --image icon.png --no-translate
 ```
 
-- 输出单行 JSON：`{"ok":true,"text":"...","lines":[{"text":"...","conf":0.95},...],...}`
+- 输出单行 JSON：`{"ok":true,"original_text":"...","blocks":[{"text":"...","confidence":0.95,"box":[x,y,w,h]},...],...}`
 - `--engine`：`tiny` / `paddle` / `ai` / `onnx`（默认 `onnx`，冷启动 ~308ms）
 - `--no-translate`：跳过翻译，仅识别
-- 退出码：`0` 成功 / `2` 参数错误 / `4` 图片读取失败 / `5` 引擎/HTTP 失败 / `6` 翻译失败 / `7` 内部错误
+- 退出码：`0` 成功 / `2` 参数错误 / `4` 引擎启动失败 / `5` OCR 失败 / `6` 翻译失败（识别结果仍返回）/ `7` 输入读取失败
 
 ## 第三步：HTTP 服务
 
 ```bash
 ocr_qf_http.exe            # 启动常驻 HTTP 服务（默认 8080，见 config.ini）
-curl -X POST http://localhost:8080/ocr -F "image=@icon.png"
+B64=$(base64 -w 0 icon.png)
+curl -s -X POST http://localhost:8080/ocr \
+  -H "Content-Type: application/json" \
+  -d "{\"image_base64\":\"$B64\",\"engine\":\"onnx\"}"
 ```
 
-返回与 CLI 相同结构的 JSON。详见 `docs/HTTP_API_USAGE.md`。
+返回与 CLI 相同结构的 JSON。详见 `docs/USAGE_GUIDE.md` §6。
 
 ## 第四步：DLL（嵌入宿主）
 
 ```c
-#include "ocr_qf_api.h"
-ocr_qf_result_t r = ocr_qf_run("icon.png", "onnx");
-if (r.ok) printf("%s\n", r.text);
+#include "dll/ocr_qf_api.hpp"
+
+int rc = ocr_qf_init(NULL);              // 加载配置（DLL 目录 config.ini）
+char out[65536]; size_t out_len = 0;
+rc = ocr_qf_ocr_file("icon.png", 0, NULL, out, sizeof(out), &out_len);
+if (rc == 0) { /* out 是 UTF-8 JSON，解析 original_text */ }
+ocr_qf_shutdown();
 ```
 
-DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 `docs/DLL_USAGE.md`。
+DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 `docs/USAGE_GUIDE.md` §7。
 
 ## 引擎与性能
 
@@ -81,6 +89,7 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 `docs/DLL_US
 - `engine=Onnx`：默认引擎
 - `paths.onnx_model_dir=assets/models/PP-OCRv6_tiny`：onnx 模型目录（需含 `det/det.onnx` + `rec/rec.onnx`）
 - `paths.onnx_runtime=`：onnxruntime.dll 路径（空时按 `runtime/` → `engines/onnx/runtime/` → 当前目录自动探测）
+- `det.tile_size=0`：onnx 大图分块检测（`0` 关闭；`512` 推荐，设置页「大图分块检测」开关）
 - `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`：外部入口开关
 - `translate.*` / `ai.*`：翻译后端与 AI 服务商参数
 
@@ -89,8 +98,6 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 `docs/DLL_US
 | 文档 | 内容 |
 |---|---|
 | `docs/USAGE_GUIDE.md` | **主使用文档**：四形态同等深度 + 架构 + 错误码 + 构建部署 + 性能 |
-| `docs/CLI_USAGE.md` | CLI 详细用法与示例 |
-| `docs/HTTP_API_USAGE.md` | HTTP API 契约与示例 |
-| `docs/DLL_USAGE.md` | DLL 调用（C/C++/Python ctypes/C#/Java） |
-| `docs/INTEGRATION_GUIDE.md` | 集成总览与选型 |
+| `docs/ARCHITECTURE.md` | 架构文档：分层 / 模块 / 数据流 / 线程模型 / 关键常量 |
+| `docs/TESTING.md` | 测试文档：单元测试清单与运行方式 |
 | `README.md` | 项目总览与文档索引 |

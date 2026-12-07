@@ -8,6 +8,8 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 - **四引擎 OCR**：Tiny（轻量、Python 子进程）、Paddle（高精度、外部 exe）、AI（大模型，支持 OpenAI 兼容 / Doubao / Kimi / Zhipu / Ollama）、Onnx（原生 C++ ONNX Runtime，无 Python 子进程、GPU 可选、常驻低延迟）
 - **四翻译后端**：MyMemory（免 API Key）、OnlineApi、LocalHttp、LlamaCpp（本地大模型）
 - **多输入源**：图像文件、剪贴板图像、纯文本、剪贴板文本
+- **识别排版纠错**：按阅读顺序排序识别块、段落聚合拼接、低置信度与 l/1 混淆按块黄色高亮提示（GUI）
+- **大图分块检测**（onnx 引擎）：大图按块滑窗检测 + 跨块去重，绕开 det 960px 缩放上限，提升小字检出率（`det.tile_size`）
 - **引擎热缓存**：常驻引擎避免重复初始化，第二次调用耗时降低约 90%
 - **线程安全**：互斥锁 + 每请求本地配置副本，支持并发请求
 - **统一错误码**：CLI 退出码 / DLL 返回值 / HTTP `error_code` 三处一致（0/2/4/5/6/7）
@@ -97,6 +99,8 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 
 侧边栏含「外部入口」设置页：可分别开启/关闭 CLI / HTTP / DLL 三种外部集成（自动检测产物是否就绪、HTTP 服务是否在运行），并可修改 HTTP 服务的监听端口与绑定地址（`external.http.port` / `external.http.bind`），避免端口冲突。开关与地址写入 `config.ini`。
 
+**识别结果卡片**：识别文本按阅读顺序排序、段落聚合拼接；存在低置信度块（< 0.75）或疑似 l/1 混淆块时，结果卡顶部显示黄色警示横幅，原文中仅对问题块按段渲染警示黄，其余保持正常色。设置页「引擎」卡可开关「大图分块检测（onnx）」（`det.tile_size`，推荐 512）。
+
 ### CLI 命令行工具
 
 ```bash
@@ -119,7 +123,7 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 **输出**：stdout 输出单行 JSON，日志走 stderr。
 **退出码**：`0`=成功，`2`=参数错误，`4`=引擎错误，`5`=OCR 失败，`6`=翻译失败（识别结果仍返回），`7`=输入文件不存在。
 
-详见 [`docs/CLI_USAGE.md`](docs/CLI_USAGE.md)。
+详见 [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) §4（CLI 形态）。
 
 ### HTTP API 服务
 
@@ -146,7 +150,7 @@ curl -X POST http://127.0.0.1:8080/ocr \
   -d '{"image_base64": "iVBORw0KGgo...", "translate": false}'
 ```
 
-详见 [`docs/HTTP_API_USAGE.md`](docs/HTTP_API_USAGE.md)。
+详见 [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) §6（HTTP 形态）。
 
 ### DLL 动态链接库
 
@@ -184,7 +188,7 @@ print(rc, json.loads(buf.raw[:ln.value]))
 dll.ocr_qf_shutdown()
 ```
 
-详见 [`docs/DLL_USAGE.md`](docs/DLL_USAGE.md)。
+详见 [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) §7（DLL 形态）。
 
 ## 目录结构
 
@@ -192,25 +196,36 @@ dll.ocr_qf_shutdown()
 OCR_qf/
 ├── app/              # GUI 入口 + 截图管线 + 统一入口
 │   ├── launcher.cpp        # OCR_qf.exe：默认 GUI，--cli / --http 转发
-│   ├── main.cpp          # EUI-NEO GUI 主入口（含「外部入口」设置页）
+│   ├── main.cpp            # EUI-NEO GUI 入口：compose 骨架 + 侧边栏 + 单实例
+│   ├── ui/                 # GUI 页面与构件（按职责拆分）
+│   │   ├── ui_state.*      # AppState/RenderState、状态锁、引擎缓存、配置加载
+│   │   ├── ui_flow.*       # runFlow/doWork/剪贴板/Toast 弹窗/刷新线程
+│   │   ├── ui_widgets.*    # 卡片/ⓘ 提示浮层/输入框/复选框等通用构件
+│   │   ├── ui_recognize_page.*  # 识别页（结果卡片、警示横幅、分段渲染）
+│   │   ├── ui_settings_page.*   # 设置页（界面 / AI / 引擎路径 / 翻译参数）
+│   │   └── ui_external_page.*   # 外部入口页（CLI / HTTP / DLL 开关）
 │   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗
-│   └── capture_test.cpp/.phys_test.cpp  # 独立测试
+│   ├── tray.cpp            # 自写 Win32 系统托盘（中文菜单、左键恢复）
+│   ├── diag_log.hpp        # 诊断日志
+│   └── capture_test.cpp 等   # 截图管线独立测试
 ├── core/             # 核心逻辑（CLI/HTTP/DLL 共用）
 │   ├── session.cpp/.hpp    # 门面：统一 runOcr / runTranslate / JSON / OcrSession（引擎常驻 + 互斥锁）
 │   ├── ocr_engine.cpp/.hpp  # OCR 引擎调度
 │   ├── translator.cpp/.hpp  # 翻译后端调度
-│   ├── types.hpp        # 公共类型定义
+│   ├── types.hpp        # 公共类型定义（OcrResult / 阅读顺序排序 / 分段渲染）
+│   ├── text_fix.cpp/.hpp   # OCR 文本后处理（l/1 混淆检测）
 │   └── cli_utils.cpp/.hpp   # 共享工具函数
 ├── engines/          # OCR + 翻译引擎实现
 │   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型，Python 子进程）
 │   ├── paddle/         # PaddleOCR 高精度（外部 exe）
 │   ├── ai/             # AI 大模型（多服务商）
 │   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）
-│   │   ├── ort_engine.cpp/.hpp  # 引擎实现（ORT C API 动态加载 + det/rec 管线）
+│   │   ├── ort_engine.cpp/.hpp  # 引擎实现（ORT C API 动态加载 + det/rec 管线 + 分块检测）
+│   │   ├── det_tile.cpp/.hpp    # det 分块滑窗纯几何辅助（分块规划 / 多边形 IoU / 跨块去重）
 │   │   ├── char_dict.hpp        # 6906 维 CTC 字符字典
 │   │   ├── deps/                # ORT/OpenCV 头文件 + pyclipper 源码
 │   │   ├── runtime/             # onnxruntime.dll + opencv_world455.dll/lib
-│   │   └── README.md            # onnx 引擎说明（设计 / 管线 / 性能 / 验证）
+│   │   └── README.md            # onnx 引擎说明（设计 / 管线 / 分块 / 性能 / 验证）
 │   ├── tiny_worker/    # Tiny 引擎 Python 工作进程
 │   └── translate/      # 翻译后端（MyMemory/OnlineApi/LocalHttp/LlamaCpp）
 ├── bench/            # 分段性能基准
@@ -230,10 +245,10 @@ OCR_qf/
 ├── tools/
 │   └── build_runtime.py  # 构建内置 Python 运行时
 ├── docs/             # 文档
-│   ├── INTEGRATION_GUIDE.md  # 集成总文档
-│   ├── CLI_USAGE.md          # CLI 说明
-│   ├── HTTP_API_USAGE.md     # HTTP 说明
-│   └── DLL_USAGE.md          # DLL 说明
+│   ├── USAGE_GUIDE.md       # 主使用文档：四形态完整指南
+│   ├── ARCHITECTURE.md      # 架构文档：分层 / 模块 / 数据流 / 关键常量
+│   ├── TESTING.md           # 测试文档：单元测试清单与运行方式
+│   └── decisions-engine-path.md  # 决策记录：引擎路径存原始相对值
 ├── config.ini        # 默认配置
 └── CMakeLists.txt    # 构建配置
 ```
@@ -252,9 +267,11 @@ OCR_qf/
 | `translate.target_lang` | 目标语言（如 `zh-CN`） |
 | `ui.auto_copy` | 识别后自动复制结果到剪贴板（`1` = 开） |
 | `ui.font_size` | 结果文本字号 |
+| `ui.tray_on_close` | 关闭时最小化到系统托盘（`1` = 开；`0` = 点「X」直接退出，下次启动生效） |
 | `ui.toast_duration_sec` | 识别成功提示弹窗持续秒数（`0` = 不弹） |
 | `ui.toast_font_size` | 提示弹窗识别文本字号 |
 | `ui.toast_font_size_line1` | 提示弹窗第一行（"已复制到剪贴板"）字号 |
+| `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 推荐；范围 64~4096，仅 onnx 引擎生效 |
 | `paths.tiny_worker` | Tiny 引擎 Python 工作进程路径 |
 | `paths.paddle_exe` | PaddleOCR 可执行文件路径 |
 | `paths.onnx_model_dir` | Onnx 引擎模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
@@ -265,13 +282,14 @@ OCR_qf/
 | `external.http.port` | HTTP 监听端口（默认 `8080`，GUI「外部入口」页可修改） |
 | `external.http.bind` | HTTP 绑定地址（默认 `127.0.0.1`，仅本机） |
 
+其余键（`paths.venv_python` / `paths.tiny_model_dir` / `paths.paddle_model_dir`、`translate.*` 各后端参数、`ai.api_url` / `ai.api_key` / `ai.model`）见 [`config.ini`](config.ini) 逐行注释。
+
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
 | [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) | **主使用文档**：四种形态（GUI/CLI/HTTP/DLL）同等深度的完整使用指南 + 统一约定 + 构建部署 + 性能对比 |
-| [`docs/INTEGRATION_GUIDE.md`](docs/INTEGRATION_GUIDE.md) | 三种外部形态（CLI/HTTP/DLL）合并总文档 |
-| [`docs/CLI_USAGE.md`](docs/CLI_USAGE.md) | CLI 详细说明（优缺点、用法、退出码、验证） |
-| [`docs/HTTP_API_USAGE.md`](docs/HTTP_API_USAGE.md) | HTTP API 详细说明（路由、请求/响应、错误表、验证） |
-| [`docs/DLL_USAGE.md`](docs/DLL_USAGE.md) | DLL 详细说明（接口签名、C++/Python/C# 示例、验证） |
-| [`engines/onnx/README.md`](engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、性能、验证） |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | **架构文档**：分层设计、GUI 模块拆分、数据流、线程模型、关键常量 |
+| [`docs/TESTING.md`](docs/TESTING.md) | **测试文档**：单元测试清单、构建与运行方式、覆盖范围 |
+| [`docs/decisions-engine-path.md`](docs/decisions-engine-path.md) | 决策记录：引擎路径存「原始相对值」，仅在真正使用时解析 |
+| [`engines/onnx/README.md`](engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、性能、验证） |

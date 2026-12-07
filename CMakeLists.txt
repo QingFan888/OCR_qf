@@ -29,6 +29,13 @@ add_executable(OCR_qf
     app/main.cpp
     app/screen_capture.cpp
     app/tray.cpp          # 自写 Win32 系统托盘（shadow 掉 eui_neo.lib 内置托盘）
+    # GUI 分层模块（2026-12-07 重构：main.cpp 拆分）
+    app/ui/ui_state.cpp
+    app/ui/ui_flow.cpp
+    app/ui/ui_widgets.cpp
+    app/ui/ui_recognize_page.cpp
+    app/ui/ui_settings_page.cpp
+    app/ui/ui_external_page.cpp
     config/app_config.cpp
     core/ocr_engine.cpp
     core/translator.cpp

@@ -1,0 +1,126 @@
+# OCR_qf 测试文档
+
+> 本文档列出 OCR_qf 的全部**单元测试与验证工具**：覆盖范围、构建与运行方式、判定标准。
+> 面向：开发者修改代码后做回归验证。
+>
+> 相关文档：[`ARCHITECTURE.md`](ARCHITECTURE.md)（模块与数据流）、[`USAGE_GUIDE.md`](USAGE_GUIDE.md)（使用指南）。
+
+---
+
+## 1. 测试总览
+
+| 测试目标 | 源文件 | 依赖 | 用例数 | 覆盖内容 |
+|---|---|---|---|---|
+| `reading_order_test` | `app/reading_order_test.cpp` | 无（纯逻辑） | 20 断言 | `OcrResult::sortInReadingOrder` / `fullText` / 段落聚合 / 跨块行合并 / 幂等性 |
+| `text_fix_test` | `app/text_fix_test.cpp` | 无（纯逻辑） | 12 断言 | `looksLikeOneForEll`（l/1 混淆检测：触发/不触发边界） |
+| `tile_dedup_test` | `app/tile_dedup_test.cpp` | 无（纯几何） | 22 断言 | `det_tile::planTiles` / `polyIoU` / `dedupByIou`（分块规划、多边形 IoU、跨块去重） |
+| `capture_cancel_test` | `app/capture_cancel_test.cpp` | Win32（user32/gdi32） | 2 场景 | 截图覆盖窗取消逻辑（拖拽中 Esc / 松开后右键） |
+| `ocr_qf_dll_test` | `dll/test_dll.cpp` | DLL 运行时 | 23 用例 | DLL 全流程（init/OCR/翻译/错误码/热缓存/异常数据） |
+| `ocr_qf_bench` | `bench/bench_main.cpp` | 引擎运行时 | — | 分段性能基准（start/recognize/stop 三段计时） |
+
+> **编码约定**：所有测试目标的断言期望值用**显式 ASCII/数字字节**构造（`S()` 辅助），断言标签用英文，避免 MSVC 源文件编码（GBK/UTF-8）差异干扰。所有测试目标必须带 `/utf-8` 编译选项（见 `CMakeLists.txt`）。
+
+---
+
+## 2. 各测试说明
+
+### 2.1 reading_order_test（阅读顺序排序）
+
+验证 `core/types.hpp` 中 `OcrResult::sortInReadingOrder()` 与 `fullText()` 的拼接规则：
+
+1. 乱序检测框 → 重排后按「行聚类 → 行内 x → 行按 y」正确排序；
+2. 同段相邻两行（中线距 ≤ 0.75×行高且水平重叠）→ `fullText` 直拼（不换行）；
+3. 段落间距大 → `fullText` 换行；
+4. 同行相邻块：中文小间距直拼；西文（含字母数字）补空格；
+5. 排序幂等性（重复调用结果不变）；
+6. 跨块行合并：分块检测切开的两半块（中线接近 + 水平有交集）合并为单块，不产生双空格、不丢文本。
+
+### 2.2 text_fix_test（l/1 混淆检测）
+
+验证 `core/text_fix.hpp` 的 `looksLikeOneForEll()`：
+
+1. 字母间 `1`（`fu1Text`、`reco1gnize`）→ 标记疑似混淆（true）；
+2. 独立数字 / 版本号（`v1.0`）/ 中文语境的 `1`（`共 1 个`）→ 不触发（false）；
+3. 首尾 `1`（无相邻字母）→ 不触发（false）。
+
+### 2.3 tile_dedup_test（分块滑窗几何）
+
+验证 `engines/onnx/det_tile.hpp` 的三个纯几何函数：
+
+1. `planTiles(W, H, tile)`：按 tile 边长规划带重叠（tile/4）的分块网格，行优先顺序，块不越界；
+2. `polyIoU(a, b)`：两点数多边形交并比（Sutherland-Hodgman 裁剪），退化多边形返回 0；
+3. `dedupByIou(polys, 0.3)`：贪心 NMS——重叠区同一框被两块检出时保留置信度高者，阈值边界行为正确。
+
+### 2.4 capture_cancel_test（截图取消逻辑）
+
+用 `PostMessage` 注入合成事件验证 `app/screen_capture.cpp` 的两种取消场景：
+
+1. **拖拽中按 Esc**：按下 → 移动（进入框选）→ 按 Esc → `captureScreenRegion` 返回空（不识别）；
+2. **松开后按右键**：完成选区 → 右键取消 → 返回空。
+
+判定标准：返回 `vector` 的 `size()==0` 即代表"无选区、不识别"。
+
+### 2.5 ocr_qf_dll_test（DLL 验证宿主）
+
+`ocr_qf_dll_test.exe` 覆盖 DLL 全部导出函数与错误路径（23 用例，接口与验证表见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §7）：
+
+- 未 init 调用返回 2、`last_error` 非空；空数据/空缓冲区/空文本返回 2；不存在文件返回 7；
+- 真实 PNG OCR（paddle）返回 0，3 块，置信度 0.898；
+- 第二次 OCR（引擎热缓存）0.06s；
+- 损坏 BMP（头声明大小 ≠ 实际）返回 5，宿主不崩溃；
+- `shutdown` 后调用返回 2，可重新 `init`；
+- Python ctypes 全流程正常。
+
+### 2.6 ocr_qf_bench（分段性能基准）
+
+`bench/bench_main.cpp` 直接调用引擎 `start / recognize / stop` 三段分别计时：
+
+```bash
+./ocr_qf_bench.exe --image shot.png --runs 3
+```
+
+用于对比四引擎冷启动（onnx ~308ms vs tiny ~6158ms / paddle ~5801ms），数值见 [`engines/onnx/README.md`](../engines/onnx/README.md) §5。
+
+---
+
+## 3. 构建与运行
+
+### 3.1 构建（需先导出 MSVC/SDK 环境变量，见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §8.2）
+
+```bash
+cd build
+MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
+ninja reading_order_test text_fix_test tile_dedup_test capture_cancel_test ocr_qf_dll_test
+```
+
+> **CMake 4.4 + Git Bash 注意**：`vs_link_exe --rc=rc` 在 Git Bash 下找不到 `rc.exe`（cmd 子进程 PATH 问题），`build/CMakeFiles/rules.ninja` 中的 rc 路径已改为完整路径；若重新 configure 需再改一次。详见工作日志。
+
+### 3.2 运行
+
+```bash
+cd build
+./reading_order_test.exe   # 期望：=== 0 failure(s) ===，退出码 0
+./text_fix_test.exe        # 期望：全部 PASS，退出码 0
+./tile_dedup_test.exe      # 期望：全部 PASS，退出码 0
+./capture_cancel_test.exe  # 期望：2 场景均 PASS，退出码 0
+./ocr_qf_dll_test.exe      # 期望：23/23 PASS
+```
+
+**判定标准**：所有测试以退出码为准——全部断言通过返回 `0`，任一失败返回 `1`（`capture_cancel_test` 同）。可在 CI / 脚本中用 `if ($LASTEXITCODE -ne 0)` 或 shell `&&` 串联。
+
+### 3.3 回归建议
+
+- 改动 `core/types.hpp`（排序/拼接/分段）→ 跑 `reading_order_test`；
+- 改动 `core/text_fix.*` → 跑 `text_fix_test`；
+- 改动 `engines/onnx/det_tile.*` 或分块逻辑 → 跑 `tile_dedup_test`；
+- 改动 `app/screen_capture.cpp` → 跑 `capture_cancel_test`；
+- 改动 `dll/` → 跑 `ocr_qf_dll_test`；
+- 改动 GUI 页面 → 手动冒烟（启动 `OCR_qf.exe`，截图识别 + 检查警示横幅/分段渲染）。
+
+---
+
+## 4. 已知限制
+
+- `capture_cancel_test` 依赖真实屏幕与合成事件注入，需在**有桌面会话**的环境下运行（无显示器会话中覆盖窗无法创建）。
+- `ocr_qf_dll_test` 与 `ocr_qf_bench` 需要引擎运行时（`runtime/python/` 或 onnx 模型），纯核心逻辑测试（前三者）无此依赖。
+- 金样例回归（固定截图 + 期望输出 JSON 的端到端比对）尚未实现，是后续改进方向（见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) 的建议章节）。

@@ -2,6 +2,34 @@
 
 本项目遵循 [语义化版本](https://semver.org/)：`MAJOR.MINOR.PATCH`。
 
+## [v1.0.3] - 2026-12-07
+
+排版纠错与识别准确率优化：阅读顺序排序、段落聚合、低置信度/l1 混淆黄色高亮、onnx 大图分块检测；GUI 按职责拆分（main.cpp 1900+ 行 → 7 个模块）。
+
+### 新增
+
+- **识别排版纠错**（`core/types.hpp`）：`OcrResult` 新增 `sortInReadingOrder()`（中线并查集行聚类 → 行内按 x → 行按 y，幂等）与段落聚合拼接 `fullText()`（同行直拼、跨行换行、西文补空格）；新增 `buildSegmented()` 分段渲染（每段带识别块索引，供 UI 按块着色）。四引擎（tiny/paddle/ai/onnx）组装 blocks 后统一调用排序。
+- **跨块行合并**：分块检测切开的两半块（中线接近 + 水平有交集）在行重建阶段合并为单块（西文补空格、中文直拼、去除前导空格防双空格），置信度取均值、几何取并集包围盒。
+- **低置信度黄色高亮**（`app/ui/`）：平均可信度 < 0.75（`kLowConfidenceThreshold`）或疑似 l/1 混淆时，结果卡顶部黄色警示横幅；原文按 `buildSegmented()` 分段渲染，**仅对问题块**（单块 confidence < 0.75 或 l/1 嫌疑）着警示黄，其余段保持正常色——不再整体变色。
+- **l/1 混淆检测**（`core/text_fix.*`）：`looksLikeOneForEll()` 检测「字母间 1」（如 `fu1Text`）；独立数字、版本号、中文语境、首尾 1 均不触发。**只标记不自动替换**（无法确定原图是单个 l 还是被吞的 ll），交 UI 黄色高亮人工审核。
+- **onnx 大图分块检测（det tiling）**（`engines/onnx/det_tile.*` + `ort_engine.cpp`）：`det.tile_size > 0` 且图宽/高 > 1200px 时，按块滑窗（重叠 = 块/4）分别过 det，每块以原始分辨率推理（≤960px 跳过二次缩放），偏移映射回原图后 `dedupByIou`（IoU 0.3 贪心 NMS）跨块去重，绕开 det 960px 缩放上限导致的小字漏检。配置项 `det.tile_size`（0=关闭，推荐 512，范围 64~4096），GUI「设置 → 引擎」页新增「大图分块检测」开关与块大小输入框（非法输入不写入，超范围钳制）。
+- **GUI 代码拆分**（`app/ui/`）：原 `app/main.cpp` 1900+ 行按职责拆为 7 个文件——`ui_state`（状态/锁/引擎缓存/配置）、`ui_flow`（runFlow/doWork/剪贴板/Toast/刷新线程）、`ui_names`（名称表）、`ui_widgets`（卡片/ⓘ 提示/输入框/复选框）、`ui_recognize_page`（识别页）、`ui_settings_page`（设置页）、`ui_external_page`（外部入口页）；`main.cpp` 仅保留入口 + compose 骨架 + 侧边栏（约 325 行）。页面渲染统一 `renderXxxPage(ui, rs, live, style, inW)` 接口，跨线程规则与拆分前一致。
+- **测试**：新增 `reading_order_test`（20 断言）、`text_fix_test`（12 断言）、`tile_dedup_test`（22 断言）、`capture_cancel_test`（截图取消 2 场景）；全部 PASS。
+
+### 修复
+
+- `fullText` 换行分支曾丢失块文本（只加 `\n` 未追加块文本），已修复。
+- 行合并初版用原始块导致文本错乱、误杀西文词间小 gap、双空格等问题，逐一定位修复（行内独立 `rowOut`、中线距判定、去前导空格）。
+- `det_tile_test` 缺 `<cmath>`、`ort_engine.hpp` 前向声明漏 `TileRect`、rec 段 `st` 声明被移走等编译问题逐一修复。
+- 测试目标漏配 `/utf-8` 导致 MSVC 按 GBK 读坏中文字面量：全部测试目标补 `/utf-8`，期望值改用显式字节数组。
+
+### 文档
+
+- 新增 `docs/ARCHITECTURE.md`（分层架构 / GUI 模块 / 数据流 / 线程模型 / 关键常量）与 `docs/TESTING.md`（单元测试清单与运行方式）。
+- 更新 `README.md` / `docs/USAGE_GUIDE.md` / `QuickStart.md` / `engines/onnx/README.md`：配置表补 `det.tile_size` 与 `ui.tray_on_close`、目录结构同步 `app/ui/` 拆分、QuickStart 修正退出码表与 CLI/HTTP/DLL 示例、onnx README 补分块检测章节。
+- **文档结构精简**：删除与 `USAGE_GUIDE.md` 内容高度重复的 4 份分任务文档（`INTEGRATION_GUIDE.md` / `CLI_USAGE.md` / `HTTP_API_USAGE.md` / `DLL_USAGE.md`），`USAGE_GUIDE.md` 成为唯一权威使用文档（架构细节指向 `ARCHITECTURE.md`），全仓库引用链接同步更新。
+- `config.ini` 补 `det.tile_size` 注释键。
+
 ## [v1.0.2] - 2026-12-06
 
 自写 Win32 系统托盘（中文菜单、左键恢复）、单实例互斥体，并修复悬停 ⓘ 提示的三个缺陷（图标缺圆点、悬停不生效、tooltip 被遮挡）。

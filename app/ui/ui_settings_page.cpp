@@ -1,0 +1,287 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// ui_settings_page.cpp — 设置页渲染实现。声明见 ui_settings_page.hpp。
+// 从原 app/main.cpp compose 的 currentTab==1 分支拆出（2026-12-07 重构），
+// 渲染行为与原内联版本逐行一致。
+// ─────────────────────────────────────────────────────────────────────────────
+
+#include "app/ui/ui_settings_page.hpp"
+#include "config/app_config.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <string>
+
+namespace app {
+
+void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
+                        const widgets::Style& style, float inW) {
+    const auto& th = style.th;
+
+    // ⓘ 浮层 zIndex 递减计数器（文档序越靠前的行越高，防止后行盖住前行 tooltip）
+    int tipZ = 2000;
+    widgets::SetCtx ctx{&live, tipZ, false};
+
+    widgets::hint(ui, "hint_settings", "所有修改自动保存到 config.ini，下次启动自动恢复。", style);
+
+    // ── 卡片：界面 ──
+    widgets::addCard(ui, "card_ui", "界面", style, inW, [&]() {
+        char fsLabel[48];
+        std::snprintf(fsLabel, sizeof(fsLabel), "当前字号：%g px（应用于全界面文本）",
+                      rs.cfg.font_size);
+        ui.text("fontsize_label").text(fsLabel).fontSize(widgets::scaledFont(style.fs, 12.0f))
+           .width(core::SizeValue::fill()).wrap(true)
+           .color(components::theme::withOpacity(th.text, 0.72f))
+           .horizontalAlign(core::HorizontalAlign::Left).build();
+        auto fsSlider = components::slider(ui, "slider_fontsize");
+        fsSlider.value(rs.cfg.font_size)
+                .range(10.0f, 40.0f)
+                .step(1.0f)
+                .size(inW, 28.0f).theme(th);
+        fsSlider.onChange([&live](float v) {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.cfg.font_size = v;
+            ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+            app::requestUpdate();
+        });
+        fsSlider.build();
+
+        // ── 识别成功提示弹窗配置 ──
+        char toastDurLabel[64];
+        std::snprintf(toastDurLabel, sizeof(toastDurLabel),
+                      "提示弹窗持续时长：%g 秒（最小 0.5 秒，0 = 不弹）", rs.cfg.toast_duration_sec);
+        ui.text("toast_dur_label").text(toastDurLabel).fontSize(widgets::scaledFont(style.fs, 12.0f))
+           .width(core::SizeValue::fill()).wrap(true)
+           .color(components::theme::withOpacity(th.text, 0.72f))
+           .horizontalAlign(core::HorizontalAlign::Left).build();
+        auto toastDurSlider = components::slider(ui, "slider_toast_dur");
+        toastDurSlider.value(rs.cfg.toast_duration_sec)
+                .range(0.0f, 10.0f)
+                .step(0.5f)
+                .size(inW, 28.0f).theme(th);
+        toastDurSlider.onChange([&live](float v) {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.cfg.toast_duration_sec = v;
+            ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+            app::requestUpdate();
+        });
+        toastDurSlider.build();
+
+        char toastFs1Label[64];
+        std::snprintf(toastFs1Label, sizeof(toastFs1Label),
+                      "提示弹窗第一行字号：%g px（已复制提示）", rs.cfg.toast_font_size_line1);
+        ui.text("toast_fs1_label").text(toastFs1Label).fontSize(widgets::scaledFont(style.fs, 12.0f))
+           .width(core::SizeValue::fill()).wrap(true)
+           .color(components::theme::withOpacity(th.text, 0.72f))
+           .horizontalAlign(core::HorizontalAlign::Left).build();
+        auto toastFs1Slider = components::slider(ui, "slider_toast_fs1");
+        toastFs1Slider.value(rs.cfg.toast_font_size_line1)
+                .range(8.0f, 48.0f)
+                .step(1.0f)
+                .size(inW, 28.0f).theme(th);
+        toastFs1Slider.onChange([&live](float v) {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.cfg.toast_font_size_line1 = v;
+            ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+            app::requestUpdate();
+        });
+        toastFs1Slider.build();
+
+        char toastFsLabel[64];
+        std::snprintf(toastFsLabel, sizeof(toastFsLabel),
+                      "提示弹窗第二行字号：%g px（识别文本）", rs.cfg.toast_font_size);
+        ui.text("toast_fs_label").text(toastFsLabel).fontSize(widgets::scaledFont(style.fs, 12.0f))
+           .width(core::SizeValue::fill()).wrap(true)
+           .color(components::theme::withOpacity(th.text, 0.72f))
+           .horizontalAlign(core::HorizontalAlign::Left).build();
+        auto toastFsSlider = components::slider(ui, "slider_toast_fs");
+        toastFsSlider.value(rs.cfg.toast_font_size)
+                .range(8.0f, 48.0f)
+                .step(1.0f)
+                .size(inW, 28.0f).theme(th);
+        toastFsSlider.onChange([&live](float v) {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.cfg.toast_font_size = v;
+            ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+            app::requestUpdate();
+        });
+        toastFsSlider.build();
+
+        // ── 关闭时最小化到系统托盘 ──
+        // 开启：点窗口「X」缩进托盘（驻留通知区域），仅托盘右键「退出」才真正退出；
+        // 关闭：点「X」直接退出。注意：SDK 在启动时读取该值决定是否创建托盘，
+        // 因此改动在「下次启动」生效（本提示让用户知悉）。
+        widgets::addCheckboxWithTip(ui, "chk_tray_on_close", "关闭时最小化到系统托盘",
+            rs.cfg.tray_on_close,
+            [&live](bool on) {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                live.cfg.tray_on_close = on;
+                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                app::requestUpdate();
+            },
+            "开启后点「X」缩进托盘驻留，仅托盘右键「退出」才退出；开关在下次启动时生效。",
+            style, inW, tipZ);
+    });
+
+    // AI 识别卡：始终显示（不再以「URL 已配置」为显示前提）。
+    // 旧逻辑用 engineAvailable(AI)（即 ai_api_url 非空）做门槛，会形成死循环：
+    // URL 为空 → 卡片隐藏 → 没地方填 URL → AI 永远不可用。
+    // 改为常显，默认空值，用户可主动配置；配好 URL 后 AI 引擎才进入识别页引擎列表。
+    widgets::addCard(ui, "card_ai", "AI 识别", style, inW, [&]() {
+        auto segAi = components::segmented(ui, "seg_ai_provider");
+        // 5 个分段，长标签（OpenAiCompatible）在大字号下会互相重叠：
+        // 用简短名 "OpenAI" 并把字号基数降到 11，保证大字号下不溢出。
+        segAi.items({"OpenAI", "Doubao", "Kimi", "Zhipu", "Ollama"})
+              .selected(static_cast<int>(rs.cfg.ai_provider))
+              .size(inW, 38.0f).fontSize(widgets::scaledFont(style.fs, 11.0f)).theme(th);
+        segAi.onChange([&live](int idx) {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
+            ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+            app::requestUpdate();
+        });
+        segAi.build();
+        widgets::addInput(ui, "set_ai_url", "AI API URL", live.cfg.ai_api_url,
+                          style, inW, ctx,
+                          "OpenAI 兼容 vision 接口地址（如 http://127.0.0.1:11434/v1/chat/completions）。填写后 AI 引擎才会出现在识别页引擎列表。");
+        widgets::addInput(ui, "set_ai_key", "AI API Key", live.cfg.ai_api_key,
+                          style, inW, ctx,
+                          "可选。本地服务（如 Ollama）通常留空；云端 API 填对应的密钥。");
+        widgets::addInput(ui, "set_ai_model", "AI 模型名", live.cfg.ai_model,
+                          style, inW, ctx,
+                          "视觉模型名称（如 qwen2.5-vl、gpt-4o、glm-4v 等）。");
+    });
+
+    // 引擎路径卡：只列出「已安装引擎」的路径项。
+    // 主 zip 仅自带 onnx → 只剩 2 个输入框（onnx 模型目录 + onnxruntime.dll），
+    // 未下载的 tiny/paddle 路径不再显示。
+    // 用局部计数判断是否至少有一个引擎可用，避免空卡片。
+    const bool anyEngine = engineAvailable(rs.cfg, ocr_qf::EngineType::Tiny)
+                        || engineAvailable(rs.cfg, ocr_qf::EngineType::Paddle)
+                        || engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx);
+    if (anyEngine) {
+        widgets::addCard(ui, "card_paths", "引擎路径", style, inW, [&]() {
+            if (engineAvailable(rs.cfg, ocr_qf::EngineType::Tiny)) {
+                widgets::addInput(ui, "set_venv", "Python 解释器 / 轻量运行时", live.cfg.venv_python,
+                                  style, inW, ctx);
+                widgets::addInput(ui, "set_tiny_worker", "tiny worker 脚本", live.cfg.tiny_worker,
+                                  style, inW, ctx);
+                widgets::addInput(ui, "set_tiny_model", "tiny 模型目录", live.cfg.tiny_model_dir,
+                                  style, inW, ctx);
+            }
+            if (engineAvailable(rs.cfg, ocr_qf::EngineType::Paddle)) {
+                widgets::addInput(ui, "set_paddle_exe", "PaddleOCR-json.exe", live.cfg.paddle_exe,
+                                  style, inW, ctx);
+                widgets::addInput(ui, "set_paddle_model", "PaddleOCR 模型目录", live.cfg.paddle_model_dir,
+                                  style, inW, ctx);
+            }
+            if (engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx)) {
+                widgets::addInput(ui, "set_onnx_model", "onnx 模型目录（det/rec）", live.cfg.onnx_model_dir,
+                                  style, inW, ctx);
+                widgets::addInput(ui, "set_onnx_runtime", "onnxruntime.dll 路径", live.cfg.onnx_runtime,
+                                  style, inW, ctx, "留空则自动探测系统路径");
+
+                // ── 分块检测（det tiling）──
+                // 大图按块分别过 det 再跨块去重，绕开 960px 缩放上限，
+                // 提升整屏/大图场景的小字检出率。默认关闭（0）。
+                widgets::addCheckboxWithTip(ui, "chk_det_tile", "大图分块检测（onnx）",
+                    rs.cfg.det_tile_size > 0,
+                    [&live](bool on) {
+                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                        // 开 → 恢复推荐默认 512；关 → 0（整图检测）
+                        live.cfg.det_tile_size = on ? 512 : 0;
+                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                        app::requestUpdate();
+                    },
+                    "开启后，宽或高超过 1200px 的图按块分别检测再合并，"
+                    "小字更准但耗时增加；仅 onnx 引擎生效。",
+                    style, inW, tipZ);
+
+                // 块大小输入：int 语义，手动构造输入框（addInput 绑定的是 string&）。
+                // onChange 解析 + 钳制 64~4096 后写 live.cfg；非法输入不写入。
+                // ⓘ 浮层必须包在列容器内（相对列原点定位），与 addInput 带 tip 的写法一致。
+                ui.column("set_det_tile_size.wrap").width(inW).gap(8.0f)
+                   .content([&] {
+                    ui.text("set_det_tile_size.label")
+                       .text("分块块大小（px）").fontSize(widgets::scaledFont(style.fs, 12.0f))
+                       .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
+                       .color(components::theme::withOpacity(th.text, 0.72f))
+                       .horizontalAlign(core::HorizontalAlign::Left).build();
+                    auto tileIn = components::input(ui, "set_det_tile_size");
+                    {
+                        char tileBuf[16];
+                        std::snprintf(tileBuf, sizeof(tileBuf), "%d", rs.cfg.det_tile_size);
+                        tileIn.size(inW, 34.0f).fontSize(widgets::scaledFont(style.fs, 13.0f))
+                              .value(tileBuf).placeholder("512").theme(th);
+                    }
+                    tileIn.onChange([&live](const std::string& v) {
+                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                        try {
+                            int parsed = std::stoi(v);
+                            // 钳制到引擎支持的 64~4096（0 保留为「关闭」语义）
+                            if (parsed == 0) live.cfg.det_tile_size = 0;
+                            else live.cfg.det_tile_size = std::max(64, std::min(4096, parsed));
+                        } catch (...) {
+                            // 非法输入：不改动配置
+                        }
+                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                        app::requestUpdate();
+                    });
+                    tileIn.build();
+                    widgets::addInfo(ui, "set_det_tile_size",
+                            "推荐 512。范围 64~4096，超范围自动钳制；0 = 关闭分块。改动后下次识别生效。",
+                            16.0f, 16.0f, style, inW, tipZ);
+                   })
+                   .build();
+            }
+        });
+    }
+
+    widgets::addCard(ui, "card_translate", "翻译参数", style, inW, [&]() {
+        widgets::addCheckboxWithTip(ui, "chk_auto_copy", "识别后自动复制", rs.cfg.auto_copy,
+            [&live](bool on) {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                live.cfg.auto_copy = on;
+                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                app::requestUpdate();
+            },
+            "识别完成后自动复制到剪贴板：翻译有效则复制译文，否则复制原文。",
+            style, inW, tipZ);
+        widgets::addCheckboxWithTip(ui, "chk_translate", "执行翻译", rs.cfg.enable_translate,
+            [&live](bool on) {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                live.cfg.enable_translate = on;
+                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                app::requestUpdate();
+            },
+            "关闭后只输出识别结果，不进行翻译。",
+            style, inW, tipZ);
+        // 翻译参数卡：只列出「当前翻译后端」相关字段，减少无关输入。
+        // 四个后端各自只暴露自己的必填项，避免一次性铺开 6 个字段。
+        switch (rs.cfg.translate_backend) {
+            case ocr_qf::TranslateBackend::MyMemory:
+                widgets::addInput(ui, "set_myemail", "MyMemory 邮箱（可选）", live.cfg.mymemory_email,
+                                  style, inW, ctx);
+                break;
+            case ocr_qf::TranslateBackend::OnlineApi:
+                widgets::addInput(ui, "set_online_url", "在线 API URL", live.cfg.online_api_url,
+                                  style, inW, ctx);
+                widgets::addInput(ui, "set_online_key", "在线 API Key", live.cfg.online_api_key,
+                                  style, inW, ctx);
+                break;
+            case ocr_qf::TranslateBackend::LocalHttp:
+                widgets::addInput(ui, "set_local_url", "本地 HTTP URL", live.cfg.local_http_url,
+                                  style, inW, ctx);
+                widgets::addInput(ui, "set_local_model", "本地 HTTP 模型名", live.cfg.local_http_model,
+                                  style, inW, ctx);
+                break;
+            case ocr_qf::TranslateBackend::LlamaCpp:
+                widgets::addInput(ui, "set_llama_exe", "llama.cpp 可执行文件", live.cfg.llamacpp_exe,
+                                  style, inW, ctx);
+                widgets::addInput(ui, "set_llama_model", "llama.cpp GGUF 模型", live.cfg.llamacpp_model,
+                                  style, inW, ctx);
+                break;
+        }
+    });
+}
+
+} // namespace app
