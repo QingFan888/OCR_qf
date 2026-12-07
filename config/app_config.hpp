@@ -39,6 +39,13 @@ struct AppConfig {
     // 分别过 det 再跨块去重合并，绕开 det 960px 缩放上限导致的小字漏检。
     // 推荐默认 512。仅 onnx 引擎生效，其他引擎忽略。
     int det_tile_size = 0;
+    // ── 二次识别（rec refine，仅 onnx 引擎生效）──
+    // 开启后：首次识别中置信度低于 refine_threshold 的块，用放大后的 crop
+    // 再识别一次；二次结果更可信才替换原块。高置信块直通、零额外开销；
+    // 全部低置信块合并为一次 rec 调用（总识别调用 ≤2 次）。
+    bool rec_refine = false;
+    // 置信度阈值（0.1~0.99，默认 0.75）。低于该值的块触发二次识别。
+    double rec_refine_threshold = 0.75;
     std::string mymemory_email, online_api_url, online_api_key;
     std::string local_http_url, local_http_model;
     std::string llamacpp_exe, llamacpp_model;

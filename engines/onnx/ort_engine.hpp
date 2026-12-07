@@ -81,6 +81,11 @@ private:
     //    运行中改设置也能即时生效，无需重启引擎）──
     int tileCfgSize_ = 0;
 
+    // ── 二次识别（rec refine，start 时从 cfg.rec_refine / cfg.rec_refine_threshold
+    //    快照；recognize 每次再快照一次，运行中改设置即时生效）──
+    bool refineEnabled_ = false;
+    double refineThreshold_ = 0.75;
+
     // ── ORT 辅助 ──
     std::string ortError(const OrtStatus* s) const;
     // 单次推理：输入张量名 "x"、输出张量名 "fetch_name_0"（两个模型一致）。
@@ -101,6 +106,15 @@ private:
         const DetResize& rs, std::vector<double>* scores = nullptr);
     // quad crop：minAreaRect → boxPoints → sort → getPerspectiveTransform
     bool cropQuad(const cv::Mat& full, const std::vector<std::pair<int,int>>& poly, cv::Mat& out);
+    // 二次识别（rec refine）：对低置信度块做「放大 crop + 重新 rec」。
+    // img 为原图，polys 与 result.blocks 一一对应（crop 成功时）。
+    // 流程：selectRefineBlocks 选低置信且 crop 足够大的块 → 每块 crop 放大
+    // scale 倍 → 全部低置信块合并为一次 rec 批处理（避免逐块调用的开销）
+    // → 仅当二次结果更可信才替换文本与置信度（几何保留首次值）。
+    // 高置信块直通零开销；总识别调用 ≤2 次。返回实际替换的块数（0=无替换）。
+    int refineBlocks(const cv::Mat& img,
+                     const std::vector<std::vector<std::pair<int,int>>>& polys,
+                     OcrResult& result);
     // rec：resize 到 H=48，/255 -0.5 /0.5，pad 到 maxW
     // CTC decode：argmax，is_remove_duplicate，ignored_tokens=[0](blank)，6906 维→字符
     struct CtcResult { std::string text; double confidence; };

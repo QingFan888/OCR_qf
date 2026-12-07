@@ -14,6 +14,7 @@
 | `reading_order_test` | `app/reading_order_test.cpp` | 无（纯逻辑） | 20 断言 | `OcrResult::sortInReadingOrder` / `fullText` / 段落聚合 / 跨块行合并 / 幂等性 |
 | `text_fix_test` | `app/text_fix_test.cpp` | 无（纯逻辑） | 12 断言 | `looksLikeOneForEll`（l/1 混淆检测：触发/不触发边界） |
 | `tile_dedup_test` | `app/tile_dedup_test.cpp` | 无（纯几何） | 22 断言 | `det_tile::planTiles` / `polyIoU` / `dedupByIou`（分块规划、多边形 IoU、跨块去重） |
+| `refine_select_test` | `app/refine_select_test.cpp` | 无（纯逻辑） | 15 断言 | `selectRefineBlocks` / `applyRefineBlocks`（二次识别候选选择、阈值/尺寸筛选、更可信才替换） |
 | `capture_cancel_test` | `app/capture_cancel_test.cpp` | Win32（user32/gdi32） | 2 场景 | 截图覆盖窗取消逻辑（拖拽中 Esc / 松开后右键） |
 | `ocr_qf_dll_test` | `dll/test_dll.cpp` | DLL 运行时 | 23 用例 | DLL 全流程（init/OCR/翻译/错误码/热缓存/异常数据） |
 | `ocr_qf_bench` | `bench/bench_main.cpp` | 引擎运行时 | — | 分段性能基准（start/recognize/stop 三段计时） |
@@ -50,6 +51,13 @@
 1. `planTiles(W, H, tile)`：按 tile 边长规划带重叠（tile/4）的分块网格，行优先顺序，块不越界；
 2. `polyIoU(a, b)`：两点数多边形交并比（Sutherland-Hodgman 裁剪），退化多边形返回 0；
 3. `dedupByIou(polys, 0.3)`：贪心 NMS——重叠区同一框被两块检出时保留置信度高者，阈值边界行为正确。
+
+### 2.3b refine_select_test（二次识别候选选择与合并）
+
+验证 `core/refine_select.hpp` 的两个纯逻辑函数：
+
+1. `selectRefineBlocks(res, params)`：开关关闭 → 空；低置信（`confidence < threshold`）且 crop 边长 ≥ 20px 的块入选，高置信块与过小 crop 跳过，阈值等于时不选（`>=` 跳过），返回下标升序；
+2. `applyRefineBlocks(res, idx, texts, confs)`：仅当二次结果置信度**更高**才替换文本与置信度（更差保留原值）；几何（x/y/w/h）始终保留首次值；结果数组缺失/下标越界不替换（防越界）。
 
 ### 2.4 capture_cancel_test（截图取消逻辑）
 
@@ -90,7 +98,7 @@
 ```bash
 cd build
 MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
-ninja reading_order_test text_fix_test tile_dedup_test capture_cancel_test ocr_qf_dll_test
+ninja reading_order_test text_fix_test tile_dedup_test refine_select_test capture_cancel_test ocr_qf_dll_test
 ```
 
 > **CMake 4.4 + Git Bash 注意**：`vs_link_exe --rc=rc` 在 Git Bash 下找不到 `rc.exe`（cmd 子进程 PATH 问题），`build/CMakeFiles/rules.ninja` 中的 rc 路径已改为完整路径；若重新 configure 需再改一次。详见工作日志。
@@ -102,6 +110,7 @@ cd build
 ./reading_order_test.exe   # 期望：=== 0 failure(s) ===，退出码 0
 ./text_fix_test.exe        # 期望：全部 PASS，退出码 0
 ./tile_dedup_test.exe      # 期望：全部 PASS，退出码 0
+./refine_select_test.exe   # 期望：ALL PASS，退出码 0
 ./capture_cancel_test.exe  # 期望：2 场景均 PASS，退出码 0
 ./ocr_qf_dll_test.exe      # 期望：23/23 PASS
 ```
@@ -113,6 +122,7 @@ cd build
 - 改动 `core/types.hpp`（排序/拼接/分段）→ 跑 `reading_order_test`；
 - 改动 `core/text_fix.*` → 跑 `text_fix_test`；
 - 改动 `engines/onnx/det_tile.*` 或分块逻辑 → 跑 `tile_dedup_test`；
+- 改动 `core/refine_select.hpp` 或 `ort_engine.cpp` 的 `refineBlocks` → 跑 `refine_select_test`；
 - 改动 `app/screen_capture.cpp` → 跑 `capture_cancel_test`；
 - 改动 `dll/` → 跑 `ocr_qf_dll_test`；
 - 改动 GUI 页面 → 手动冒烟（启动 `OCR_qf.exe`，截图识别 + 检查警示横幅/分段渲染）。

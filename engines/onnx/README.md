@@ -40,6 +40,7 @@
 | `opencv2/` | `engines/onnx/deps/include/` | OpenCV 头 |
 | `pyclipper/clipper.{hpp,cpp}` | `engines/onnx/deps/src/pyclipper/` | unclip 多边形扩张（DB 后处理用） |
 | `det_tile.{hpp,cpp}` | `engines/onnx/` | det 分块滑窗纯几何辅助（分块规划 / 多边形 IoU / 跨块去重，见 §3.4） |
+| `refine_select.hpp` | `core/` | 二次识别候选选择与合并纯逻辑（低置信块筛选 / 更可信才替换，见 §3.5） |
 | `char_dict.hpp` | `engines/onnx/` | 6906 维 CTC 字符字典（index 1..6904 → `kCharDict`，6905=space） |
 
 > `onnxruntime.dll` 与 `opencv_world455.dll` 需与可执行文件（CLI/HTTP exe 或 DLL）同目录或按探测顺序找到（见 §4 配置）。
@@ -131,6 +132,29 @@ det.tile_size > 0 且（宽 > 1200px 或 高 > 1200px）时启用
 
 > 分块只作用于 det 阶段，rec 不变（crop 后本来就到 48px 高）。开启分块后识别耗时增加（块数 × det 推理），小图（≤1200px）不触发。
 
+### 3.5 低置信度二次识别（rec refine）
+
+首次识别逐块得到行级置信度（CTC 选中字符最大概率均值），低置信度块往往是缩略图模糊/字距过密导致识别错误。开启后对这类块**放大重识别**，取更可信的结果替换：
+
+```
+rec.refine = 1 时启用
+  → selectRefineBlocks：置信度 < rec.refine_threshold 且 crop 边长 ≥ 20px 的块入选
+  → 每块以块外接矩形为中心放大 2 倍重新 crop（透视矫正）
+  → 全部低置信块合并为一次 rec 批处理（避免逐块调用开销）
+  → applyRefineBlocks：仅当二次结果置信度更高才替换文本（几何保留首次值）
+```
+
+| 超参 | 值 | 说明 |
+|---|---|---|
+| `rec.refine`（配置） | `0`（默认关闭） | 低置信度二次识别总开关；仅 onnx 引擎生效 |
+| `rec.refine_threshold`（配置） | `0.75` | 触发阈值；范围 0.1~0.99，超范围自动钳制 |
+| `kRefineMinCropSide` | 20 | 块外接矩形任一边 < 20px 不放大（放大只会引入插值噪声） |
+| 放大倍数 | 2.0 | 低置信块 crop 中心扩展 2 倍后重新识别 |
+
+**开销控制**：高置信块直通（不重识别）；全部低置信块合并为一次 rec 批处理；每块最多二次识别 1 次（总识别调用 ≤2 次）；二次结果不更可信则保留原结果；二次识别失败静默降级（主结果仍可用）。
+
+> 纯逻辑部分（候选选择与合并）在 `core/refine_select.hpp`，有独立单元测试 `refine_select_test`；放大重识别在 `ort_engine.cpp` 的 `refineBlocks()`。
+
 ---
 
 ## 4. 配置
@@ -143,6 +167,8 @@ det.tile_size > 0 且（宽 > 1200px 或 高 > 1200px）时启用
 | `paths.onnx_model_dir` | 模型目录，需含 `det/det.onnx` 与 `rec/rec.onnx` | `assets/models/PP-OCRv6_tiny` |
 | `paths.onnx_runtime` | `onnxruntime.dll` 路径；**为空时按顺序探测**：`runtime/onnxruntime.dll` → `engines/onnx/runtime/onnxruntime.dll` → `onnxruntime.dll` | 空（自动探测） |
 | `det.tile_size` | 分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 推荐；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效（见 §3.4） | `0` |
+| `rec.refine` | 低置信度二次识别开关：`1` = 开；仅 onnx 引擎生效（见 §3.5） | `0` |
+| `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别；范围 0.1~0.99，超范围自动钳制 | `0.75` |
 
 > `onnx_model_dir` 与 tiny 引擎的 `paths.tiny_model_dir` 指向同一目录，但 tiny 走 Python 子进程，onnx 直接在进程内加载 `det/rec.onnx`。
 
@@ -206,3 +232,5 @@ ninja OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_bench
 | `ocr_qf_bench` 分段计时 | start/ocr/stop 三段独立输出 | ✅ |
 | `tile_dedup_test` 单元测试 | 分块规划 / 多边形 IoU / 跨块去重全部 PASS | ✅ |
 | 分块端到端（1400×900 图，`det.tile_size=512`） | 5 行正确合并、单空格、阅读顺序正确 | ✅ |
+| `refine_select_test` 单元测试 | 候选选择 / 阈值边界 / 尺寸筛选 / 更可信才替换全部 PASS | ✅ |
+| 二次识别端到端（低置信图，`rec.refine=1`） | 低置信块触发放大重识别，二次结果更差时保留原结果，高置信块直通零开销 | ✅ |

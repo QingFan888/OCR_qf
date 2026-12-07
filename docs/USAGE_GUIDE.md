@@ -103,14 +103,14 @@ OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
 | **识别配置卡** | 引擎分段选择器（`tiny` / `paddle` / `ai` / `onnx`）、翻译后端选择器（`mymemory`/`onlineapi`/`localhttp`/`llamacpp`）、源/目标语言输入 |
 | **执行卡** | 三个输入源按钮：截图 / 剪贴板图 / 剪贴板文字 |
 | **结果卡** | 识别文本（按阅读顺序排序 + 段落聚合拼接）+ 译文、复制按钮（复制OCR内容 / 复制翻译）、识别块（bbox + 置信度）、性能指标（引擎启动 / OCR / 翻译 / 总耗时）、自动复制开关、识别成功提示弹窗（toast，字号可调）；**低置信度/疑似 l/1 混淆时顶部黄色警示横幅，原文仅对问题块按段渲染警示黄** |
-| **设置页** | Python 解释器 / tiny worker / 模型目录 / PaddleOCR exe / onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**、翻译参数、字号、toast 时长与字号、AI 服务商与 API 配置 |
+| **设置页** | Python 解释器 / tiny worker / 模型目录 / PaddleOCR exe / onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**、**低置信度二次识别开关与阈值**、翻译参数、字号、toast 时长与字号、AI 服务商与 API 配置 |
 | **外部入口页** | 开关 CLI / HTTP / DLL 三种外部形态（自动检测产物是否就绪、HTTP 服务是否运行），修改 HTTP 端口 / 绑定地址 |
 
 ### 3.3 交互流程
 
 1. **选择输入源**：截图（框选覆盖窗 → 捕获，支持取消）、剪贴板图（`CF_BITMAP`/`CF_DIB`）、剪贴板文字（`CF_UNICODETEXT`）。
 2. **引擎常驻复用**：`doWork` 中比较「引擎类型 + 模型路径 + Python 解释器」，一致则复用常驻引擎（`g_engine`），仅配置变化时重建。第二次起引擎启动 ≈ 0ms。
-3. **识别**：`g_engine->recognize(img)` 返回 `OcrResult`（`blocks` + `fullText()`）。blocks 先经 `sortInReadingOrder()` 按阅读顺序重排（行聚类 → 行内按 x → 行按 y），`fullText()` 再按段落聚合拼接（同行直拼、跨行换行）。
+3. **识别**：`g_engine->recognize(img)` 返回 `OcrResult`（`blocks` + `fullText()`）。blocks 先经 `sortInReadingOrder()` 按阅读顺序重排（行聚类 → 行内按 x → 行按 y），`fullText()` 再按段落聚合拼接（同行直拼、跨行换行）。onnx 引擎开启「低置信度二次识别」（`rec.refine`）时，置信度低于阈值的块会放大后重识别一次，更可信才替换（见 §5.1 配置表）。
 4. **翻译**（`enable_translate` 开启时）：`createTranslator(cfg)` 逐次 start/stop，得到译文。
 5. **自动复制**（`auto_copy` 开启）：翻译有效则复制译文，否则复制原文；`toast_duration_sec > 0` 且为 OCR 源时弹提示窗。
 6. **低置信度/ l/1 审核提示**：平均可信度 < 0.75（`kLowConfidenceThreshold`）或任一块疑似 l/1 混淆（`looksLikeOneForEll`）时，结果卡顶部显示黄色警示横幅；原文渲染走 `buildSegmented()` 分段，仅对问题块（单块 confidence < 0.75 或 l/1 嫌疑）着警示黄，其余段保持正常色。
@@ -294,6 +294,8 @@ else:
 | `ui.toast_duration_sec` | 识别成功提示弹窗持续秒数（`0` = 不弹） |
 | `ui.toast_font_size` / `ui.toast_font_size_line1` | 提示弹窗字号 |
 | `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；推荐 `512`；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效 |
+| `rec.refine` | onnx 低置信度二次识别开关（`1` = 开；默认 `0`），仅 onnx 引擎生效 |
+| `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别（范围 0.1~0.99，默认 `0.75`） |
 | `paths.tiny_worker` / `paths.tiny_model_dir` | Tiny 引擎 Python 工作进程 / 模型目录 |
 | `paths.paddle_exe` / `paths.paddle_model_dir` | PaddleOCR 可执行文件 / 模型目录 |
 | `paths.onnx_model_dir` | Onnx 模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
@@ -720,13 +722,14 @@ OCR_qf/
 │   ├── translator.cpp/.hpp  # 翻译后端调度
 │   ├── types.hpp        # 公共类型定义（OcrResult / 阅读顺序排序 / 分段渲染）
 │   ├── text_fix.cpp/.hpp   # OCR 文本后处理（l/1 混淆检测）
+│   ├── refine_select.hpp   # 二次识别候选选择与合并纯逻辑（低置信块筛选 / 更可信才替换）
 │   └── cli_utils.cpp/.hpp   # 共享工具函数（resolvePath / fileExists）
 ├── engines/          # OCR + 翻译引擎实现
 │   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型，Python 子进程）
 │   ├── paddle/         # PaddleOCR 高精度（外部 exe）
 │   ├── ai/             # AI 大模型（多服务商）
 │   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）
-│   │   ├── ort_engine.cpp/.hpp  # 引擎实现（ORT C API 动态加载 + det/rec 管线 + 分块检测）
+│   │   ├── ort_engine.cpp/.hpp  # 引擎实现（ORT C API 动态加载 + det/rec 管线 + 分块检测 + 二次识别）
 │   │   ├── det_tile.cpp/.hpp    # det 分块滑窗纯几何辅助（分块规划 / 多边形 IoU / 跨块去重）
 │   │   ├── char_dict.hpp        # 6906 维 CTC 字符字典
 │   │   ├── deps/                # ORT/OpenCV 头文件 + pyclipper 源码
@@ -769,4 +772,4 @@ OCR_qf/
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 架构文档：分层设计、GUI 模块拆分、数据流、线程模型、关键常量 |
 | [`TESTING.md`](TESTING.md) | 测试文档：单元测试清单、构建与运行方式、覆盖范围 |
 | [`decisions-engine-path.md`](decisions-engine-path.md) | 决策记录：引擎路径存「原始相对值」，仅在真正使用时解析 |
-| [`engines/onnx/README.md`](../engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、性能、验证） |
+| [`engines/onnx/README.md`](../engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、二次识别、性能、验证） |

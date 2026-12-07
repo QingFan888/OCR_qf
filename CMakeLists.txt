@@ -208,6 +208,15 @@ target_include_directories(tile_dedup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(tile_dedup_test PRIVATE /utf-8)
 target_compile_definitions(tile_dedup_test PRIVATE NOMINMAX)
 
+# 二次识别（rec refine）候选选择与合并测试（纯逻辑，不依赖 ORT/OpenCV）：
+# 验证 selectRefineBlocks 阈值/尺寸筛选与 applyRefineBlocks 替换语义。
+add_executable(refine_select_test
+    app/refine_select_test.cpp
+)
+target_include_directories(refine_select_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(refine_select_test PRIVATE /utf-8)
+target_compile_definitions(refine_select_test PRIVATE NOMINMAX)
+
 # 物理点击复现（SendInput，真实输入路径）：验证覆盖窗能否收到「真实物理点击」。
 add_executable(capture_phys_test
     app/screen_capture.cpp

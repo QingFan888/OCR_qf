@@ -38,7 +38,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 | 层 | 内容 | 说明 |
 |---|---|---|
-| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，35 个 key） |
+| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，37 个 key） |
 | **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥） |
 | **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
 | **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*` 纯几何辅助 |
@@ -47,7 +47,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 ### 2.1 配置键（`config/app_config.cpp`）
 
-`AppConfig` 共 35 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
+`AppConfig` 共 37 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
 
 | 分组 | key | 说明 |
 |---|---|---|
@@ -55,6 +55,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | 翻译 | `translate.*` | 后端选择 + 各后端参数（URL/Key/模型） |
 | 界面 | `ui.*` | `auto_copy` / `font_size` / `tray_on_close` / `toast_*` |
 | 检测 | `det.tile_size` | onnx 分块检测块大小（0=关闭，推荐 512，64~4096） |
+| 识别 | `rec.refine`、`rec.refine_threshold` | onnx 低置信度二次识别开关（默认关）与阈值（默认 0.75，0.1~0.99） |
 | 外部入口 | `external.*` | CLI/HTTP/DLL 开关 + HTTP 端口/绑定地址 |
 
 > **路径不污染原则**（见 `docs/decisions-engine-path.md`）：`cfg` 保留**原始相对值**；仅在真正需要绝对路径处（引擎可用性检测、`doWork` 启动引擎）用 `resolvedEnginePaths()` 临时解析。`saveConfig` 永远写相对值，config.ini 不被绝对路径污染，目录搬迁后仍可用。
@@ -109,7 +110,9 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
       │    整图：detResize(960 上限) → det.onnx → DB 后处理（unclip 1.4）
       ├─ cropQuad：多边形 → 4 顶点 → 透视矫正 → 竖排 rot90
       ├─ rec：crop → resize(H=48) → rec.onnx → CTC 贪心解码（6906 维字典）
-      └─ 组装 OcrResult.blocks（text / bbox / confidence）
+      ├─ 组装 OcrResult.blocks（text / bbox / confidence）
+      └─ 二次识别（rec.refine 开启时）：低置信块放大 2 倍重识别，
+           合并为一次 rec 批处理，更可信才替换（高置信块直通零开销）
   → OcrResult.sortInReadingOrder()   // 行聚类 → 行内按 x → 行按 y
   → fullText() / buildSegmented()    // 段落聚合拼接 + 分段（供 UI 着色）
   → JSON 序列化（session.cpp）        // CLI/HTTP/DLL 共用
@@ -171,6 +174,17 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 > 分块只作用于 det 阶段：每块以**原始分辨率**进 det（≤960px 时跳过二次缩放），绕开整图 960px 缩放导致的小字漏检；rec 阶段不变（crop 后本来就到 48px 高）。
 
+### 6.2b 低置信度二次识别（`engines/onnx/ort_engine.cpp` + `core/refine_select.hpp`）
+
+| 常量 | 值 | 说明 |
+|---|---|---|
+| `rec.refine`（配置） | false（默认关闭） | 低置信度二次识别总开关 |
+| `rec.refine_threshold`（配置） | 0.75 | 触发阈值；范围 0.1~0.99，超范围钳制 |
+| `kRefineMinCropSide` | 20 | 块外接矩形任一边 < 20px 不放大（放大只会引入插值噪声） |
+| 放大倍数 | 2.0 | 低置信块 crop 中心扩展 2 倍后重新透视识别 |
+
+> 流程：首次识别逐块得到行级置信度（CTC 选中字符最大概率均值）→ `selectRefineBlocks` 筛出「置信度 < 阈值 且 crop ≥ 20px」的块 → 每块以块外接矩形为中心放大 2 倍重新 crop → 全部低置信块**合并为一次 rec 批处理**（避免逐块调用开销）→ `applyRefineBlocks` 仅当二次结果**更可信**才替换文本与置信度（几何保留首次值）。高置信块直通零开销；总识别调用 ≤2 次；二次识别失败静默保留首次结果。
+
 ### 6.3 GUI 阈值（`app/ui/ui_state.hpp`）
 
 | 常量 | 值 | 说明 |
@@ -187,7 +201,8 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 3. **分块只切 det 不切 rec**（`det_tile.*`）：det 是漏检源头（960px 缩放），rec 对 48px 高的 crop 不敏感；只切 det 改动面最小。
 4. **跨块合并靠阅读顺序排序而非 IoU**（`core/types.hpp`）：分块两半块水平重叠 IoU 仅 0.14~0.24，去重阈值 0.3 无法合并；改用"中线接近 + 水平有交集"判定，在 `sortInReadingOrder` 的行重建阶段合并，既解决重复框又恢复整行文本。
 5. **l/1 只标记不自动改**（`core/text_fix.cpp`）：`fu1Text` 无法确定原图是 `l` 还是被吞的 `ll`，自动替换可能引入新错误；标记 + 黄色高亮交人工审核更安全。
-6. **绝对路径不进配置**（`resolvedEnginePaths()`）：见 §2.1 路径不污染原则。
+6. **二次识别「更可信才替换」**（`core/refine_select.hpp`）：放大重识别的置信度不一定更高（模糊图上放大可能更差），故仅当二次结果置信度高于原值才替换文本，几何保留首次值；全部低置信块合并为一次 rec 批处理，总识别调用 ≤2 次，避免逐块调用的开销。
+7. **绝对路径不进配置**（`resolvedEnginePaths()`）：见 §2.1 路径不污染原则。
 
 ---
 
@@ -204,6 +219,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `reading_order_test` | EXE | `core/types.cpp` | 阅读顺序排序（17 用例） |
 | `text_fix_test` | EXE | `core/text_fix.cpp` | l/1 检测（11 用例） |
 | `tile_dedup_test` | EXE | `det_tile.cpp` | 分块规划/IoU/去重（21 用例） |
+| `refine_select_test` | EXE | `core/refine_select.hpp` | 二次识别候选选择/合并（15 用例） |
 | `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑 |
 | `capture_test` / `capture_phys_test` | EXE | 截图管线 | 独立测试 |
 

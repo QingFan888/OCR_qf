@@ -19,12 +19,15 @@
 #include "deps/src/pyclipper/clipper.hpp"
 #include "char_dict.hpp"
 #include "det_tile.hpp"
+#include "../../core/refine_select.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <functional>
+#include <cstdio>
+#include <ctime>
 
 // CPU EP 是独立导出函数（非 vtable 成员），本地声明。
 typedef OrtStatus* (*PfnCpuEP)(OrtSessionOptions*, int);
@@ -235,6 +238,9 @@ bool OnnxEngine::start(const AppConfig& cfg) {
 
     // 分块块大小快照：0/负值 = 关闭（整图检测）。recognize 内还会再钳制一次。
     tileCfgSize_ = cfg.det_tile_size;
+    // 二次识别快照：recognize 每次再读一次，运行中改设置即时生效。
+    refineEnabled_ = cfg.rec_refine;
+    refineThreshold_ = cfg.rec_refine_threshold;
 
     OrtStatus* st = ort_->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "ocr_qf", &env_);
     if (st) { ort_->ReleaseStatus(st); return false; }
@@ -496,6 +502,179 @@ bool OnnxEngine::cropQuad(const cv::Mat& full,
     return !out.empty();
 }
 
+// ════════════════════ 二次识别（rec refine）════════════════════
+// 对低置信度块放大后重识别，取更可信的结果替换。
+// 开销控制：高置信块直通（不重识别）；全部低置信块合并为一次 rec 批处理；
+// 每块最多二次识别 1 次（总识别调用 ≤2 次）。
+// 要求调用方已持有 mtx_（recognize 内调用）。
+// 前置约定：polys 与 result.blocks 一一对应（crop 全部成功的场景，
+// 即 crops.size()==polys.size()），refineBlocks 按块下标取对应 poly。
+
+// 诊断日志（追加到 exe 同目录 OCR_qf_diagnose.log，与 app/diag_log.hpp 同格式）。
+// 仅用于验证 refine 触发路径，正式版可保留（开销极小）。
+static void refineDiagLog(const std::string& msg) {
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    std::string s(path);
+    auto pos = s.find_last_of("\\/");
+    if (pos != std::string::npos) s = s.substr(0, pos + 1);
+    s += "OCR_qf_diagnose.log";
+    FILE* f = fopen(s.c_str(), "ab");
+    if (!f) return;
+    char ts[32] = {};
+    std::time_t now = std::time(nullptr);
+    std::tm tmv = {};
+    localtime_s(&tmv, &now);
+    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
+    fprintf(f, "[%s] [pid=%lu tid=%lu] %s\n", ts,
+            (unsigned long)GetCurrentProcessId(),
+            (unsigned long)GetCurrentThreadId(), msg.c_str());
+    fflush(f);
+    fclose(f);
+}
+
+int OnnxEngine::refineBlocks(const cv::Mat& img,
+                             const std::vector<std::vector<std::pair<int, int>>>& polys,
+                             OcrResult& result) {
+    // 运行中改设置即时生效：每次识别都重新快照配置（与 det_tile_size 同策略）。
+    RefineParams p;
+    p.enabled = refineEnabled_;
+    p.threshold = refineThreshold_;
+    p.scale = 2.0;   // 放大倍数：固定 2 倍，兼顾精度与耗时（见 core/refine_select.hpp）
+
+    std::vector<size_t> idx = selectRefineBlocks(result, p);
+    if (idx.empty()) return 0;
+    {
+        std::string m = "refine: candidates=" + std::to_string(idx.size());
+        for (size_t i : idx) {
+            m += " [" + std::to_string(i) + "] conf=" + std::to_string(result.blocks[i].confidence);
+        }
+        refineDiagLog(m);
+    }
+
+    // ── 放大重 crop ──
+    // 以块外接矩形为中心按 p.scale 扩展（超出原图部分裁剪），重新透视 crop。
+    // 同步记录有效下标：构建失败的块不进 crops，也不进 validIdx，
+    // 保证 crops 与 validIdx 一一对应（CTC 解码结果按此回填）。
+    std::vector<cv::Mat> crops;
+    std::vector<size_t> validIdx;
+    crops.reserve(idx.size());
+    validIdx.reserve(idx.size());
+    for (size_t i : idx) {
+        if (i >= polys.size()) continue;
+        const auto& poly = polys[i];
+        // 外接矩形
+        int minx = INT_MAX, miny = INT_MAX, maxx = 0, maxy = 0;
+        for (auto& pt : poly) {
+            minx = std::min(minx, pt.first);  maxx = std::max(maxx, pt.first);
+            miny = std::min(miny, pt.second); maxy = std::max(maxy, pt.second);
+        }
+        if (maxx <= minx || maxy <= miny) continue;
+        int bw = maxx - minx, bh = maxy - miny;
+        // 放大：中心扩展 scale 倍（p.scale=2 → 宽高各扩为 2 倍）
+        int cx = minx + bw / 2, cy = miny + bh / 2;
+        int nw = static_cast<int>(bw * p.scale);
+        int nh = static_cast<int>(bh * p.scale);
+        int x0 = std::max(0, cx - nw / 2);
+        int y0 = std::max(0, cy - nh / 2);
+        int x1 = std::min(img.cols, x0 + nw);
+        int y1 = std::min(img.rows, y0 + nh);
+        if (x1 - x0 < 4 || y1 - y0 < 4) continue;   // 放大后仍太小：跳过
+        // 以放大区域的四角构造 poly（cropQuad 会取 minAreaRect 再透视）
+        std::vector<std::pair<int,int>> quad = {
+            {x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}
+        };
+        cv::Mat c;
+        if (!cropQuad(img, quad, c)) continue;
+        crops.push_back(c);
+        validIdx.push_back(i);
+    }
+    if (crops.empty()) return 0;
+
+    // ── 合并为一次 rec 批处理 ──
+    // 与 recognize 主流程的 rec 准备一致：resize H=48（保持比例，≤kMaxImgW）
+    // → ToBatch pad 到 maxW → /255 -0.5 /0.5 → ORT → CTC decode。
+    std::vector<cv::Mat> recImgs;
+    std::vector<int> recWidths;
+    for (auto& c : crops) {
+        int ch = c.rows, cw = c.cols;
+        double ratio = static_cast<double>(cw) / ch;
+        int resized_w = static_cast<int>(std::ceil(kRecH * ratio));
+        if (resized_w > kMaxImgW) resized_w = kMaxImgW;
+        if (resized_w < 1) resized_w = 1;
+        cv::Mat ri;
+        cv::resize(c, ri, cv::Size(resized_w, kRecH), 0, 0, cv::INTER_LINEAR);
+        recImgs.push_back(ri);
+        recWidths.push_back(resized_w);
+    }
+    int maxW = *std::max_element(recWidths.begin(), recWidths.end());
+    size_t B = recImgs.size();
+    std::vector<float> batch(static_cast<size_t>(B) * 3 * kRecH * maxW, 0.0f);
+    for (size_t b = 0; b < B; ++b) {
+        const cv::Mat& im = recImgs[b];
+        int w = recWidths[b];
+        for (int y = 0; y < kRecH; ++y)
+            for (int x = 0; x < w; ++x) {
+                cv::Vec3b px = im.at<cv::Vec3b>(y, x);
+                size_t base = (b * 3 * kRecH + y) * maxW + x;
+                batch[base]             = (static_cast<float>(px[2]) / 255.0f - 0.5f) / 0.5f;
+                batch[base + kRecH * maxW] = (static_cast<float>(px[1]) / 255.0f - 0.5f) / 0.5f;
+                batch[base + 2 * kRecH * maxW] = (static_cast<float>(px[0]) / 255.0f - 0.5f) / 0.5f;
+            }
+    }
+    OrtValue* recOut = runSession(recSession_, batch.data(), batch.size() * sizeof(float),
+                                  {static_cast<long long>(B), 3, kRecH, maxW});
+    if (!recOut) return 0;   // 二次识别失败：静默保留首次结果（主结果仍可用）
+    float* probs = nullptr;
+    OrtStatus* st = ort_->GetTensorMutableData(recOut, reinterpret_cast<void**>(&probs));
+    if (st || !probs) {
+        ort_->ReleaseValue(recOut);
+        return 0;
+    }
+    int T = 0;
+    {
+        OrtTensorTypeAndShapeInfo* shapeInfo = nullptr;
+        if (ort_->GetTensorTypeAndShape(recOut, &shapeInfo) == nullptr && shapeInfo) {
+            size_t dimCount = 0;
+            if (ort_->GetDimensionsCount(shapeInfo, &dimCount) == nullptr && dimCount >= 2) {
+                int64_t dims[8] = {0};
+                if (ort_->GetDimensions(shapeInfo, dims, dimCount) == nullptr)
+                    T = static_cast<int>(dims[1]);
+            }
+            ort_->ReleaseTensorTypeAndShapeInfo(shapeInfo);
+        }
+    }
+    if (T <= 0) {
+        ort_->ReleaseValue(recOut);
+        return 0;
+    }
+    // ── 解码 + 合并 ──
+    // crops 与 validIdx 一一对应（构建时同步记录），按 validIdx 顺序解码。
+    // applyRefineBlocks 内部再做一次「更可信才替换」的双保险。
+    std::vector<std::string> texts;
+    std::vector<double> confs;
+    texts.reserve(B);
+    confs.reserve(B);
+    for (size_t b = 0; b < B; ++b) {
+        const float* rowBase = probs + b * T * (kDictSize + 2);
+        auto ctc = ctcDecode(rowBase, T);
+        texts.push_back(ctc.text);
+        confs.push_back(ctc.confidence);
+    }
+    int replaced = applyRefineBlocks(result, validIdx, texts, confs);
+    ort_->ReleaseValue(recOut);
+    {
+        std::string m = "refine: done crops=" + std::to_string(crops.size())
+                      + " replaced=" + std::to_string(replaced);
+        for (size_t b = 0; b < B; ++b) {
+            m += " | crop[" + std::to_string(b) + "] conf=" + std::to_string(confs[b])
+               + " text='" + texts[b] + "'";
+        }
+        refineDiagLog(m);
+    }
+    return replaced;
+}
+
 // ════════════════════ rec CTC decode ════════════════
 
 OnnxEngine::CtcResult OnnxEngine::ctcDecode(const float* probs, int t) {
@@ -714,6 +893,13 @@ OcrResult OnnxEngine::recognize(const std::vector<unsigned char>& image_data) {
         result.blocks.push_back(std::move(blk));
     }
     ort_->ReleaseValue(recOut);
+    // ── 二次识别（rec refine，可选）──
+    // 在 sortInReadingOrder 之前执行：此时 blocks 与 polys 一一对应（同一循环
+    // 按序 push），refineBlocks 按块下标取 poly 放大重识别，仅替换文本与置信度。
+    // 关闭（默认）或无低置信块时零开销（selectRefineBlocks 返回空直接返回）。
+    if (refineEnabled_) {
+        refineBlocks(img, polys, result);
+    }
     // 检测框原始顺序（findContours）不代表阅读顺序，
     // 这里按 行聚类→行内 x→行按 y 重排，保证 fullText 输出可读。
     result.sortInReadingOrder();

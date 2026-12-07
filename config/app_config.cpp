@@ -137,6 +137,14 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
                 int v = std::stoi(val);
                 cfg.det_tile_size = (v > 0) ? v : 0;
             } catch (...) { cfg.det_tile_size = 0; }
+        } else if (key == "rec.refine") {
+            cfg.rec_refine = (val == "1" || val == "true" || val == "True" || val == "yes");
+        } else if (key == "rec.refine_threshold") {
+            // 二次识别置信度阈值。非法值回落默认 0.75；合法范围钳制 0.1~0.99。
+            try {
+                double v = std::stod(val);
+                cfg.rec_refine_threshold = std::max(0.1, std::min(0.99, v));
+            } catch (...) { cfg.rec_refine_threshold = 0.75; }
         } else if (key == "translate.mymemory_email") {
             cfg.mymemory_email = val;
         } else if (key == "translate.online_api_url") {
@@ -172,7 +180,7 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
     return true;
 }
 
-// 将配置写入 key=value 文本文件（全部 35 个 key）
+// 将配置写入 key=value 文本文件（全部 37 个 key）
 bool saveConfig(const std::string& path, const AppConfig& cfg) {
     std::ofstream fout(path);
     if (!fout) return false;
@@ -197,6 +205,8 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "paths.onnx_model_dir=" << cfg.onnx_model_dir << "\n";
     fout << "paths.onnx_runtime=" << cfg.onnx_runtime << "\n";
     fout << "det.tile_size=" << cfg.det_tile_size << "\n";
+    fout << "rec.refine=" << (cfg.rec_refine ? "1" : "0") << "\n";
+    fout << "rec.refine_threshold=" << cfg.rec_refine_threshold << "\n";
     fout << "translate.mymemory_email=" << cfg.mymemory_email << "\n";
     fout << "translate.online_api_url=" << cfg.online_api_url << "\n";
     fout << "translate.online_api_key=" << cfg.online_api_key << "\n";

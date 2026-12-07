@@ -232,6 +232,58 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                             16.0f, 16.0f, style, inW, tipZ);
                    })
                    .build();
+
+                // ── 二次识别（rec refine）──
+                // 低置信度块放大后重识别一次，取更可信结果替换；高置信块直通。
+                // 默认关闭；仅 onnx 引擎生效（引擎层实现，其他引擎忽略）。
+                widgets::addCheckboxWithTip(ui, "chk_rec_refine", "低置信度二次识别（onnx）",
+                    rs.cfg.rec_refine,
+                    [&live](bool on) {
+                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                        live.cfg.rec_refine = on;
+                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                        app::requestUpdate();
+                    },
+                    "开启后，置信度低于阈值的文字块会放大后重新识别一次，"
+                    "更可信才替换；仅 onnx 引擎生效，耗时略增。",
+                    style, inW, tipZ);
+
+                // 阈值输入：float 语义，手动构造（addInput 绑定 string&）。
+                // onChange 解析 + 钳制 0.1~0.99 后写 live.cfg；非法输入不写入。
+                // ⓘ 浮层包在列容器内（相对列原点定位），与 det_tile 写法一致。
+                ui.column("set_rec_threshold.wrap").width(inW).gap(8.0f)
+                   .content([&] {
+                    ui.text("set_rec_threshold.label")
+                       .text("二次识别置信度阈值").fontSize(widgets::scaledFont(style.fs, 12.0f))
+                       .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
+                       .color(components::theme::withOpacity(th.text, 0.72f))
+                       .horizontalAlign(core::HorizontalAlign::Left).build();
+                    auto thrIn = components::input(ui, "set_rec_threshold");
+                    {
+                        char thrBuf[16];
+                        std::snprintf(thrBuf, sizeof(thrBuf), "%.2f", rs.cfg.rec_refine_threshold);
+                        thrIn.size(inW, 34.0f).fontSize(widgets::scaledFont(style.fs, 13.0f))
+                              .value(thrBuf).placeholder("0.75").theme(th);
+                    }
+                    thrIn.onChange([&live](const std::string& v) {
+                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                        try {
+                            double parsed = std::stod(v);
+                            // 钳制到 0.1~0.99（越界自动收敛，避免误设 0/1 失去意义）
+                            live.cfg.rec_refine_threshold = std::max(0.1, std::min(0.99, parsed));
+                        } catch (...) {
+                            // 非法输入：不改动配置
+                        }
+                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                        app::requestUpdate();
+                    });
+                    thrIn.build();
+                    widgets::addInfo(ui, "set_rec_threshold",
+                            "置信度低于该值的块触发二次识别（放大重识别）。"
+                            "范围 0.1~0.99，默认 0.75；超范围自动钳制。改动后下次识别生效。",
+                            16.0f, 16.0f, style, inW, tipZ);
+                   })
+                   .build();
             }
         });
     }

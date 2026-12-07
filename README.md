@@ -10,6 +10,7 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 - **多输入源**：图像文件、剪贴板图像、纯文本、剪贴板文本
 - **识别排版纠错**：按阅读顺序排序识别块、段落聚合拼接、低置信度与 l/1 混淆按块黄色高亮提示（GUI）
 - **大图分块检测**（onnx 引擎）：大图按块滑窗检测 + 跨块去重，绕开 det 960px 缩放上限，提升小字检出率（`det.tile_size`）
+- **低置信度二次识别**（onnx 引擎）：置信度低于阈值的块放大后重识别，更可信才替换；高置信块直通零开销（`rec.refine` / `rec.refine_threshold`）
 - **引擎热缓存**：常驻引擎避免重复初始化，第二次调用耗时降低约 90%
 - **线程安全**：互斥锁 + 每请求本地配置副本，支持并发请求
 - **统一错误码**：CLI 退出码 / DLL 返回值 / HTTP `error_code` 三处一致（0/2/4/5/6/7）
@@ -99,7 +100,7 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 
 侧边栏含「外部入口」设置页：可分别开启/关闭 CLI / HTTP / DLL 三种外部集成（自动检测产物是否就绪、HTTP 服务是否在运行），并可修改 HTTP 服务的监听端口与绑定地址（`external.http.port` / `external.http.bind`），避免端口冲突。开关与地址写入 `config.ini`。
 
-**识别结果卡片**：识别文本按阅读顺序排序、段落聚合拼接；存在低置信度块（< 0.75）或疑似 l/1 混淆块时，结果卡顶部显示黄色警示横幅，原文中仅对问题块按段渲染警示黄，其余保持正常色。设置页「引擎」卡可开关「大图分块检测（onnx）」（`det.tile_size`，推荐 512）。
+**识别结果卡片**：识别文本按阅读顺序排序、段落聚合拼接；存在低置信度块（< 0.75）或疑似 l/1 混淆块时，结果卡顶部显示黄色警示横幅，原文中仅对问题块按段渲染警示黄，其余保持正常色。设置页「引擎」卡可开关「大图分块检测（onnx）」（`det.tile_size`，推荐 512）与「低置信度二次识别（onnx）」（`rec.refine`，阈值 `rec.refine_threshold`，默认 0.75）。
 
 ### CLI 命令行工具
 
@@ -214,13 +215,14 @@ OCR_qf/
 │   ├── translator.cpp/.hpp  # 翻译后端调度
 │   ├── types.hpp        # 公共类型定义（OcrResult / 阅读顺序排序 / 分段渲染）
 │   ├── text_fix.cpp/.hpp   # OCR 文本后处理（l/1 混淆检测）
+│   ├── refine_select.hpp   # 二次识别候选选择与合并纯逻辑（低置信块筛选 / 更可信才替换）
 │   └── cli_utils.cpp/.hpp   # 共享工具函数
 ├── engines/          # OCR + 翻译引擎实现
 │   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型，Python 子进程）
 │   ├── paddle/         # PaddleOCR 高精度（外部 exe）
 │   ├── ai/             # AI 大模型（多服务商）
 │   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）
-│   │   ├── ort_engine.cpp/.hpp  # 引擎实现（ORT C API 动态加载 + det/rec 管线 + 分块检测）
+│   │   ├── ort_engine.cpp/.hpp  # 引擎实现（ORT C API 动态加载 + det/rec 管线 + 分块检测 + 二次识别）
 │   │   ├── det_tile.cpp/.hpp    # det 分块滑窗纯几何辅助（分块规划 / 多边形 IoU / 跨块去重）
 │   │   ├── char_dict.hpp        # 6906 维 CTC 字符字典
 │   │   ├── deps/                # ORT/OpenCV 头文件 + pyclipper 源码
@@ -272,6 +274,8 @@ OCR_qf/
 | `ui.toast_font_size` | 提示弹窗识别文本字号 |
 | `ui.toast_font_size_line1` | 提示弹窗第一行（"已复制到剪贴板"）字号 |
 | `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 推荐；范围 64~4096，仅 onnx 引擎生效 |
+| `rec.refine` | onnx 低置信度二次识别开关（`1` = 开；默认 `0`），仅 onnx 引擎生效 |
+| `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别（范围 0.1~0.99，默认 `0.75`） |
 | `paths.tiny_worker` | Tiny 引擎 Python 工作进程路径 |
 | `paths.paddle_exe` | PaddleOCR 可执行文件路径 |
 | `paths.onnx_model_dir` | Onnx 引擎模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
