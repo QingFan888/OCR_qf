@@ -38,7 +38,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 | 层 | 内容 | 说明 |
 |---|---|---|
-| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，37 个 key） |
+| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，40 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用 |
 | **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥） |
 | **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
 | **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*` 纯几何辅助 |
@@ -47,7 +47,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 ### 2.1 配置键（`config/app_config.cpp`）
 
-`AppConfig` 共 37 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
+`AppConfig` 共 40 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
 
 | 分组 | key | 说明 |
 |---|---|---|
@@ -55,10 +55,13 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | 翻译 | `translate.*` | 后端选择 + 各后端参数（URL/Key/模型） |
 | 界面 | `ui.*` | `auto_copy` / `font_size` / `tray_on_close` / `toast_*` |
 | 检测 | `det.tile_size` | onnx 分块检测块大小（0=关闭，推荐 512，64~4096） |
-| 识别 | `rec.refine`、`rec.refine_threshold` | onnx 低置信度二次识别开关（默认关）与阈值（默认 0.75，0.1~0.99） |
+| 识别 | `rec.refine`、`rec.refine_threshold`、`rec.enhance` | onnx 低置信度二次识别开关（默认关）与阈值（默认 0.75，0.1~0.99）；二次识别 crop 的灰度化 + CLAHE 增强预处理开关（默认关，需配合 `rec.refine=1`） |
+| 性能 | `rec.intra_threads`、`rec.graph_opt` | onnx 会话选项：推理线程数（0=自动）与图优化等级（0=ORT_ALL，1=ORT_EXTENDED）；改后需重启引擎 |
 | 外部入口 | `external.*` | CLI/HTTP/DLL 开关 + HTTP 端口/绑定地址 |
 
 > **路径不污染原则**（见 `docs/decisions-engine-path.md`）：`cfg` 保留**原始相对值**；仅在真正需要绝对路径处（引擎可用性检测、`doWork` 启动引擎）用 `resolvedEnginePaths()` 临时解析。`saveConfig` 永远写相对值，config.ini 不被绝对路径污染，目录搬迁后仍可用。
+
+> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、字号/toast 等），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（51 断言）。
 
 ---
 
@@ -73,7 +76,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `app/main.cpp` | 入口：`dslAppConfig`（托盘开关读取、单实例互斥体）、`compose` 骨架、侧边栏、三个 `renderXxxPage()` 分派 |
 | `app/launcher.cpp` | 统一入口 `OCR_qf.exe`：默认 GUI，`--cli` / `--http` 用 `CreateProcessW` 转发（透传 stdout/退出码） |
 | `app/tray.cpp` | 自写 Win32 系统托盘（`NIF_MESSAGE` 回调模式，中文菜单，左键恢复），shadow 掉 SDK 内置托盘 |
-| `app/screen_capture.{hpp,cpp}` | 屏幕截图 + 框选覆盖窗（支持取消） |
+| `app/screen_capture.{hpp,cpp}` | 屏幕截图 + 框选覆盖窗（支持取消）；选区外暗化系数 `kDim = 150` |
 | `app/ui/ui_state.{hpp,cpp}` | `AppState` / `RenderState`、状态锁 `g_stateMtx`、引擎缓存 `g_engine`、配置加载、`engineAvailable` 检测、阈值常量 |
 | `app/ui/ui_flow.{hpp,cpp}` | `runFlow` / `doWork`（OCR 主流程）、剪贴板、Toast 弹窗、刷新线程 |
 | `app/ui/ui_names.hpp` | 引擎/后端/输入源名称表（`inline constexpr`） |
@@ -88,6 +91,9 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 - `rs` 是渲染快照（只读，`compose` 开头一次性拷贝）；`live` 是真实状态（写回时加 `g_stateMtx` 锁）。
 - 构件回调（`onChange`/`onClick`）通过 `SetCtx{&live, tipZ, refresh}` 承载状态指针、tip 计数器与是否刷新。
 - **线程规则**：渲染线程只读快照；交互线程写回加锁；绝不把锁跨 OCR/翻译耗时调用持有。
+- **跨帧回调不得捕获 compose 局部变量**：`onPress` / `onDrag` / `onRelease` 等交互回调在**后续帧**派发，捕获的 compose 局部引用届时已析构（悬垂）。跨帧数据必须存 `ui.state<T>(id)`（按元素 id 隔离）。`onDrag` 的 `DragEvent` **不带 bounds**（`onPress`/`onRelease` 带），故原点必须在 press 时缓存。
+- **命中层必须是 stack 的第一个子元素**：`hitTest` 按 `orderedChildren` **逆序**遍历（`runtime_input.h:168`），而 `orderedChildren` 按 zIndex 升序 stable_sort，故逆序 = **后构建的先命中**。若把装饰性 rect 建在交互载体之前，它会抢走命中；一旦它 interactive 就成为 `capturedInteractionId()` 的捕获目标（`runtime_input.h:19`），后续 drag 事件全喂给它 → 交互失效。装饰 rect 不要挂任何回调。
+- **键盘回调需要显式 `focusable`**：`onKeyEvent` 只派发给 `focusedId_` 指向的元素（`runtime_input.h:446`），而 `onPress`/`onDrag`/`onRelease` **不会**自动设 `focusable`（`dsl.h:960-975`；只有 `onClick`/`onKeyEvent`/`onTextInput`/`onFocusChanged` 会）。需要键盘交互的元素必须显式 `.focusable()`，并用 `.tabStop(false)` 避免插入 Tab 顺序。
 
 ### 3.3 单实例与托盘
 
@@ -111,8 +117,11 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
       ├─ cropQuad：多边形 → 4 顶点 → 透视矫正 → 竖排 rot90
       ├─ rec：crop → resize(H=48) → rec.onnx → CTC 贪心解码（6906 维字典）
       ├─ 组装 OcrResult.blocks（text / bbox / confidence）
-      └─ 二次识别（rec.refine 开启时）：低置信块放大 2 倍重识别，
-           合并为一次 rec 批处理，更可信才替换（高置信块直通零开销）
+      ├─ 二次识别（rec.refine 开启时）：低置信块放大 2 倍重识别，
+      │    合并为一次 rec 批处理，更可信才替换（高置信块直通零开销）；
+      │    rec.enhance 开启时低置信块 crop 先做灰度化 + CLAHE 增强再进 rec
+      └─ 文本级去重（仅分块路径）：dedupByText 合并「文本相同 + 几何近似」
+           的重复框（分块边界切开同一行时 NMS 漏网的重复），保留高置信/长文本者
   → OcrResult.sortInReadingOrder()   // 行聚类 → 行内按 x → 行按 y
   → fullText() / buildSegmented()    // 段落聚合拼接 + 分段（供 UI 着色）
   → JSON 序列化（session.cpp）        // CLI/HTTP/DLL 共用
@@ -170,6 +179,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `kTileMax` | 4096 | 分块最大边长 |
 | `kTileMinDim` | 1200 | 触发门槛：图宽或高 > 1200px 才分块 |
 | `kTileDedupIou` | 0.3 | 跨块去重 IoU 阈值（贪心 NMS，保留置信度高者） |
+| `kBlockDedupCenterFactor` | 0.8 | 文本级去重几何近似阈值：两框中心距离 < max(w,h)×0.8 视为同一文字（`core/block_dedup.hpp`） |
 | 重叠 | tile/4 | 分块重叠量（`planTiles`），保证跨块文字至少被一块完整覆盖 |
 
 > 分块只作用于 det 阶段：每块以**原始分辨率**进 det（≤960px 时跳过二次缩放），绕开整图 960px 缩放导致的小字漏检；rec 阶段不变（crop 后本来就到 48px 高）。
@@ -180,17 +190,30 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 |---|---|---|
 | `rec.refine`（配置） | false（默认关闭） | 低置信度二次识别总开关 |
 | `rec.refine_threshold`（配置） | 0.75 | 触发阈值；范围 0.1~0.99，超范围钳制 |
+| `rec.enhance`（配置） | false（默认关闭） | 低置信块定向增强预处理开关：二次识别 crop 先灰度化 + CLAHE 再进 rec；需配合 `rec.refine=1`，高置信块不受影响 |
 | `kRefineMinCropSide` | 20 | 块外接矩形任一边 < 20px 不放大（放大只会引入插值噪声） |
 | 放大倍数 | 2.0 | 低置信块 crop 中心扩展 2 倍后重新透视识别 |
+| CLAHE 参数 | clipLimit=2.0，tile 8×8 | `enhanceCrop()`：BGR→灰度→CLAHE 对比度增强→GRAY2BGR 回 3 通道（模型输入形状不变） |
 
-> 流程：首次识别逐块得到行级置信度（CTC 选中字符最大概率均值）→ `selectRefineBlocks` 筛出「置信度 < 阈值 且 crop ≥ 20px」的块 → 每块以块外接矩形为中心放大 2 倍重新 crop → 全部低置信块**合并为一次 rec 批处理**（避免逐块调用开销）→ `applyRefineBlocks` 仅当二次结果**更可信**才替换文本与置信度（几何保留首次值）。高置信块直通零开销；总识别调用 ≤2 次；二次识别失败静默保留首次结果。
+> 流程：首次识别逐块得到行级置信度（CTC 选中字符最大概率均值）→ `selectRefineBlocks` 筛出「置信度 < 阈值 且 crop ≥ 20px」的块 → 每块以块外接矩形为中心放大 2 倍重新 crop（`rec.enhance` 开启时对 crop 做灰度化 + CLAHE 增强）→ 全部低置信块**合并为一次 rec 批处理**（避免逐块调用开销）→ `applyRefineBlocks` 仅当二次结果**更可信**才替换文本与置信度（几何保留首次值）。高置信块直通零开销；总识别调用 ≤2 次；二次识别失败静默保留首次结果。
 
-### 6.3 GUI 阈值（`app/ui/ui_state.hpp`）
+### 6.3 GUI 阈值与截图常量
 
-| 常量 | 值 | 说明 |
+| 常量 | 值 | 位置 | 说明 |
+|---|---|---|---|
+| `kLowConfidenceThreshold` | 0.75 | `app/ui/ui_state.hpp` | 平均可信度低于此值 → 结果卡黄色警示横幅 |
+| `kBlockLowConfidenceThreshold` | 0.75 | `app/ui/ui_state.hpp` | 单块置信度低于此值 → 该块标黄 |
+| `kDim` | 150 | `app/screen_capture.cpp` | 框选覆盖窗选区外的暗化系数（0..255）。像素按 `kDim/255` 等比压暗三通道，150 ≈ 0.59 亮度；原值 100（≈0.39）偏暗、取景时看不清周围内容 |
+
+### 6.4 ORT 会话选项（`engines/onnx/ort_engine.cpp` start()）
+
+| 配置 | 值 | 说明 |
 |---|---|---|
-| `kLowConfidenceThreshold` | 0.75 | 平均可信度低于此值 → 结果卡黄色警示横幅 |
-| `kBlockLowConfidenceThreshold` | 0.75 | 单块置信度低于此值 → 该块标黄 |
+| `rec.intra_threads`（配置） | 0（自动） | ORT intra-op 线程数；0 = 不设置（默认=物理核数）；1~256；**需重启引擎** |
+| `rec.graph_opt`（配置） | 0（ORT_ALL） | 图优化等级；1 = ORT_EXTENDED；**需重启引擎** |
+| 内存模式优化 | 始终启用 | `EnableMemPattern`：输入 shape 相同时复用内部内存分配（rec 固定 H=48 受益） |
+
+> 实测（32 核机器，800×640 图）：默认 32 线程 ocr ~381ms；设 4 线程 ~56ms、8 线程 ~49ms（约 8 倍提速，避免超线程/频率争抢）。ORT_EXTENDED 对 PP-OCRv6_tiny 无收益（465→582ms），保持 0。会话选项只在 `CreateSession` 时生效，与 refine 的「即时生效」不同。
 
 ---
 
@@ -220,6 +243,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `text_fix_test` | EXE | `core/text_fix.cpp` | l/1 检测（11 用例） |
 | `tile_dedup_test` | EXE | `det_tile.cpp` | 分块规划/IoU/去重（21 用例） |
 | `refine_select_test` | EXE | `core/refine_select.hpp` | 二次识别候选选择/合并（15 用例） |
+| `block_dedup_test` | EXE | `core/block_dedup.hpp` | 文本级重复框去重（28 用例） |
 | `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑 |
 | `capture_test` / `capture_phys_test` | EXE | 截图管线 | 独立测试 |
 

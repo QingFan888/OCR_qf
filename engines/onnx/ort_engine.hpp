@@ -85,6 +85,16 @@ private:
     //    快照；recognize 每次再快照一次，运行中改设置即时生效）──
     bool refineEnabled_ = false;
     double refineThreshold_ = 0.75;
+    // 低置信块定向增强预处理（rec.enhance）：二次识别的 crop 先做
+    // 「灰度化 + CLAHE」对比度增强再进 rec（提升模糊/低对比度场景准确率）。
+    // 与 refine 同策略：recognize 每次快照，运行中改设置即时生效。
+    bool recEnhance_ = false;
+
+    // ── ORT 会话选项（start 时快照 cfg.rec_intra_threads / cfg.rec_graph_opt）──
+    // intraThreads_ = 0 表示不设置（ORT 默认=物理核数）；graphOpt_ 0=ORT_ALL / 1=ORT_EXTENDED。
+    // 会话选项只在 CreateSession 时生效，改配置需重启引擎（与 refine 的"即时生效"不同）。
+    int intraThreads_ = 0;
+    int graphOpt_ = 0;
 
     // ── ORT 辅助 ──
     std::string ortError(const OrtStatus* s) const;

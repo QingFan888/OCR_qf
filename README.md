@@ -11,6 +11,10 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 - **识别排版纠错**：按阅读顺序排序识别块、段落聚合拼接、低置信度与 l/1 混淆按块黄色高亮提示（GUI）
 - **大图分块检测**（onnx 引擎）：大图按块滑窗检测 + 跨块去重，绕开 det 960px 缩放上限，提升小字检出率（`det.tile_size`）
 - **低置信度二次识别**（onnx 引擎）：置信度低于阈值的块放大后重识别，更可信才替换；高置信块直通零开销（`rec.refine` / `rec.refine_threshold`）
+- **低置信块定向增强预处理**（onnx 引擎）：二次识别的低置信块 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度/光照不均场景的识别准确率；高置信块不受影响（`rec.enhance`，默认关）
+- **推理性能调优**（onnx 引擎）：可配置 ORT 推理线程数与图优化等级；物理核多的机器显式设 4~8 线程，实测比默认快约 8 倍（`rec.intra_threads` / `rec.graph_opt`）
+- **配置校验集中化**：`validateConfig()` 统一钳制全部数值范围（GUI onChange / CLI / HTTP / DLL 读配置共用同一套规则），load/save 两侧兜底，config.ini 永远合法
+- **截图取景更亮**：框选覆盖窗的选区外暗化系数由 100 调整为 150（约 0.59 亮度），保留「选区明亮、选区外变暗」对比的同时不遮挡取景
 - **引擎热缓存**：常驻引擎避免重复初始化，第二次调用耗时降低约 90%
 - **线程安全**：互斥锁 + 每请求本地配置副本，支持并发请求
 - **统一错误码**：CLI 退出码 / DLL 返回值 / HTTP `error_code` 三处一致（0/2/4/5/6/7）
@@ -100,7 +104,7 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 
 侧边栏含「外部入口」设置页：可分别开启/关闭 CLI / HTTP / DLL 三种外部集成（自动检测产物是否就绪、HTTP 服务是否在运行），并可修改 HTTP 服务的监听端口与绑定地址（`external.http.port` / `external.http.bind`），避免端口冲突。开关与地址写入 `config.ini`。
 
-**识别结果卡片**：识别文本按阅读顺序排序、段落聚合拼接；存在低置信度块（< 0.75）或疑似 l/1 混淆块时，结果卡顶部显示黄色警示横幅，原文中仅对问题块按段渲染警示黄，其余保持正常色。设置页「引擎」卡可开关「大图分块检测（onnx）」（`det.tile_size`，推荐 512）与「低置信度二次识别（onnx）」（`rec.refine`，阈值 `rec.refine_threshold`，默认 0.75）。
+**识别结果卡片**：识别文本按阅读顺序排序、段落聚合拼接；存在低置信度块（< 0.75）或疑似 l/1 混淆块时，结果卡顶部显示黄色警示横幅，原文中仅对问题块按段渲染警示黄，其余保持正常色。结果卡顶部为「复制OCR内容 / 复制翻译」两个按钮，整段复制到剪贴板。设置页「引擎」卡可开关「大图分块检测（onnx）」（`det.tile_size`，推荐 512）、「低置信度二次识别（onnx）」（`rec.refine`，阈值 `rec.refine_threshold`，默认 0.75）与「低置信块增强预处理（onnx）」（`rec.enhance`，默认关，需配合 `rec.refine=1`）。
 
 ### CLI 命令行工具
 
@@ -202,7 +206,7 @@ OCR_qf/
 │   │   ├── ui_state.*      # AppState/RenderState、状态锁、引擎缓存、配置加载
 │   │   ├── ui_flow.*       # runFlow/doWork/剪贴板/Toast 弹窗/刷新线程
 │   │   ├── ui_widgets.*    # 卡片/ⓘ 提示浮层/输入框/复选框等通用构件
-│   │   ├── ui_recognize_page.*  # 识别页（结果卡片、警示横幅、分段渲染）
+│   │   ├── ui_recognize_page.*  # 识别页（结果卡片、警示横幅、分段渲染、复制按钮）
 │   │   ├── ui_settings_page.*   # 设置页（界面 / AI / 引擎路径 / 翻译参数）
 │   │   └── ui_external_page.*   # 外部入口页（CLI / HTTP / DLL 开关）
 │   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗
@@ -216,6 +220,7 @@ OCR_qf/
 │   ├── types.hpp        # 公共类型定义（OcrResult / 阅读顺序排序 / 分段渲染）
 │   ├── text_fix.cpp/.hpp   # OCR 文本后处理（l/1 混淆检测）
 │   ├── refine_select.hpp   # 二次识别候选选择与合并纯逻辑（低置信块筛选 / 更可信才替换）
+│   ├── block_dedup.hpp     # 分块后文本级重复框去重纯逻辑（文本归一化 / 几何近似 / 合并策略）
 │   └── cli_utils.cpp/.hpp   # 共享工具函数
 ├── engines/          # OCR + 翻译引擎实现
 │   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型，Python 子进程）
@@ -245,7 +250,8 @@ OCR_qf/
 ├── assets/           # 模型文件、字体
 ├── runtime/          # 内置 Python 运行时
 ├── tools/
-│   └── build_runtime.py  # 构建内置 Python 运行时
+│   ├── build_runtime.py     # 构建内置 Python 运行时
+│   └── make_lowcontrast_img.cpp  # 生成低对比度测试图（rec.enhance 端到端验证用）
 ├── docs/             # 文档
 │   ├── USAGE_GUIDE.md       # 主使用文档：四形态完整指南
 │   ├── ARCHITECTURE.md      # 架构文档：分层 / 模块 / 数据流 / 关键常量
@@ -276,6 +282,9 @@ OCR_qf/
 | `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 推荐；范围 64~4096，仅 onnx 引擎生效 |
 | `rec.refine` | onnx 低置信度二次识别开关（`1` = 开；默认 `0`），仅 onnx 引擎生效 |
 | `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别（范围 0.1~0.99，默认 `0.75`） |
+| `rec.enhance` | onnx 低置信块定向增强预处理开关（`1` = 开；默认 `0`）：二次识别的 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度场景准确率；需配合 `rec.refine=1`，仅 onnx 引擎生效 |
+| `rec.intra_threads` | ORT 推理线程数（`0` = 自动/物理核数）；物理核多时设 `4~8` 可避免超线程争抢（实测 32 核机器 8 倍提速）；范围 1~256，需重启引擎 |
+| `rec.graph_opt` | ORT 图优化等级（`0` = 默认 ORT_ALL；`1` = 扩展 ORT_EXTENDED）；需重启引擎 |
 | `paths.tiny_worker` | Tiny 引擎 Python 工作进程路径 |
 | `paths.paddle_exe` | PaddleOCR 可执行文件路径 |
 | `paths.onnx_model_dir` | Onnx 引擎模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |

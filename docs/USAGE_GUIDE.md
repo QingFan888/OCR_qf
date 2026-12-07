@@ -30,7 +30,7 @@ OCR_qf 是一个基于 C++17 的 OCR + 翻译工具，核心思想是 **"一套�
 
 | 层 | 内容 | 说明 |
 |---|---|---|
-| **数据/配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value） |
+| **数据/配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value）；`validateConfig()` 集中钳制全部数值范围（load/save 两侧共用，config.ini 永远合法） |
 | **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥） |
 | **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
 | **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`（`start`/`recognize`/`stop`/`name`） |
@@ -101,20 +101,21 @@ OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
 | 区域 | 内容 |
 |---|---|
 | **识别配置卡** | 引擎分段选择器（`tiny` / `paddle` / `ai` / `onnx`）、翻译后端选择器（`mymemory`/`onlineapi`/`localhttp`/`llamacpp`）、源/目标语言输入 |
-| **执行卡** | 三个输入源按钮：截图 / 剪贴板图 / 剪贴板文字 |
-| **结果卡** | 识别文本（按阅读顺序排序 + 段落聚合拼接）+ 译文、复制按钮（复制OCR内容 / 复制翻译）、识别块（bbox + 置信度）、性能指标（引擎启动 / OCR / 翻译 / 总耗时）、自动复制开关、识别成功提示弹窗（toast，字号可调）；**低置信度/疑似 l/1 混淆时顶部黄色警示横幅，原文仅对问题块按段渲染警示黄** |
-| **设置页** | Python 解释器 / tiny worker / 模型目录 / PaddleOCR exe / onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**、**低置信度二次识别开关与阈值**、翻译参数、字号、toast 时长与字号、AI 服务商与 API 配置 |
+| **执行卡** | 三个输入源按钮：截图 / 剪贴板图 / 剪贴板文字。截图框选覆盖窗的选区外按 `kDim = 150`（≈0.59 亮度）暗化，取景时仍能看清屏幕内容 |
+| **结果卡** | 顶部两按钮「复制OCR内容 / 复制翻译」（整段复制到剪贴板）；识别文本（按阅读顺序排序 + 段落聚合拼接）+ 译文；识别块（bbox + 置信度）、性能指标（引擎启动 / OCR / 翻译 / 总耗时）、自动复制开关、识别成功提示弹窗（toast，字号可调）；**低置信度/疑似 l/1 混淆时顶部黄色警示横幅，原文仅对问题块按段渲染警示黄** |
+| **设置页** | Python 解释器 / tiny worker / 模型目录 / PaddleOCR exe / onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**、**低置信度二次识别开关与阈值**、**低置信块增强预处理开关**、**推理线程数与扩展图优化**、翻译参数、字号、toast 时长与字号、AI 服务商与 API 配置；数值输入非法/越界自动钳制（与 CLI 读配置同一套规则，见 §5.1） |
 | **外部入口页** | 开关 CLI / HTTP / DLL 三种外部形态（自动检测产物是否就绪、HTTP 服务是否运行），修改 HTTP 端口 / 绑定地址 |
 
 ### 3.3 交互流程
 
-1. **选择输入源**：截图（框选覆盖窗 → 捕获，支持取消）、剪贴板图（`CF_BITMAP`/`CF_DIB`）、剪贴板文字（`CF_UNICODETEXT`）。
+1. **选择输入源**：截图（框选覆盖窗 → 捕获，支持取消；选区外按 `kDim = 150` 暗化，兼顾「突出选区」与「看清取景」）、剪贴板图（`CF_BITMAP`/`CF_DIB`）、剪贴板文字（`CF_UNICODETEXT`）。
 2. **引擎常驻复用**：`doWork` 中比较「引擎类型 + 模型路径 + Python 解释器」，一致则复用常驻引擎（`g_engine`），仅配置变化时重建。第二次起引擎启动 ≈ 0ms。
-3. **识别**：`g_engine->recognize(img)` 返回 `OcrResult`（`blocks` + `fullText()`）。blocks 先经 `sortInReadingOrder()` 按阅读顺序重排（行聚类 → 行内按 x → 行按 y），`fullText()` 再按段落聚合拼接（同行直拼、跨行换行）。onnx 引擎开启「低置信度二次识别」（`rec.refine`）时，置信度低于阈值的块会放大后重识别一次，更可信才替换（见 §5.1 配置表）。
+3. **识别**：`g_engine->recognize(img)` 返回 `OcrResult`（`blocks` + `fullText()`）。blocks 先经 `sortInReadingOrder()` 按阅读顺序重排（行聚类 → 行内按 x → 行按 y），`fullText()` 再按段落聚合拼接（同行直拼、跨行换行）。onnx 引擎开启「低置信度二次识别」（`rec.refine`）时，置信度低于阈值的块会放大后重识别一次，更可信才替换；开启「低置信块增强预处理」（`rec.enhance`）时，二次识别的 crop 先做灰度化 + CLAHE 增强（见 §5.1 配置表）。
 4. **翻译**（`enable_translate` 开启时）：`createTranslator(cfg)` 逐次 start/stop，得到译文。
 5. **自动复制**（`auto_copy` 开启）：翻译有效则复制译文，否则复制原文；`toast_duration_sec > 0` 且为 OCR 源时弹提示窗。
 6. **低置信度/ l/1 审核提示**：平均可信度 < 0.75（`kLowConfidenceThreshold`）或任一块疑似 l/1 混淆（`looksLikeOneForEll`）时，结果卡顶部显示黄色警示横幅；原文渲染走 `buildSegmented()` 分段，仅对问题块（单块 confidence < 0.75 或 l/1 嫌疑）着警示黄，其余段保持正常色。
-7. **状态栏**：`就绪 | 引擎:onnx | 后端:mymemory | 源:截图`，完成后追加耗时与复制状态。
+7. **结果文本复制**：整段复制走结果卡顶部「复制OCR内容 / 复制翻译」按钮（复制的是完整原文 / 译文）。
+8. **状态栏**：`就绪 | 引擎:onnx | 后端:mymemory | 源:截图`，完成后追加耗时与复制状态。
 
 ### 3.4 线程安全
 
@@ -134,7 +135,7 @@ OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
 
 | 好处 | 说明 |
 |---|---|
-| **交互友好** | 双击即用，图形界面，支持框选截图、剪贴板、自动复制、toast 提示 |
+| **交互友好** | 双击即用，图形界面，支持框选截图、剪贴板、自动复制、toast 提示；结果文本一键复制 |
 | **引擎常驻** | GUI 会话内复用引擎，第二次 OCR 启动 ≈ 0ms |
 | **统一入口** | 一个 exe 分发 GUI/CLI/HTTP，用户只需记住 `OCR_qf.exe` |
 | **配置可视化** | 侧边栏「外部入口」页可开关外部形态、改 HTTP 端口/地址 |
@@ -296,6 +297,9 @@ else:
 | `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；推荐 `512`；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效 |
 | `rec.refine` | onnx 低置信度二次识别开关（`1` = 开；默认 `0`），仅 onnx 引擎生效 |
 | `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别（范围 0.1~0.99，默认 `0.75`） |
+| `rec.enhance` | onnx 低置信块定向增强预处理开关（`1` = 开；默认 `0`）：二次识别的 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度场景准确率；需配合 `rec.refine=1`，仅 onnx 引擎生效 |
+| `rec.intra_threads` | ORT 推理线程数（`0` = 自动/物理核数）；物理核多时设 `4~8` 可避免超线程争抢（实测 32 核机器 8 倍提速）；范围 1~256，需重启引擎 |
+| `rec.graph_opt` | ORT 图优化等级（`0` = 默认 ORT_ALL；`1` = 扩展 ORT_EXTENDED）；需重启引擎 |
 | `paths.tiny_worker` / `paths.tiny_model_dir` | Tiny 引擎 Python 工作进程 / 模型目录 |
 | `paths.paddle_exe` / `paths.paddle_model_dir` | PaddleOCR 可执行文件 / 模型目录 |
 | `paths.onnx_model_dir` | Onnx 模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
@@ -712,7 +716,7 @@ OCR_qf/
 │   ├── launcher.cpp        # OCR_qf.exe：默认 GUI，--cli / --http 转发
 │   ├── main.cpp            # EUI-NEO GUI 入口：compose 骨架 + 侧边栏 + 单实例
 │   ├── ui/                 # GUI 页面与构件（ui_state / ui_flow / ui_widgets / 三个页面）
-│   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗
+│   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗（选区外暗化 kDim=150）
 │   ├── tray.cpp            # 自写 Win32 系统托盘（中文菜单、左键恢复）
 │   ├── diag_log.hpp        # 诊断日志
 │   └── capture_test.cpp 等   # 截图管线独立测试
@@ -722,7 +726,8 @@ OCR_qf/
 │   ├── translator.cpp/.hpp  # 翻译后端调度
 │   ├── types.hpp        # 公共类型定义（OcrResult / 阅读顺序排序 / 分段渲染）
 │   ├── text_fix.cpp/.hpp   # OCR 文本后处理（l/1 混淆检测）
-│   ├── refine_select.hpp   # 二次识别候选选择与合并纯逻辑（低置信块筛选 / 更可信才替换）
+│   ├── refine_select.hpp   # 二次识别候选选择与合并纯逻辑（低置信块筛选 / 更可信才替换 / 增强预处理开关透传）
+│   ├── block_dedup.hpp     # 分块后文本级重复框去重纯逻辑（空白归一化 / 几何近似判定 / 高置信保留）
 │   └── cli_utils.cpp/.hpp   # 共享工具函数（resolvePath / fileExists）
 ├── engines/          # OCR + 翻译引擎实现
 │   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型，Python 子进程）
@@ -740,7 +745,7 @@ OCR_qf/
 ├── bench/            # 分段性能基准
 │   └── bench_main.cpp   # ocr_qf_bench：start/recognize/stop 三段计时
 ├── config/           # 配置解析
-│   └── app_config.cpp/.hpp
+│   └── app_config.cpp/.hpp  # AppConfig 读写 + validateConfig 集中钳制
 ├── cli/              # CLI 命令行工具
 │   └── main.cpp
 ├── http/             # HTTP API 服务
@@ -752,7 +757,8 @@ OCR_qf/
 ├── assets/           # 模型文件、字体
 ├── runtime/          # 内置 Python 运行时
 ├── tools/
-│   └── build_runtime.py  # 构建内置 Python 运行时
+│   ├── build_runtime.py   # 构建内置 Python 运行时
+│   └── make_lowcontrast_img.cpp  # 低对比度测试图生成（rec.enhance 端到端验证用）
 ├── docs/             # 文档
 │   ├── USAGE_GUIDE.md    # 本文：四种形态完整使用指南（主使用文档）
 │   ├── ARCHITECTURE.md   # 架构文档：分层 / 模块 / 数据流 / 关键常量

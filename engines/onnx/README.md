@@ -118,6 +118,8 @@ det.tile_size > 0 且（宽 > 1200px 或 高 > 1200px）时启用
   → 每块 detectOneTile：原分辨率 det.onnx → DB 后处理 → 多边形坐标偏移映射回原图
   → det_tile::dedupByIou(all, 0.3)：跨块去重（贪心 NMS，重叠区同一框保留置信度高者）
   → 合并后的多边形进入后续 crop/rec（与整图路径一致）
+  → rec 后文本级去重（dedupByText）：合并「文本相同 + 几何近似」的重复框
+    （分块边界切开同一行时 NMS 漏网的重复），保留高置信/长文本者
 ```
 
 | 超参 | 值 | 说明 |
@@ -127,6 +129,7 @@ det.tile_size > 0 且（宽 > 1200px 或 高 > 1200px）时启用
 | `kTileMax` | 4096 | 分块最大边长 |
 | `kTileMinDim` | 1200 | 触发门槛：图宽或高 > 1200px 才分块 |
 | `kTileDedupIou` | 0.3 | 跨块去重 IoU 阈值 |
+| `kBlockDedupCenterFactor` | 0.8 | 文本级去重几何近似阈值：中心距离 < max(w,h)×0.8 视为同一文字 |
 
 **与阅读顺序排序的配合**：分块切开的两半块水平重叠 IoU 仅 0.14~0.24，去重阈值 0.3 无法合并；`sortInReadingOrder()` 的行重建阶段用"中线接近 + 水平有交集"判定把两半块**合并回整行**（西文补空格、中文直拼、去前导空格防双空格），保证文本不丢、不重复、不双空格。
 
@@ -140,6 +143,8 @@ det.tile_size > 0 且（宽 > 1200px 或 高 > 1200px）时启用
 rec.refine = 1 时启用
   → selectRefineBlocks：置信度 < rec.refine_threshold 且 crop 边长 ≥ 20px 的块入选
   → 每块以块外接矩形为中心放大 2 倍重新 crop（透视矫正）
+  → rec.enhance = 1 时：对 crop 做灰度化（BGR2GRAY）→ CLAHE（clipLimit=2.0，8×8 tile）
+      → GRAY2BGR 回 3 通道（enhanceCrop，模型输入形状不变）
   → 全部低置信块合并为一次 rec 批处理（避免逐块调用开销）
   → applyRefineBlocks：仅当二次结果置信度更高才替换文本（几何保留首次值）
 ```
@@ -148,10 +153,12 @@ rec.refine = 1 时启用
 |---|---|---|
 | `rec.refine`（配置） | `0`（默认关闭） | 低置信度二次识别总开关；仅 onnx 引擎生效 |
 | `rec.refine_threshold`（配置） | `0.75` | 触发阈值；范围 0.1~0.99，超范围自动钳制 |
+| `rec.enhance`（配置） | `0`（默认关闭） | 低置信块定向增强预处理开关；需配合 `rec.refine=1`；提升模糊/低对比度/光照不均场景准确率 |
 | `kRefineMinCropSide` | 20 | 块外接矩形任一边 < 20px 不放大（放大只会引入插值噪声） |
 | 放大倍数 | 2.0 | 低置信块 crop 中心扩展 2 倍后重新识别 |
+| CLAHE 参数 | clipLimit=2.0，tile 8×8 | `enhanceCrop()`：BGR→灰度→CLAHE→GRAY2BGR（模型输入形状不变） |
 
-**开销控制**：高置信块直通（不重识别）；全部低置信块合并为一次 rec 批处理；每块最多二次识别 1 次（总识别调用 ≤2 次）；二次结果不更可信则保留原结果；二次识别失败静默降级（主结果仍可用）。
+**开销控制**：高置信块直通（不重识别）；全部低置信块合并为一次 rec 批处理；每块最多二次识别 1 次（总识别调用 ≤2 次）；二次结果不更可信则保留原结果；二次识别失败静默降级（主结果仍可用）；增强预处理仅作用于已入选的低置信块，不引入额外模型调用。
 
 > 纯逻辑部分（候选选择与合并）在 `core/refine_select.hpp`，有独立单元测试 `refine_select_test`；放大重识别在 `ort_engine.cpp` 的 `refineBlocks()`。
 
@@ -169,6 +176,11 @@ rec.refine = 1 时启用
 | `det.tile_size` | 分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 推荐；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效（见 §3.4） | `0` |
 | `rec.refine` | 低置信度二次识别开关：`1` = 开；仅 onnx 引擎生效（见 §3.5） | `0` |
 | `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别；范围 0.1~0.99，超范围自动钳制 | `0.75` |
+| `rec.enhance` | 低置信块定向增强预处理开关：`1` = 开（crop 先灰度化 + CLAHE 再进 rec，提升模糊/低对比度场景准确率）；需配合 `rec.refine=1`，仅 onnx 引擎生效（见 §3.5） | `0` |
+| `rec.intra_threads` | ORT 推理线程数：`0` = 自动（ORT 默认=物理核数）；物理核多时设 `4~8` 避免超线程争抢；范围 1~256；**改后需重启引擎**（会话选项只在 CreateSession 时生效） | `0` |
+| `rec.graph_opt` | ORT 图优化等级：`0` = ORT_ALL（默认，基础算子融合/常量折叠）；`1` = ORT_EXTENDED（图分割等高级优化，首次编译开销略增）；**改后需重启引擎** | `0` |
+
+> 数值配置（`det.tile_size` / `rec.refine_threshold` / `rec.intra_threads` / `rec.graph_opt`）的越界钳制由 `config/app_config.*` 的 `validateConfig()` 集中处理（load/save 两侧共用），单元测试 `validate_config_test`（51 断言）；本引擎只消费合法值。
 
 > `onnx_model_dir` 与 tiny 引擎的 `paths.tiny_model_dir` 指向同一目录，但 tiny 走 Python 子进程，onnx 直接在进程内加载 `det/rec.onnx`。
 
@@ -193,6 +205,8 @@ rec.refine = 1 时启用
 - **冷启动差距**：onnx 冷启动（~308ms）比 tiny/paddle（~5800–6158ms）快约 **20 倍**，差距主要在 start/stop 的进程管理（fork Python/exe + 模型加载）开销。
 - **OCR 识别本身**：三家速度相近（~150–250ms），识别本身不是瓶颈。
 - **常驻场景**：onnx 在 HTTP/DLL 常驻下复用引擎，单次识别 ~0.1–0.25s，无重复启动。
+- **CPU EP 线程数调优**：ORT 默认 intra-op 线程数 = 物理核数。物理核多（如 32 核）时超线程/频率争抢反而拖慢——实测 800×640 图，默认（32 线程）ocr ~381ms，设 `rec.intra_threads=4` 降至 ~56ms、`=8` 降至 ~49ms（**约 8 倍提速**）。推荐物理核 ≥16 的机器显式设 4~8。
+- **图优化等级**：`rec.graph_opt=1`（ORT_EXTENDED）对 PP-OCRv6_tiny 实测**无收益**（ocr 465→582ms，反而变慢），保持默认 0 即可；该优化对图结构复杂的大模型才可能见效。
 
 > 具体数值来自 `ocr_qf_bench.exe` 实测（`--runs 3` 取平均/最快）；不同硬件/图片尺寸会有差异。
 
@@ -234,3 +248,6 @@ ninja OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_bench
 | 分块端到端（1400×900 图，`det.tile_size=512`） | 5 行正确合并、单空格、阅读顺序正确 | ✅ |
 | `refine_select_test` 单元测试 | 候选选择 / 阈值边界 / 尺寸筛选 / 更可信才替换全部 PASS | ✅ |
 | 二次识别端到端（低置信图，`rec.refine=1`） | 低置信块触发放大重识别，二次结果更差时保留原结果，高置信块直通零开销 | ✅ |
+| `block_dedup_test` 单元测试 | 空白归一化 / 几何近似判定 / 合并策略（高置信/长文本保留）全部 PASS | ✅ |
+| 增强预处理端到端（低对比度图，`rec.enhance=1`） | `oCR_qf enhance test line` 误识块由「不替换」变为「更可信替换」，`[enhance=on]` 日志标记正常 | ✅ |
+| `validate_config_test` 单元测试 | 数值配置钳制（越界收敛 / 非法回落 / 落盘兜底）51 断言全部 PASS | ✅ |

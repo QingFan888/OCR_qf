@@ -4,7 +4,7 @@
 
 ## [v1.0.3] - 2026-12-07
 
-排版纠错与识别准确率优化：阅读顺序排序、段落聚合、低置信度/l1 混淆黄色高亮、onnx 大图分块检测、低置信度二次识别；GUI 按职责拆分（main.cpp 1900+ 行 → 7 个模块）。
+排版纠错与识别准确率优化：阅读顺序排序、段落聚合、低置信度/l1 混淆黄色高亮、onnx 大图分块检测、低置信度二次识别与定向增强预处理；GUI 按职责拆分（main.cpp 1900+ 行 → 7 个模块），并新增截图遮罩亮度下调。
 
 ### 新增
 
@@ -14,8 +14,13 @@
 - **l/1 混淆检测**（`core/text_fix.*`）：`looksLikeOneForEll()` 检测「字母间 1」（如 `fu1Text`）；独立数字、版本号、中文语境、首尾 1 均不触发。**只标记不自动替换**（无法确定原图是单个 l 还是被吞的 ll），交 UI 黄色高亮人工审核。
 - **onnx 大图分块检测（det tiling）**（`engines/onnx/det_tile.*` + `ort_engine.cpp`）：`det.tile_size > 0` 且图宽/高 > 1200px 时，按块滑窗（重叠 = 块/4）分别过 det，每块以原始分辨率推理（≤960px 跳过二次缩放），偏移映射回原图后 `dedupByIou`（IoU 0.3 贪心 NMS）跨块去重，绕开 det 960px 缩放上限导致的小字漏检。配置项 `det.tile_size`（0=关闭，推荐 512，范围 64~4096），GUI「设置 → 引擎」页新增「大图分块检测」开关与块大小输入框（非法输入不写入，超范围钳制）。
 - **onnx 低置信度二次识别（rec refine）**（`core/refine_select.hpp` + `ort_engine.cpp`）：首次识别逐块得到行级置信度后，置信度低于阈值（`rec.refine_threshold`，默认 0.75）且 crop 边长 ≥ 20px 的块以块外接矩形为中心放大 2 倍重新 crop 识别；全部低置信块**合并为一次 rec 批处理**（避免逐块调用开销），仅当二次结果**更可信**才替换文本与置信度（几何保留首次值）；高置信块直通零开销，总识别调用 ≤2 次，二次失败静默保留首次结果。配置项 `rec.refine`（默认关）与 `rec.refine_threshold`（0.1~0.99 钳制），GUI「设置 → 引擎」页新增「低置信度二次识别」开关与阈值输入框。纯逻辑部分有独立单元测试 `refine_select_test`（15 断言）。
+- **低置信块定向增强预处理（rec.enhance）**（`ort_engine.cpp` `enhanceCrop()` + `refine_select.hpp` 透传）：二次识别开启后，低置信块放大重 crop 时可选先做「灰度化（BGR2GRAY）→ CLAHE（clipLimit=2.0，8×8 tile 分块直方图均衡）→ GRAY2BGR 回 3 通道」增强再进 rec，模型输入形状不变，提升模糊/低对比度/光照不均场景的识别准确率；高置信块不受影响（不走二次识别路径），增强不引入额外模型调用。配置项 `rec.enhance`（默认关），GUI「设置 → 引擎」页新增「低置信块增强预处理（onnx）」复选框。端到端验证：低对比度测试图（`tools/make_lowcontrast_img` 生成，灰字浅底+噪声）上，二次识别 `oCR_qf enhance test line` 误识块由「不替换」变为「更可信替换」。
+- **onnx 分块检测文本级去重**（`core/block_dedup.hpp` + `ort_engine.cpp`）：`dedupByIou` 只消解「框重叠」的重复检出；分块边界把同一行文字切开时，两块可能各自检出并 rec 出**不重叠但文本相近**的框（IoU=0，NMS 漏网）。新增 `dedupByText`（仅分块路径、refine 之后执行）按「文本相同（空白归一化）+ 几何近似（中心距离 < max(w,h)×0.8）」合并，保留置信度高/文本更长者；空文本不参与，返回下标按原顺序。纯逻辑部分有独立单元测试 `block_dedup_test`（28 断言）。
+- **ORT 会话选项调优**（`ort_engine.cpp` + `app_config.*`）：start() 中新增 `SetIntraOpNumThreads`（`rec.intra_threads`，0=自动/物理核数，1~256）、`SetSessionGraphOptimizationLevel`（`rec.graph_opt`，0=ORT_ALL 默认 / 1=ORT_EXTENDED）与 `EnableMemPattern`（内存模式优化，固定 H=48 的 rec 输入受益）。实测 32 核机器 800×640 图：默认 32 线程 ocr ~381ms，设 4 线程 ~56ms、8 线程 ~49ms（**约 8 倍提速**）；ORT_EXTENDED 对 tiny 模型无收益（保持 0）。GUI「设置 → 引擎」页新增「扩展图优化」开关与「推理线程数」输入框（0=自动）。会话选项只在 CreateSession 时生效，**改配置需重启引擎**。
 - **GUI 代码拆分**（`app/ui/`）：原 `app/main.cpp` 1900+ 行按职责拆为 7 个文件——`ui_state`（状态/锁/引擎缓存/配置）、`ui_flow`（runFlow/doWork/剪贴板/Toast/刷新线程）、`ui_names`（名称表）、`ui_widgets`（卡片/ⓘ 提示/输入框/复选框）、`ui_recognize_page`（识别页）、`ui_settings_page`（设置页）、`ui_external_page`（外部入口页）；`main.cpp` 仅保留入口 + compose 骨架 + 侧边栏（约 325 行）。页面渲染统一 `renderXxxPage(ui, rs, live, style, inW)` 接口，跨线程规则与拆分前一致。
-- **测试**：新增 `reading_order_test`（20 断言）、`text_fix_test`（12 断言）、`tile_dedup_test`（22 断言）、`refine_select_test`（15 断言）、`capture_cancel_test`（截图取消 2 场景）；全部 PASS。
+- **配置校验集中化（validateConfig）**（`config/app_config.*`）：新增 `validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、`ui.font_size`/`toast_*` 等），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次——GUI onChange 路径与 CLI/HTTP/DLL 读配置路径共用同一套钳制规则，config.ini 永远合法；设置页三处手动 onChange（块大小/阈值/线程数）改调统一 clamp 函数，消除重复的边界逻辑。纯逻辑部分有独立单元测试 `validate_config_test`（51 断言，含 loadConfig 越界回落与 saveConfig 落盘钳制）。
+- **截图遮罩变暗程度下调**（`app/screen_capture.cpp`）：暗化系数 `kDim` 由 100（≈0.39 亮度）提升至 150（≈0.59 亮度），选区外区域按 `kDim/255` 等比压暗三通道（不改色彩比例）。保留「选区明亮、选区外变暗」的对比语义，同时框选取景时能看清周围内容。
+- **测试**：新增 `reading_order_test`（20 断言）、`text_fix_test`（12 断言）、`tile_dedup_test`（22 断言）、`refine_select_test`（15 断言）、`block_dedup_test`（28 断言）、`validate_config_test`（51 断言）、`capture_cancel_test`（截图取消 2 场景）；全部 PASS。
 
 ### 修复
 
@@ -28,8 +33,9 @@
 
 - 新增 `docs/ARCHITECTURE.md`（分层架构 / GUI 模块 / 数据流 / 线程模型 / 关键常量）与 `docs/TESTING.md`（单元测试清单与运行方式）。
 - 更新 `README.md` / `docs/USAGE_GUIDE.md` / `QuickStart.md` / `engines/onnx/README.md`：配置表补 `det.tile_size` 与 `ui.tray_on_close`、目录结构同步 `app/ui/` 拆分、QuickStart 修正退出码表与 CLI/HTTP/DLL 示例、onnx README 补分块检测章节。
+- 结果区交互文档同步：`README.md`（功能特性 + 目录树 + 识别结果卡片说明）、`docs/ARCHITECTURE.md`（§6.3 GUI 阈值补 `kDim` 暗化系数）、`docs/USAGE_GUIDE.md`（§3.2 界面布局结果卡 / 执行卡、§3.3 交互流程）。
 - **文档结构精简**：删除与 `USAGE_GUIDE.md` 内容高度重复的 4 份分任务文档（`INTEGRATION_GUIDE.md` / `CLI_USAGE.md` / `HTTP_API_USAGE.md` / `DLL_USAGE.md`），`USAGE_GUIDE.md` 成为唯一权威使用文档（架构细节指向 `ARCHITECTURE.md`），全仓库引用链接同步更新。
-- `config.ini` 补 `det.tile_size`、`rec.refine`、`rec.refine_threshold` 注释键。
+- `config.ini` 补 `det.tile_size`、`rec.refine`、`rec.refine_threshold`、`rec.enhance`、`rec.intra_threads`、`rec.graph_opt` 注释键。
 
 ## [v1.0.2] - 2026-12-06
 

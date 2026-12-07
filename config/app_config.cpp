@@ -76,6 +76,46 @@ AppConfig defaultConfig() {
     return AppConfig{};
 }
 
+// ════════════════════ 配置校验（步骤 G：钳制/回落规则集中化）════════════════════
+// 设计原则：
+//   1. 数值型键的统一规则——非法/负值回落「关闭/默认」语义（0 / 默认值），
+//      正数钳制到文档声明范围；枚举/字符串/开关字段不校验（解析失败已回落）。
+//   2. loadConfig 与 saveConfig 双入口都跑一遍 validateConfig：
+//      手改 config.ini 的越界值在 loadConfig 末尾被钳制；代码（含 GUI onChange）
+//      写入的非法值在 saveConfig 入口被兜底，落盘文件永远合法。
+//   3. GUI 设置页 onChange 复用同一批 clamp 函数与 kClamp* 常量，
+//      「UI 钳制 / 文档声明 / loadConfig 回落」三处永远一致，改范围只改一处。
+
+int clampTileSize(int v) {
+    // 0 = 关闭（整图检测）保留语义；负值回落 0；正数钳 64~4096。
+    if (v <= 0) return 0;
+    return std::max(kClampTileMin, std::min(kClampTileMax, v));
+}
+
+double clampRefineThreshold(double v) {
+    // 二次识别阈值：钳 0.1~0.99（误设 0/1 会失去触发意义）。
+    return std::max(kClampRefineThrMin, std::min(kClampRefineThrMax, v));
+}
+
+int clampIntraThreads(int v) {
+    // 0 = 自动（不设置，ORT 默认=物理核数）；负值回落 0；正数钳 1~256。
+    if (v <= 0) return 0;
+    return std::max(kClampThreadsMin, std::min(kClampThreadsMax, v));
+}
+
+int clampGraphOpt(int v) {
+    // 图优化等级仅接受 0（ORT_ALL）/1（ORT_EXTENDED），其余回落 0。
+    return (v == 1) ? 1 : 0;
+}
+
+void validateConfig(AppConfig& cfg) {
+    // 数值字段（其余字段无合法域概念，不做处理）：
+    cfg.det_tile_size        = clampTileSize(cfg.det_tile_size);
+    cfg.rec_refine_threshold = clampRefineThreshold(cfg.rec_refine_threshold);
+    cfg.rec_intra_threads    = clampIntraThreads(cfg.rec_intra_threads);
+    cfg.rec_graph_opt        = clampGraphOpt(cfg.rec_graph_opt);
+}
+
 // 从 key=value 文本文件加载配置
 bool loadConfig(const std::string& path, AppConfig& cfg) {
     std::ifstream fin(path);
@@ -133,18 +173,29 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.onnx_runtime = val;
         } else if (key == "det.tile_size") {
             // 分块检测块大小（像素）。非法/负值回落为 0（关闭），保持旧行为。
-            try {
-                int v = std::stoi(val);
-                cfg.det_tile_size = (v > 0) ? v : 0;
-            } catch (...) { cfg.det_tile_size = 0; }
+            // 钳制规则集中于 clampTileSize（64~4096，0=关闭）。
+            try { cfg.det_tile_size = clampTileSize(std::stoi(val)); }
+            catch (...) { cfg.det_tile_size = 0; }
         } else if (key == "rec.refine") {
             cfg.rec_refine = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "rec.refine_threshold") {
-            // 二次识别置信度阈值。非法值回落默认 0.75；合法范围钳制 0.1~0.99。
-            try {
-                double v = std::stod(val);
-                cfg.rec_refine_threshold = std::max(0.1, std::min(0.99, v));
-            } catch (...) { cfg.rec_refine_threshold = 0.75; }
+            // 二次识别置信度阈值。非法值回落默认 0.75；合法范围钳制 0.1~0.99
+            //（规则集中于 clampRefineThreshold）。
+            try { cfg.rec_refine_threshold = clampRefineThreshold(std::stod(val)); }
+            catch (...) { cfg.rec_refine_threshold = 0.75; }
+        } else if (key == "rec.enhance") {
+            // 低置信块定向增强预处理开关（灰度化 + CLAHE）。
+            cfg.rec_enhance = (val == "1" || val == "true" || val == "True" || val == "yes");
+        } else if (key == "rec.intra_threads") {
+            // ORT intra-op 线程数。非法/负值回落 0（ORT 默认=物理核数）。
+            // 钳制规则集中于 clampIntraThreads（1~256，0=自动）。
+            try { cfg.rec_intra_threads = clampIntraThreads(std::stoi(val)); }
+            catch (...) { cfg.rec_intra_threads = 0; }
+        } else if (key == "rec.graph_opt") {
+            // 图优化等级：仅接受 0（ORT_ALL）/1（ORT_EXTENDED），其余回落 0
+            //（规则集中于 clampGraphOpt）。
+            try { cfg.rec_graph_opt = clampGraphOpt(std::stoi(val)); }
+            catch (...) { cfg.rec_graph_opt = 0; }
         } else if (key == "translate.mymemory_email") {
             cfg.mymemory_email = val;
         } else if (key == "translate.online_api_url") {
@@ -177,51 +228,63 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.external_http_bind = val;
         }
     }
+    // 步骤 G：整体校验兜底——无论哪个键、以何种路径进入 cfg，
+    // 数值字段最终都收敛到合法域（手改 config.ini 的越界值在此被钳制）。
+    validateConfig(cfg);
     return true;
 }
 
-// 将配置写入 key=value 文本文件（全部 37 个 key）
+// 将配置写入 key=value 文本文件（全部 40 个 key）
 bool saveConfig(const std::string& path, const AppConfig& cfg) {
     std::ofstream fout(path);
     if (!fout) return false;
 
-    fout << "engine=" << engineToStr(cfg.engine) << "\n";
-    fout << "ai.provider=" << aiProviderToStr(cfg.ai_provider) << "\n";
-    fout << "translate.backend=" << translateBackendToStr(cfg.translate_backend) << "\n";
-    fout << "translate.enabled=" << (cfg.enable_translate ? "1" : "0") << "\n";
-    fout << "translate.source_lang=" << cfg.source_lang << "\n";
-    fout << "translate.target_lang=" << cfg.target_lang << "\n";
-    fout << "ui.auto_copy=" << (cfg.auto_copy ? "1" : "0") << "\n";
-    fout << "ui.font_size=" << cfg.font_size << "\n";
-    fout << "ui.tray_on_close=" << (cfg.tray_on_close ? "1" : "0") << "\n";
-    fout << "ui.toast_duration_sec=" << cfg.toast_duration_sec << "\n";
-    fout << "ui.toast_font_size_line1=" << cfg.toast_font_size_line1 << "\n";
-    fout << "ui.toast_font_size=" << cfg.toast_font_size << "\n";
-    fout << "paths.venv_python=" << cfg.venv_python << "\n";
-    fout << "paths.tiny_worker=" << cfg.tiny_worker << "\n";
-    fout << "paths.tiny_model_dir=" << cfg.tiny_model_dir << "\n";
-    fout << "paths.paddle_exe=" << cfg.paddle_exe << "\n";
-    fout << "paths.paddle_model_dir=" << cfg.paddle_model_dir << "\n";
-    fout << "paths.onnx_model_dir=" << cfg.onnx_model_dir << "\n";
-    fout << "paths.onnx_runtime=" << cfg.onnx_runtime << "\n";
-    fout << "det.tile_size=" << cfg.det_tile_size << "\n";
-    fout << "rec.refine=" << (cfg.rec_refine ? "1" : "0") << "\n";
-    fout << "rec.refine_threshold=" << cfg.rec_refine_threshold << "\n";
-    fout << "translate.mymemory_email=" << cfg.mymemory_email << "\n";
-    fout << "translate.online_api_url=" << cfg.online_api_url << "\n";
-    fout << "translate.online_api_key=" << cfg.online_api_key << "\n";
-    fout << "translate.local_http_url=" << cfg.local_http_url << "\n";
-    fout << "translate.local_http_model=" << cfg.local_http_model << "\n";
-    fout << "translate.llamacpp_exe=" << cfg.llamacpp_exe << "\n";
-    fout << "translate.llamacpp_model=" << cfg.llamacpp_model << "\n";
-    fout << "ai.api_url=" << cfg.ai_api_url << "\n";
-    fout << "ai.api_key=" << cfg.ai_api_key << "\n";
-    fout << "ai.model=" << cfg.ai_model << "\n";
-    fout << "external.cli.enabled=" << (cfg.external_cli ? "1" : "0") << "\n";
-    fout << "external.http.enabled=" << (cfg.external_http ? "1" : "0") << "\n";
-    fout << "external.dll.enabled=" << (cfg.external_dll ? "1" : "0") << "\n";
-    fout << "external.http.port=" << cfg.external_http_port << "\n";
-    fout << "external.http.bind=" << cfg.external_http_bind << "\n";
+    // 步骤 G：落盘前兜底校验——代码（含 GUI onChange 路径）写入的非法值
+    // 在此被钳制，保证 config.ini 永远合法。cfg 为 const 引用，
+    // 用局部副本 safe 校验后写出（saveConfig 幂等：合法值不受影响）。
+    AppConfig safe = cfg;
+    validateConfig(safe);
+
+    fout << "engine=" << engineToStr(safe.engine) << "\n";
+    fout << "ai.provider=" << aiProviderToStr(safe.ai_provider) << "\n";
+    fout << "translate.backend=" << translateBackendToStr(safe.translate_backend) << "\n";
+    fout << "translate.enabled=" << (safe.enable_translate ? "1" : "0") << "\n";
+    fout << "translate.source_lang=" << safe.source_lang << "\n";
+    fout << "translate.target_lang=" << safe.target_lang << "\n";
+    fout << "ui.auto_copy=" << (safe.auto_copy ? "1" : "0") << "\n";
+    fout << "ui.font_size=" << safe.font_size << "\n";
+    fout << "ui.tray_on_close=" << (safe.tray_on_close ? "1" : "0") << "\n";
+    fout << "ui.toast_duration_sec=" << safe.toast_duration_sec << "\n";
+    fout << "ui.toast_font_size_line1=" << safe.toast_font_size_line1 << "\n";
+    fout << "ui.toast_font_size=" << safe.toast_font_size << "\n";
+    fout << "paths.venv_python=" << safe.venv_python << "\n";
+    fout << "paths.tiny_worker=" << safe.tiny_worker << "\n";
+    fout << "paths.tiny_model_dir=" << safe.tiny_model_dir << "\n";
+    fout << "paths.paddle_exe=" << safe.paddle_exe << "\n";
+    fout << "paths.paddle_model_dir=" << safe.paddle_model_dir << "\n";
+    fout << "paths.onnx_model_dir=" << safe.onnx_model_dir << "\n";
+    fout << "paths.onnx_runtime=" << safe.onnx_runtime << "\n";
+    fout << "det.tile_size=" << safe.det_tile_size << "\n";
+    fout << "rec.refine=" << (safe.rec_refine ? "1" : "0") << "\n";
+    fout << "rec.refine_threshold=" << safe.rec_refine_threshold << "\n";
+    fout << "rec.enhance=" << (safe.rec_enhance ? "1" : "0") << "\n";
+    fout << "rec.intra_threads=" << safe.rec_intra_threads << "\n";
+    fout << "rec.graph_opt=" << safe.rec_graph_opt << "\n";
+    fout << "translate.mymemory_email=" << safe.mymemory_email << "\n";
+    fout << "translate.online_api_url=" << safe.online_api_url << "\n";
+    fout << "translate.online_api_key=" << safe.online_api_key << "\n";
+    fout << "translate.local_http_url=" << safe.local_http_url << "\n";
+    fout << "translate.local_http_model=" << safe.local_http_model << "\n";
+    fout << "translate.llamacpp_exe=" << safe.llamacpp_exe << "\n";
+    fout << "translate.llamacpp_model=" << safe.llamacpp_model << "\n";
+    fout << "ai.api_url=" << safe.ai_api_url << "\n";
+    fout << "ai.api_key=" << safe.ai_api_key << "\n";
+    fout << "ai.model=" << safe.ai_model << "\n";
+    fout << "external.cli.enabled=" << (safe.external_cli ? "1" : "0") << "\n";
+    fout << "external.http.enabled=" << (safe.external_http ? "1" : "0") << "\n";
+    fout << "external.dll.enabled=" << (safe.external_dll ? "1" : "0") << "\n";
+    fout << "external.http.port=" << safe.external_http_port << "\n";
+    fout << "external.http.bind=" << safe.external_http_bind << "\n";
 
     return true;
 }

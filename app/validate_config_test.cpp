@@ -1,0 +1,213 @@
+// app/validate_config_test.cpp
+// 配置校验集中化（步骤 G）的单元测试：clampTileSize / clampRefineThreshold /
+// clampIntraThreads / clampGraphOpt / validateConfig / loadConfig / saveConfig
+// 全链路。不依赖 ONNX Runtime 与 OpenCV，可独立构建运行。
+//
+// 验证目标（与 config/app_config.cpp 的集中化规则一一对应）：
+//   1. 单字段钳制：边界值、越界收敛、0 的「关闭/自动」语义保留；
+//   2. validateConfig：整体校验把全部数值字段收敛到合法域，幂等；
+//   3. loadConfig：手改 config.ini 的越界值（负数/超范围/非法文本）
+//      落盘前即被钳制或回落默认——这是「GUI/CLI 共用」的核心保证；
+//   4. saveConfig：代码写入的非法值（含 GUI onChange 路径）落盘前被兜底钳制，
+//      重新 load 后与钳制后期望一致（round-trip 一致性）。
+//
+// 注意（本项目编码坑的教训）：期望值一律用显式 ASCII/数字构造，
+// 断言标签用英文，避免 MSVC 源文件编码（GBK/UTF-8）差异干扰。
+#include "config/app_config.hpp"
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <string>
+
+using namespace ocr_qf;
+
+static int g_fail = 0;
+static void check(bool cond, const char* name) {
+    std::printf("[%s] %s\n", cond ? "PASS" : "FAIL", name);
+    if (!cond) ++g_fail;
+}
+
+// 写一个临时 config.ini（UTF-8 无 BOM；本项目 loadConfig 用 std::ifstream 逐行解析）
+static void writeIni(const std::string& path, const std::string& content) {
+    std::ofstream fout(path, std::ios::binary);
+    fout << content;
+}
+
+int main() {
+    const std::string iniPath = "validate_config_test_tmp.ini";
+
+    // ── 用例 1：clampTileSize 边界与语义 ──
+    {
+        check(clampTileSize(0) == 0, "case1: 0 stays 0 (disabled)");
+        check(clampTileSize(-5) == 0, "case1b: negative -> 0 (disabled)");
+        check(clampTileSize(512) == 512, "case1c: in-range unchanged");
+        check(clampTileSize(1) == kClampTileMin, "case1d: 1 clamps up to 64");
+        check(clampTileSize(63) == kClampTileMin, "case1e: 63 clamps up to 64");
+        check(clampTileSize(64) == 64, "case1f: 64 is lower bound, unchanged");
+        check(clampTileSize(4096) == 4096, "case1g: 4096 is upper bound");
+        check(clampTileSize(4097) == kClampTileMax, "case1h: 4097 clamps down to 4096");
+        check(clampTileSize(99999) == kClampTileMax, "case1i: huge clamps to 4096");
+    }
+
+    // ── 用例 2：clampRefineThreshold 边界 ──
+    {
+        check(clampRefineThreshold(0.75) == 0.75, "case2: default unchanged");
+        check(clampRefineThreshold(0.0) == kClampRefineThrMin, "case2b: 0 clamps to 0.1");
+        check(clampRefineThreshold(-1.0) == kClampRefineThrMin, "case2c: negative clamps to 0.1");
+        check(clampRefineThreshold(0.1) == 0.1, "case2d: 0.1 is lower bound");
+        check(clampRefineThreshold(0.99) == 0.99, "case2e: 0.99 is upper bound");
+        check(clampRefineThreshold(1.0) == kClampRefineThrMax, "case2f: 1.0 clamps to 0.99");
+        check(clampRefineThreshold(5.0) == kClampRefineThrMax, "case2g: huge clamps to 0.99");
+    }
+
+    // ── 用例 3：clampIntraThreads 边界与语义 ──
+    {
+        check(clampIntraThreads(0) == 0, "case3: 0 stays 0 (auto)");
+        check(clampIntraThreads(-3) == 0, "case3b: negative -> 0 (auto)");
+        check(clampIntraThreads(8) == 8, "case3c: in-range unchanged");
+        check(clampIntraThreads(1) == kClampThreadsMin, "case3d: 1 is lower bound");
+        check(clampIntraThreads(256) == kClampThreadsMax, "case3e: 256 is upper bound");
+        check(clampIntraThreads(257) == kClampThreadsMax, "case3f: 257 clamps to 256");
+        check(clampIntraThreads(100000) == kClampThreadsMax, "case3g: huge clamps to 256");
+    }
+
+    // ── 用例 4：clampGraphOpt 仅 0/1 ──
+    {
+        check(clampGraphOpt(0) == 0, "case4: 0 stays 0");
+        check(clampGraphOpt(1) == 1, "case4b: 1 stays 1");
+        check(clampGraphOpt(2) == 0, "case4c: 2 -> 0");
+        check(clampGraphOpt(-1) == 0, "case4d: negative -> 0");
+        check(clampGraphOpt(99) == 0, "case4e: large -> 0");
+    }
+
+    // ── 用例 5：validateConfig 整体校验 + 幂等 ──
+    {
+        AppConfig c;
+        c.det_tile_size = 99999;            // 越上界 → 4096
+        c.rec_refine_threshold = 5.0;       // 越上界 → 0.99
+        c.rec_intra_threads = -7;           // 负值 → 0（自动）
+        c.rec_graph_opt = 3;                // 非法 → 0
+        validateConfig(c);
+        check(c.det_tile_size == kClampTileMax, "case5: tile clamped by validateConfig");
+        check(c.rec_refine_threshold == kClampRefineThrMax, "case5b: threshold clamped");
+        check(c.rec_intra_threads == 0, "case5c: threads fallback 0");
+        check(c.rec_graph_opt == 0, "case5d: graph_opt fallback 0");
+        // 幂等：再跑一遍结果不变
+        AppConfig c2 = c;
+        validateConfig(c2);
+        check(c2.det_tile_size == c.det_tile_size &&
+              c2.rec_refine_threshold == c.rec_refine_threshold &&
+              c2.rec_intra_threads == c.rec_intra_threads &&
+              c2.rec_graph_opt == c.rec_graph_opt,
+              "case5e: validateConfig idempotent");
+        // 合法值不受影响
+        AppConfig ok;
+        ok.det_tile_size = 512;
+        ok.rec_refine_threshold = 0.6;
+        ok.rec_intra_threads = 4;
+        ok.rec_graph_opt = 1;
+        validateConfig(ok);
+        check(ok.det_tile_size == 512 && ok.rec_refine_threshold == 0.6 &&
+              ok.rec_intra_threads == 4 && ok.rec_graph_opt == 1,
+              "case5f: valid values untouched");
+    }
+
+    // ── 用例 6：loadConfig 钳制手改的越界值（GUI/CLI 共用的核心保证）──
+    {
+        writeIni(iniPath,
+            "engine=Onnx\n"
+            "det.tile_size=99999\n"        // 越上界 → 4096
+            "rec.refine_threshold=2.5\n"   // 越上界 → 0.99
+            "rec.intra_threads=-4\n"       // 负值 → 0
+            "rec.graph_opt=7\n"            // 非法 → 0
+        );
+        AppConfig c;
+        bool ok = loadConfig(iniPath, c);
+        check(ok, "case6: loadConfig succeeds");
+        check(c.engine == EngineType::Onnx, "case6b: engine parsed");
+        check(c.det_tile_size == kClampTileMax, "case6c: tile clamped on load");
+        check(c.rec_refine_threshold == kClampRefineThrMax, "case6d: threshold clamped on load");
+        check(c.rec_intra_threads == 0, "case6e: threads fallback on load");
+        check(c.rec_graph_opt == 0, "case6f: graph_opt fallback on load");
+    }
+
+    // ── 用例 7：loadConfig 非法文本回落（stoi/stod 抛异常路径）──
+    // 实测 MSVC stoi 行为："1e99" 只解析前缀 "1" 返回 1（不抛）；
+    // "99999999999"（超 int 范围）与 "abc"（非法字符）才抛 out_of_range/
+    // invalid_argument → catch 回落。此处用真实越界值验证回落路径。
+    {
+        writeIni(iniPath,
+            "engine=Onnx\n"
+            "det.tile_size=abc\n"              // 非法 → 0（关闭）
+            "rec.refine_threshold=xyz\n"       // 非法 → 默认 0.75
+            "rec.intra_threads=99999999999\n"  // 超 int 范围 → stoi 抛异常 → 回落 0
+        );
+        AppConfig c;
+        bool ok = loadConfig(iniPath, c);
+        check(ok, "case7: loadConfig succeeds with bad text");
+        check(c.det_tile_size == 0, "case7b: bad tile text -> 0");
+        check(std::fabs(c.rec_refine_threshold - 0.75) < 1e-9, "case7c: bad threshold -> 0.75");
+        check(c.rec_intra_threads == 0, "case7d: out-of-range int -> 0 (auto)");
+    }
+
+    // ── 用例 8：loadConfig 合法值原样通过（不误伤）──
+    {
+        writeIni(iniPath,
+            "engine=Onnx\n"
+            "det.tile_size=512\n"
+            "rec.refine_threshold=0.6\n"
+            "rec.intra_threads=8\n"
+            "rec.graph_opt=1\n"
+        );
+        AppConfig c;
+        bool ok = loadConfig(iniPath, c);
+        check(ok && c.det_tile_size == 512 &&
+              std::fabs(c.rec_refine_threshold - 0.6) < 1e-9 &&
+              c.rec_intra_threads == 8 && c.rec_graph_opt == 1,
+              "case8: valid ini passes through unchanged");
+    }
+
+    // ── 用例 9：saveConfig 兜底钳制（代码写入非法值 → 落盘合法）──
+    {
+        AppConfig c;
+        c.det_tile_size = 99999;          // 代码越界写入
+        c.rec_refine_threshold = -2.0;    // 代码越界写入
+        c.rec_intra_threads = 5000;       // 代码越界写入
+        c.rec_graph_opt = 9;              // 代码非法写入
+        bool ok = saveConfig(iniPath, c);
+        check(ok, "case9: saveConfig succeeds");
+        // 重新加载：落盘值应已被钳制
+        AppConfig back;
+        bool ok2 = loadConfig(iniPath, back);
+        check(ok2 && back.det_tile_size == kClampTileMax,
+              "case9b: saved tile clamped on disk");
+        check(back.rec_refine_threshold == kClampRefineThrMin,
+              "case9c: saved threshold clamped on disk");
+        check(back.rec_intra_threads == kClampThreadsMax,
+              "case9d: saved threads clamped on disk");
+        check(back.rec_graph_opt == 0, "case9e: saved graph_opt fallback on disk");
+        // 原 cfg 不被修改（saveConfig 用局部副本，入参 const）
+        check(c.det_tile_size == 99999 && c.rec_intra_threads == 5000,
+              "case9f: input cfg untouched by saveConfig");
+    }
+
+    // ── 用例 10：round-trip 一致性（save → load 后值稳定）──
+    {
+        AppConfig c;
+        c.det_tile_size = 512;
+        c.rec_refine_threshold = 0.85;
+        c.rec_intra_threads = 6;
+        c.rec_graph_opt = 1;
+        saveConfig(iniPath, c);
+        AppConfig back;
+        loadConfig(iniPath, back);
+        check(back.det_tile_size == 512 &&
+              std::fabs(back.rec_refine_threshold - 0.85) < 1e-9 &&
+              back.rec_intra_threads == 6 && back.rec_graph_opt == 1,
+              "case10: round-trip stable for valid values");
+    }
+
+    std::remove(iniPath.c_str());
+    std::printf("\n=== %d failure(s) ===\n", g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

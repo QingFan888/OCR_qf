@@ -20,6 +20,7 @@
 #include "char_dict.hpp"
 #include "det_tile.hpp"
 #include "../../core/refine_select.hpp"
+#include "../../core/block_dedup.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -241,6 +242,12 @@ bool OnnxEngine::start(const AppConfig& cfg) {
     // 二次识别快照：recognize 每次再读一次，运行中改设置即时生效。
     refineEnabled_ = cfg.rec_refine;
     refineThreshold_ = cfg.rec_refine_threshold;
+    // 低置信块定向增强预处理开关（同 refine 策略，即时生效）。
+    recEnhance_ = cfg.rec_enhance;
+    // 会话选项快照：仅 CreateSession 时生效，运行中改配置需重启引擎。
+    // intraThreads_ 0 = 不设置（ORT 默认=物理核数）；graphOpt_ 0=ORT_ALL / 1=ORT_EXTENDED。
+    intraThreads_ = cfg.rec_intra_threads;
+    graphOpt_ = cfg.rec_graph_opt;
 
     OrtStatus* st = ort_->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "ocr_qf", &env_);
     if (st) { ort_->ReleaseStatus(st); return false; }
@@ -248,6 +255,30 @@ bool OnnxEngine::start(const AppConfig& cfg) {
     OrtSessionOptions* options = nullptr;
     st = ort_->CreateSessionOptions(&options);
     if (st) { ort_->ReleaseStatus(st); return false; }
+
+    // ── 会话选项（仅 onnx 引擎生效；改配置需重启引擎）──
+    // 1) intra-op 线程数：CPU EP 单次推理的算子内并行度。0 = 不设置（保持 ORT 默认）。
+    //    物理核多（如 16 核以上）时默认线程易因超线程/频率争抢变慢，可显式设 4~8。
+    if (intraThreads_ > 0) {
+        OrtStatus* stT = ort_->SetIntraOpNumThreads(options, intraThreads_);
+        // 设置失败不致命：回落 ORT 默认线程数，仅影响性能。
+        if (stT) ort_->ReleaseStatus(stT);
+    }
+    // 2) 图优化等级：默认 ORT_ENABLE_ALL（基础算子融合/常量折叠等）。
+    //    ORT_EXTENDED 启用图分割等高级优化（编译期开销略增、推理更快）；
+    //    其他值一律回落 ORT_ENABLE_ALL。
+    {
+        GraphOptimizationLevel lvl = (graphOpt_ == 1) ? ORT_ENABLE_EXTENDED
+                                                      : ORT_ENABLE_ALL;
+        OrtStatus* stO = ort_->SetSessionGraphOptimizationLevel(options, lvl);
+        if (stO) ort_->ReleaseStatus(stO);
+    }
+    // 3) 内存模式优化：输入 shape 相同时（rec 固定 H=48，宽度常为 32 倍数）
+    //    可复用内部内存分配，减少 Run 时的分配开销。det/rec 均为 Sequential 模式，可用。
+    {
+        OrtStatus* stM = ort_->EnableMemPattern(options);
+        if (stM) ort_->ReleaseStatus(stM);
+    }
 
     // GPU：仅当 CUDA provider 动态库（onnxruntime_providers_cuda.dll）存在时才注册 CUDA EP，
     // 否则 CreateSession 会因找不到该 dll 而失败（ORT 1.23 的 CUDA EP 走独立 provider dll）。
@@ -533,6 +564,25 @@ static void refineDiagLog(const std::string& msg) {
     fclose(f);
 }
 
+// ── 增强预处理（低置信块定向增强，步骤 F）──
+// 把 BGR crop 转为适合 rec 输入的灰度图，并做对比度增强：
+//   1. cvtColor COLOR_BGR2GRAY
+//   2. CLAHE（clipLimit=2.0，tileGrid 8×8）：自适应局部直方图均衡，
+//      提升局部对比度（光照不均/低对比度文字受益）。
+// 注意：rec.onnx 是 3 通道输入，灰度结果用 COLOR_GRAY2BGR 复制回 3 通道，
+// 后续 /255 -0.5 /0.5 归一化路径与彩色完全一致，模型无需改动。
+// 要求 OpenCV ≥ 4.x（本项目 opencv_world455 已含 cv::CLAHE）。
+static cv::Mat enhanceCrop(const cv::Mat& crop) {
+    cv::Mat gray;
+    cv::cvtColor(crop, gray, cv::COLOR_BGR2GRAY);
+    cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.0, cv::Size(8, 8));
+    cv::Mat eq;
+    clahe->apply(gray, eq);
+    cv::Mat out;
+    cv::cvtColor(eq, out, cv::COLOR_GRAY2BGR);
+    return out;
+}
+
 int OnnxEngine::refineBlocks(const cv::Mat& img,
                              const std::vector<std::vector<std::pair<int, int>>>& polys,
                              OcrResult& result) {
@@ -541,19 +591,22 @@ int OnnxEngine::refineBlocks(const cv::Mat& img,
     p.enabled = refineEnabled_;
     p.threshold = refineThreshold_;
     p.scale = 2.0;   // 放大倍数：固定 2 倍，兼顾精度与耗时（见 core/refine_select.hpp）
+    p.enhance = recEnhance_;   // 增强预处理开关（rec.enhance，运行中即时生效）
 
     std::vector<size_t> idx = selectRefineBlocks(result, p);
     if (idx.empty()) return 0;
     {
-        std::string m = "refine: candidates=" + std::to_string(idx.size());
+        std::string m = "refine: candidates=" + std::to_string(idx.size())
+                      + (p.enhance ? " [enhance=on]" : "");
         for (size_t i : idx) {
             m += " [" + std::to_string(i) + "] conf=" + std::to_string(result.blocks[i].confidence);
         }
         refineDiagLog(m);
     }
 
-    // ── 放大重 crop ──
+    // ── 放大重 crop（可选：先增强预处理）──
     // 以块外接矩形为中心按 p.scale 扩展（超出原图部分裁剪），重新透视 crop。
+    // 增强开启时对 crop 做「灰度化 + CLAHE」（enhanceCrop），再进 rec 准备。
     // 同步记录有效下标：构建失败的块不进 crops，也不进 validIdx，
     // 保证 crops 与 validIdx 一一对应（CTC 解码结果按此回填）。
     std::vector<cv::Mat> crops;
@@ -586,6 +639,11 @@ int OnnxEngine::refineBlocks(const cv::Mat& img,
         };
         cv::Mat c;
         if (!cropQuad(img, quad, c)) continue;
+        // ── 增强预处理（可选）──
+        // 灰度化 + CLAHE 提升局部对比度，帮助 rec 在模糊/低对比度场景
+        // 拉开笔画与背景的灰度差；灰度经 GRAY2BGR 保持 3 通道，
+        // 模型输入形状与归一化路径不变。
+        if (p.enhance) c = enhanceCrop(c);
         crops.push_back(c);
         validIdx.push_back(i);
     }
@@ -899,6 +957,20 @@ OcrResult OnnxEngine::recognize(const std::vector<unsigned char>& image_data) {
     // 关闭（默认）或无低置信块时零开销（selectRefineBlocks 返回空直接返回）。
     if (refineEnabled_) {
         refineBlocks(img, polys, result);
+    }
+    // ── 文本级重复框去重（仅分块路径）──
+    // dedupByIou 只消解「框重叠」的重复；分块边界把同一行文字切开时，
+    // 两块可能各自检出并 rec 出两个不重叠但文本相近的框（IoU=0，NMS 漏网），
+    // 这里按「文本相同 + 几何近似（中心点距离 < max(w,h)*0.8）」合并，
+    // 保留置信度更高/文本更完整者。整图路径不存在该问题，跳过。
+    if (doTile && result.blocks.size() > 1) {
+        auto keep = dedupByText(result.blocks);
+        if (keep.size() < result.blocks.size()) {
+            std::vector<OcrBlock> kept;
+            kept.reserve(keep.size());
+            for (size_t k : keep) kept.push_back(std::move(result.blocks[k]));
+            result.blocks.swap(kept);
+        }
     }
     // 检测框原始顺序（findContours）不代表阅读顺序，
     // 这里按 行聚类→行内 x→行按 y 重排，保证 fullText 输出可读。

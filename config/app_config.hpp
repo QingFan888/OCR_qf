@@ -46,6 +46,21 @@ struct AppConfig {
     bool rec_refine = false;
     // 置信度阈值（0.1~0.99，默认 0.75）。低于该值的块触发二次识别。
     double rec_refine_threshold = 0.75;
+    // 低置信块定向增强预处理（仅 onnx 引擎，需配合 rec.refine 使用）：
+    // 开启后，二次识别的低置信块 crop 先做「灰度化 + CLAHE 对比度增强」
+    // 再进 rec，提升模糊/低对比度/光照不均场景的识别准确率；
+    // 高置信块不受影响（不走二次识别路径）。默认关闭。
+    // GUI 设置页可开关（chk_rec_enhance）。
+    bool rec_enhance = false;
+    // ── ORT 会话选项（仅 onnx 引擎生效）──
+    // det/rec 单次推理的 intra-op 线程数。0 = 交给 ORT 默认（物理核数）。
+    // 物理核多时默认线程易因超线程/频率争抢变慢，可显式设 4~8；
+    // 设 0 保持旧行为。GUI 设置页可调（set_intra_threads）。
+    int rec_intra_threads = 0;
+    // 图优化等级：0=ORT_ALL（默认，含基础算子融合/常量折叠等）；
+    // 1=ORT_EXTENDED（启用图分割等高级优化，编译期开销略增、推理更快）。
+    // 非法值回落 0。GUI 设置页可调（chk_ort_extended）。
+    int rec_graph_opt = 0;
     std::string mymemory_email, online_api_url, online_api_key;
     std::string local_http_url, local_http_model;
     std::string llamacpp_exe, llamacpp_model;
@@ -66,5 +81,33 @@ struct AppConfig {
 AppConfig defaultConfig();
 bool loadConfig(const std::string& path, AppConfig& cfg);
 bool saveConfig(const std::string& path, const AppConfig& cfg);
+
+// ── 配置校验（步骤 G：钳制/回落规则集中化，单一事实来源）──
+// loadConfig 与 saveConfig 都会先对 cfg 执行一遍校验：
+//   · loadConfig 末尾 → 手改 config.ini 的越界值落盘前即被钳制；
+//   · saveConfig 入口 → 代码写入的非法值（含 GUI onChange 路径）落盘前被兜底。
+// 数值型键统一规则：非法/负值回落「关闭/默认」语义，正数钳制到文档声明范围。
+// 枚举/字符串/开关字段不做校验（解析失败已在 loadConfig 内回落）。
+// GUI 设置页的 onChange 复用同一批 clamp 函数（kClamp* 常量），
+// 保证「UI 钳制」「文档声明」「loadConfig 回落」三处永远一致。
+
+// 数值钳制常量（与 config.ini 注释、文档表格声明的范围一致）
+inline constexpr int    kClampTileMin   = 64;    // det.tile_size 下限（>0 时）
+inline constexpr int    kClampTileMax   = 4096;  // det.tile_size 上限
+inline constexpr double kClampRefineThrMin = 0.1; // rec.refine_threshold 下限
+inline constexpr double kClampRefineThrMax = 0.99; // rec.refine_threshold 上限
+inline constexpr int    kClampThreadsMin  = 1;   // rec.intra_threads 下限（>0 时）
+inline constexpr int    kClampThreadsMax  = 256; // rec.intra_threads 上限
+
+// 单个字段的钳制（供 GUI onChange 直接调用，与 loadConfig 共用实现）
+int    clampTileSize(int v);                       // 0=关闭；正数钳 64~4096
+double clampRefineThreshold(double v);            // 钳 0.1~0.99
+int    clampIntraThreads(int v);                  // 0=自动；正数钳 1~256
+int    clampGraphOpt(int v);                      // 仅 0/1，其余回落 0
+
+// 整体校验：把 cfg 的全部数值字段收敛到合法域（原地修改）。
+// GUI/CLI/HTTP/DLL 共用；loadConfig / saveConfig 内部已自动调用，
+// 仅在需要显式校验（如测试、外部注入配置）时直接调用。
+void validateConfig(AppConfig& cfg);
 
 } // namespace ocr_qf

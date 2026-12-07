@@ -197,7 +197,9 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     style, inW, tipZ);
 
                 // 块大小输入：int 语义，手动构造输入框（addInput 绑定的是 string&）。
-                // onChange 解析 + 钳制 64~4096 后写 live.cfg；非法输入不写入。
+                // onChange 解析后经 ocr_qf::clampTileSize 钳制（64~4096，0=关闭）
+                // 再写 live.cfg；非法输入不写入。钳制规则与 loadConfig/saveConfig
+                // 共用同一实现（步骤 G：validateConfig 集中化），改范围只改一处。
                 // ⓘ 浮层必须包在列容器内（相对列原点定位），与 addInput 带 tip 的写法一致。
                 ui.column("set_det_tile_size.wrap").width(inW).gap(8.0f)
                    .content([&] {
@@ -216,10 +218,9 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     tileIn.onChange([&live](const std::string& v) {
                         std::lock_guard<std::mutex> lock(g_stateMtx);
                         try {
-                            int parsed = std::stoi(v);
-                            // 钳制到引擎支持的 64~4096（0 保留为「关闭」语义）
-                            if (parsed == 0) live.cfg.det_tile_size = 0;
-                            else live.cfg.det_tile_size = std::max(64, std::min(4096, parsed));
+                            // 钳制规则集中于 clampTileSize（0=关闭；正数钳 64~4096），
+                            // 与 loadConfig/saveConfig 的 validateConfig 同一实现。
+                            live.cfg.det_tile_size = ocr_qf::clampTileSize(std::stoi(v));
                         } catch (...) {
                             // 非法输入：不改动配置
                         }
@@ -248,8 +249,26 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     "更可信才替换；仅 onnx 引擎生效，耗时略增。",
                     style, inW, tipZ);
 
+                // ── 低置信块定向增强预处理（rec.enhance，步骤 F）──
+                // 二次识别的低置信块 crop 先做「灰度化 + CLAHE 对比度增强」
+                // 再进 rec，提升模糊/低对比度/光照不均场景准确率。
+                // 仅在「低置信度二次识别」开启时才有意义（依赖其路径）。
+                widgets::addCheckboxWithTip(ui, "chk_rec_enhance", "低置信块增强预处理（onnx）",
+                    rs.cfg.rec_enhance,
+                    [&live](bool on) {
+                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                        live.cfg.rec_enhance = on;
+                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                        app::requestUpdate();
+                    },
+                    "开启后，二次识别的低置信块先做灰度化+CLAHE 对比度增强再识别，"
+                    "模糊/低对比度文字更准；需同时开启上方二次识别。耗时略增。",
+                    style, inW, tipZ);
+
                 // 阈值输入：float 语义，手动构造（addInput 绑定 string&）。
-                // onChange 解析 + 钳制 0.1~0.99 后写 live.cfg；非法输入不写入。
+                // onChange 解析后经 ocr_qf::clampRefineThreshold 钳制（0.1~0.99）
+                // 再写 live.cfg；非法输入不写入。钳制规则与 loadConfig/saveConfig
+                // 共用同一实现（步骤 G：validateConfig 集中化）。
                 // ⓘ 浮层包在列容器内（相对列原点定位），与 det_tile 写法一致。
                 ui.column("set_rec_threshold.wrap").width(inW).gap(8.0f)
                    .content([&] {
@@ -268,9 +287,11 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     thrIn.onChange([&live](const std::string& v) {
                         std::lock_guard<std::mutex> lock(g_stateMtx);
                         try {
-                            double parsed = std::stod(v);
-                            // 钳制到 0.1~0.99（越界自动收敛，避免误设 0/1 失去意义）
-                            live.cfg.rec_refine_threshold = std::max(0.1, std::min(0.99, parsed));
+                            // 钳制规则集中于 clampRefineThreshold（0.1~0.99，
+                            // 越界自动收敛，避免误设 0/1 失去意义），
+                            // 与 loadConfig/saveConfig 的 validateConfig 同一实现。
+                            live.cfg.rec_refine_threshold =
+                                ocr_qf::clampRefineThreshold(std::stod(v));
                         } catch (...) {
                             // 非法输入：不改动配置
                         }
@@ -281,6 +302,64 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     widgets::addInfo(ui, "set_rec_threshold",
                             "置信度低于该值的块触发二次识别（放大重识别）。"
                             "范围 0.1~0.99，默认 0.75；超范围自动钳制。改动后下次识别生效。",
+                            16.0f, 16.0f, style, inW, tipZ);
+                   })
+                   .build();
+
+                // ── ORT 会话选项（性能调优，仅 onnx 引擎生效）──
+                // 改配置需重启引擎（会话选项只在 CreateSession 时生效），
+                // 与 refine 的「即时生效」不同，保存后下次启动才应用。
+
+                // 1) 图优化等级复选框：开 = ORT_EXTENDED（高级图分割），关 = ORT_ALL
+                widgets::addCheckboxWithTip(ui, "chk_ort_extended", "扩展图优化（onnx）",
+                    rs.cfg.rec_graph_opt == 1,
+                    [&live](bool on) {
+                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                        live.cfg.rec_graph_opt = on ? 1 : 0;
+                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                        app::requestUpdate();
+                    },
+                    "开启后启用 ORT 图分割等高级优化，推理更快但首次编译开销略增；"
+                    "仅 onnx 引擎生效，需重启引擎。",
+                    style, inW, tipZ);
+
+                // 2) intra-op 线程数输入：int 语义，手动构造（与 det_tile 同款交互）
+                //    0 = 不设置（ORT 默认=物理核数）；onChange 经 ocr_qf::clampIntraThreads
+                //    钳制（1~256），非法输入不写入。钳制规则与 loadConfig/saveConfig
+                //    共用同一实现（步骤 G：validateConfig 集中化）。
+                ui.column("set_intra_threads.wrap").width(inW).gap(8.0f)
+                   .content([&] {
+                    ui.text("set_intra_threads.label")
+                       .text("推理线程数（0=自动）").fontSize(widgets::scaledFont(style.fs, 12.0f))
+                       .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
+                       .color(components::theme::withOpacity(th.text, 0.72f))
+                       .horizontalAlign(core::HorizontalAlign::Left).build();
+                    auto thrIn2 = components::input(ui, "set_intra_threads");
+                    {
+                        char thrBuf[16];
+                        std::snprintf(thrBuf, sizeof(thrBuf), "%d", rs.cfg.rec_intra_threads);
+                        thrIn2.size(inW, 34.0f).fontSize(widgets::scaledFont(style.fs, 13.0f))
+                              .value(thrBuf).placeholder("0").theme(th);
+                    }
+                    thrIn2.onChange([&live](const std::string& v) {
+                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                        try {
+                            // 钳制规则集中于 clampIntraThreads（0=自动；
+                            // 正数钳 1~256 防止超量线程争抢），
+                            // 与 loadConfig/saveConfig 的 validateConfig 同一实现。
+                            live.cfg.rec_intra_threads =
+                                ocr_qf::clampIntraThreads(std::stoi(v));
+                        } catch (...) {
+                            // 非法输入：不改动配置
+                        }
+                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                        app::requestUpdate();
+                    });
+                    thrIn2.build();
+                    widgets::addInfo(ui, "set_intra_threads",
+                            "ORT 单次推理的并行线程数。0 = 自动（物理核数）；"
+                            "物理核多时可设 4~8 避免超线程争抢。范围 1~256，"
+                            "需重启引擎生效（会话选项只在启动时应用）。",
                             16.0f, 16.0f, style, inW, tipZ);
                    })
                    .build();

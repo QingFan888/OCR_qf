@@ -60,6 +60,9 @@ struct AppState {
     // 与 originalText 的文本拼接完全一致（buildSegmented 是 fullText 的内部实现）。
     std::vector<ocr_qf::SegmentedText::Seg> segs;
     bool translationOk = false; // 本次运行翻译是否成功（用于「识别后自动复制」选择复制内容）
+    // 原文/译文区块折叠状态（UI 交互字段，worker 不写；清空结果时重置为展开）。
+    bool collapseOrig = false;   // 原文区块是否折叠
+    bool collapseTrans = false; // 译文区块是否折叠
 };
 
 // 低可信度阈值：OCR 块平均可信度低于此值时，判定结果可靠性不足，
@@ -110,6 +113,8 @@ struct RenderState {
     bool lOneSuspect = false;
     std::vector<ocr_qf::SegmentedText::Seg> segs;
     bool translationOk = false;
+    bool collapseOrig = false;   // 原文区块是否折叠（快照自 AppState）
+    bool collapseTrans = false; // 译文区块是否折叠（快照自 AppState）
 };
 
 // 锁内把 AppState 的易变字段一次性拷入 RenderState（供 compose 渲染用）。

@@ -217,6 +217,39 @@ target_include_directories(refine_select_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR
 target_compile_options(refine_select_test PRIVATE /utf-8)
 target_compile_definitions(refine_select_test PRIVATE NOMINMAX)
 
+# 分块检测后文本级重复框去重测试（纯逻辑，不依赖 ORT/OpenCV）：
+# 验证 normalizeBlockText 空白归一化、blocksGeomNear 几何近似判定、
+# dedupByText 合并策略（高置信/长文本保留、空文本不参与）。
+add_executable(block_dedup_test
+    app/block_dedup_test.cpp
+)
+target_include_directories(block_dedup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(block_dedup_test PRIVATE /utf-8)
+target_compile_definitions(block_dedup_test PRIVATE NOMINMAX)
+
+# 配置校验集中化测试（步骤 G，纯逻辑，不依赖 ORT/OpenCV）：
+# 验证 clampTileSize/clampRefineThreshold/clampIntraThreads/clampGraphOpt
+# 边界钳制、validateConfig 整体校验与幂等、loadConfig/saveConfig 全链路
+# （手改越界值钳制、非法文本回落、落盘兜底、round-trip 一致性）。
+add_executable(validate_config_test
+    app/validate_config_test.cpp
+    config/app_config.cpp
+)
+target_include_directories(validate_config_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(validate_config_test PRIVATE /utf-8)
+target_compile_definitions(validate_config_test PRIVATE NOMINMAX)
+
+# 低对比度测试图生成（步骤 F 验证辅助）：生成灰字浅底 + 噪声的低对比度文字图，
+# 用于对比 rec.enhance（灰度化 + CLAHE）开/关时低置信块二次识别的收益。
+# 依赖 OpenCV（与 onnx 引擎同一 opencv_world455）。
+add_executable(make_lowcontrast_img
+    tools/make_lowcontrast_img.cpp
+)
+target_include_directories(make_lowcontrast_img PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
+target_compile_options(make_lowcontrast_img PRIVATE /utf-8)
+target_compile_definitions(make_lowcontrast_img PRIVATE NOMINMAX)
+target_link_libraries(make_lowcontrast_img PRIVATE ${OCRQF_OPENCV_LIB})
+
 # 物理点击复现（SendInput，真实输入路径）：验证覆盖窗能否收到「真实物理点击」。
 add_executable(capture_phys_test
     app/screen_capture.cpp

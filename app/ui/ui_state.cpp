@@ -43,6 +43,8 @@ RenderState snapshotState(const AppState& st) {
     rs.lOneSuspect = st.lOneSuspect;
     rs.segs = st.segs;
     rs.translationOk = st.translationOk;
+    rs.collapseOrig = st.collapseOrig;
+    rs.collapseTrans = st.collapseTrans;
     return rs;
 }
 

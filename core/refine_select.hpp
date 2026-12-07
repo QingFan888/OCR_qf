@@ -15,11 +15,16 @@
 
 namespace ocr_qf {
 
-// 二次识别参数（与 rec.refine_* 配置一一对应）
+// 二次识别参数（与 rec.refine_* / rec.enhance 配置一一对应）
 struct RefineParams {
     bool enabled = false;      // 总开关（rec.refine）
     double threshold = 0.75;   // 置信度阈值（rec.refine_threshold）
     double scale = 2.0;        // 放大倍数
+    // 低置信块定向增强预处理（rec.enhance）：二次识别的 crop 先做
+    // 「灰度化 + CLAHE 对比度增强」再进 rec。
+    // 注意：筛选逻辑不受该开关影响（enhance 与否都选中同一批低置信块），
+    // 实际增强由引擎侧（ort_engine.cpp enhanceCrop）执行，本头文件仅透传。
+    bool enhance = false;
 };
 
 // 放大前 crop 的最小边长（px）。

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <windows.h>
+#include <cstdarg>
 #include <cstdio>
 #include <ctime>
 #include <string>
@@ -35,6 +36,16 @@ inline void log(const std::string& msg) {
             msg.c_str());
     fflush(f);
     fclose(f);
+}
+
+// printf 风格的追加日志（与 log() 同格式，便于在调用处直接写格式化串）。
+inline void logFormat(const char* fmt, ...) {
+    char buf[1024] = {};
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    log(std::string(buf));
 }
 
 } // namespace diag

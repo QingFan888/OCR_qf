@@ -15,9 +15,13 @@
 | `text_fix_test` | `app/text_fix_test.cpp` | 无（纯逻辑） | 12 断言 | `looksLikeOneForEll`（l/1 混淆检测：触发/不触发边界） |
 | `tile_dedup_test` | `app/tile_dedup_test.cpp` | 无（纯几何） | 22 断言 | `det_tile::planTiles` / `polyIoU` / `dedupByIou`（分块规划、多边形 IoU、跨块去重） |
 | `refine_select_test` | `app/refine_select_test.cpp` | 无（纯逻辑） | 15 断言 | `selectRefineBlocks` / `applyRefineBlocks`（二次识别候选选择、阈值/尺寸筛选、更可信才替换） |
+| `block_dedup_test` | `app/block_dedup_test.cpp` | 无（纯逻辑） | 28 断言 | `normalizeBlockText` / `blocksGeomNear` / `dedupByText`（分块后文本级重复框去重：空白归一化、几何近似判定、高置信/长文本保留、空文本不参与） |
+| `validate_config_test` | `app/validate_config_test.cpp` | 无（纯逻辑） | 51 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads`（配置钳制：越界收敛、非法文本回落、saveConfig 落盘前兜底校验） |
 | `capture_cancel_test` | `app/capture_cancel_test.cpp` | Win32（user32/gdi32） | 2 场景 | 截图覆盖窗取消逻辑（拖拽中 Esc / 松开后右键） |
 | `ocr_qf_dll_test` | `dll/test_dll.cpp` | DLL 运行时 | 23 用例 | DLL 全流程（init/OCR/翻译/错误码/热缓存/异常数据） |
 | `ocr_qf_bench` | `bench/bench_main.cpp` | 引擎运行时 | — | 分段性能基准（start/recognize/stop 三段计时） |
+
+> **验证工具**：`tools/make_lowcontrast_img.cpp`（构建目标 `make_lowcontrast_img`）生成低对比度测试图（灰字浅底 + 高斯模糊 + 噪声），供 `rec.enhance`（低置信块增强预处理）开/关端到端对比，非单元测试。
 
 > **编码约定**：所有测试目标的断言期望值用**显式 ASCII/数字字节**构造（`S()` 辅助），断言标签用英文，避免 MSVC 源文件编码（GBK/UTF-8）差异干扰。所有测试目标必须带 `/utf-8` 编译选项（见 `CMakeLists.txt`）。
 
@@ -59,6 +63,30 @@
 1. `selectRefineBlocks(res, params)`：开关关闭 → 空；低置信（`confidence < threshold`）且 crop 边长 ≥ 20px 的块入选，高置信块与过小 crop 跳过，阈值等于时不选（`>=` 跳过），返回下标升序；
 2. `applyRefineBlocks(res, idx, texts, confs)`：仅当二次结果置信度**更高**才替换文本与置信度（更差保留原值）；几何（x/y/w/h）始终保留首次值；结果数组缺失/下标越界不替换（防越界）。
 
+### 2.3c block_dedup_test（文本级重复框去重）
+
+验证 `core/block_dedup.hpp` 的三个纯逻辑函数：
+
+1. `normalizeBlockText(s)`：去首尾空白、连续空白合并为单空格（分块边界 rec 输出的尾随空格不影响"相同文本"判定）；
+2. `blocksGeomNear(a, b, 0.8)`：两框中心点距离 < max(w,h)×0.8 视为几何近似；临界值（= 阈值）不近似；空框（w/h ≤ 0）不参与比较；
+3. `dedupByText(blocks, 0.8)`：文本相同 + 几何近似才合并；保留策略为置信度高者 → 文本更长者 → 先出现者；空文本块不参与去重；返回下标按原顺序升序；输入为空返回空。
+
+### 2.3d 低置信块增强端到端（rec.enhance，非单元测试）
+
+`rec.enhance` 的增强逻辑（灰度化 + CLAHE）在 `ort_engine.cpp` 的 `enhanceCrop()`，无独立纯逻辑测试，走 CLI 端到端对比验证：
+
+1. 用 `make_lowcontrast_img.exe` 生成低对比度测试图（如 `lowcontrast_hard.png`，灰字浅底 + 噪声）；
+2. `rec.refine=1` + 阈值调高（如 0.99）强制触发全部低置信块二次识别；
+3. 对比 `rec.enhance=0/1` 的 CLI 输出与 `OCR_qf_diagnose.log`：开启后 `[enhance=on]` 标记出现，误识块由「不替换」变为「更可信替换」。
+
+### 2.3e validate_config_test（配置校验集中化）
+
+验证 `config/app_config.*` 的钳制逻辑（步骤 G）：
+
+1. `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads`：合法值原样通过；越界值收敛到边界（如 99999→4096、2.5→0.99、9999→256）；0 的语义值（关闭/自动）保留；
+2. `loadConfig` 越界回落：写入越界 config.ini 后读取，数值被钳制（tile=4096、thr=0.99、threads=0）；非法文本（`abc`/`xyz`）回落默认值；`1e99` 等超 int 范围值经 `stoi` 抛 `out_of_range` 回落 0；
+3. `saveConfig` 落盘兜底：传入越界 `AppConfig`，落盘文件中的值已被 `validateConfig` 钳制，保证 config.ini 永远合法。
+
 ### 2.4 capture_cancel_test（截图取消逻辑）
 
 用 `PostMessage` 注入合成事件验证 `app/screen_capture.cpp` 的两种取消场景：
@@ -98,7 +126,7 @@
 ```bash
 cd build
 MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
-ninja reading_order_test text_fix_test tile_dedup_test refine_select_test capture_cancel_test ocr_qf_dll_test
+ninja reading_order_test text_fix_test tile_dedup_test refine_select_test block_dedup_test validate_config_test capture_cancel_test ocr_qf_dll_test
 ```
 
 > **CMake 4.4 + Git Bash 注意**：`vs_link_exe --rc=rc` 在 Git Bash 下找不到 `rc.exe`（cmd 子进程 PATH 问题），`build/CMakeFiles/rules.ninja` 中的 rc 路径已改为完整路径；若重新 configure 需再改一次。详见工作日志。
@@ -111,6 +139,8 @@ cd build
 ./text_fix_test.exe        # 期望：全部 PASS，退出码 0
 ./tile_dedup_test.exe      # 期望：全部 PASS，退出码 0
 ./refine_select_test.exe   # 期望：ALL PASS，退出码 0
+./block_dedup_test.exe     # 期望：ALL PASS，退出码 0
+./validate_config_test.exe # 期望：ALL PASS，退出码 0
 ./capture_cancel_test.exe  # 期望：2 场景均 PASS，退出码 0
 ./ocr_qf_dll_test.exe      # 期望：23/23 PASS
 ```
@@ -122,7 +152,9 @@ cd build
 - 改动 `core/types.hpp`（排序/拼接/分段）→ 跑 `reading_order_test`；
 - 改动 `core/text_fix.*` → 跑 `text_fix_test`；
 - 改动 `engines/onnx/det_tile.*` 或分块逻辑 → 跑 `tile_dedup_test`；
-- 改动 `core/refine_select.hpp` 或 `ort_engine.cpp` 的 `refineBlocks` → 跑 `refine_select_test`；
+- 改动 `core/refine_select.hpp` 或 `ort_engine.cpp` 的 `refineBlocks` / `enhanceCrop` → 跑 `refine_select_test`；`rec.enhance` 增强路径另做端到端对比（见 §2.3d，用 `make_lowcontrast_img` 生成的低对比度图）；
+- 改动 `core/block_dedup.hpp` 或 `ort_engine.cpp` 的 `dedupByText` 接入 → 跑 `block_dedup_test`；
+- 改动 `config/app_config.*` 或设置页数值输入钳制 → 跑 `validate_config_test`；
 - 改动 `app/screen_capture.cpp` → 跑 `capture_cancel_test`；
 - 改动 `dll/` → 跑 `ocr_qf_dll_test`；
 - 改动 GUI 页面 → 手动冒烟（启动 `OCR_qf.exe`，截图识别 + 检查警示横幅/分段渲染）。
