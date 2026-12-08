@@ -62,7 +62,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 > **路径不污染原则**（见 `docs/decisions-engine-path.md`）：`cfg` 保留**原始相对值**；仅在真正需要绝对路径处（引擎可用性检测、`doWork` 启动引擎）用 `resolvedEnginePaths()` 临时解析。`saveConfig` 永远写相对值，config.ini 不被绝对路径污染，目录搬迁后仍可用。
 
-> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、字号/toast 等），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（51 断言）。
+> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、字号/toast 等），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（52 断言）。
 
 ---
 
@@ -74,16 +74,16 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 | 文件 | 职责 |
 |---|---|
-| `app/main.cpp` | 入口：`dslAppConfig`（托盘开关读取、单实例互斥体）、`compose` 骨架、侧边栏、三个 `renderXxxPage()` 分派 |
+| `app/main.cpp` | 入口：`dslAppConfig`（托盘开关读取、单实例互斥体 + `releaseInstanceMutex()`）、`compose` 骨架、侧边栏、三个 `renderXxxPage()` 分派、托盘重启请求消费 |
 | `app/launcher.cpp` | 统一入口 `OCR_qf.exe`：默认 GUI，`--cli` / `--http` 用 `CreateProcessW` 转发（透传 stdout/退出码） |
-| `app/tray.cpp` | 自写 Win32 系统托盘（`NIF_MESSAGE` 回调模式，中文菜单，左键恢复），shadow 掉 SDK 内置托盘 |
+| `app/tray.cpp` | 自写 Win32 系统托盘（`NIF_MESSAGE` 回调模式，中文菜单「显示/重启/退出」，左键恢复），shadow 掉 SDK 内置托盘；`g_restartRequested` atomic 标志 + `eui_tray_consume/peek_restart_requested()` C 桥接 |
 | `app/screen_capture.{hpp,cpp}` | 屏幕截图 + 框选覆盖窗（支持取消）；选区外暗化系数 `kDim = 150` |
 | `app/ui/ui_state.{hpp,cpp}` | `AppState` / `RenderState`、状态锁 `g_stateMtx`、引擎缓存 `g_engine`、配置加载、`engineAvailable` 检测、阈值常量 |
-| `app/ui/ui_flow.{hpp,cpp}` | `runFlow` / `doWork`（OCR 主流程）、剪贴板、Toast 弹窗、刷新线程 |
+| `app/ui/ui_flow.{hpp,cpp}` | `runFlow` / `doWork`（OCR 主流程）、`restartApp()`（保存配置/关引擎/释放互斥体/启新进程/退出旧进程）、剪贴板、Toast 弹窗、刷新线程 |
 | `app/ui/ui_names.hpp` | 引擎/后端/输入源名称表（`inline constexpr`） |
 | `app/ui/ui_widgets.{hpp,cpp}` | 通用构件：`addCard` / `addInfo`（ⓘ 提示浮层）/ `addInput` / `addCheckboxWithTip`、`Style`、`SetCtx` |
 | `app/ui/ui_recognize_page.{hpp,cpp}` | 识别页：结果卡片、警示横幅、分段渲染、复制/清空按钮、原文与译文折叠、性能磁贴 |
-| `app/ui/ui_settings_page.{hpp,cpp}` | 设置页：界面 / AI / 引擎路径（含分块检测）/ 翻译参数 |
+| `app/ui/ui_settings_page.{hpp,cpp}` | 设置页：界面 / AI / 引擎路径（含分块检测、二次识别、增强预处理、会话选项）/ 翻译参数 / 应用（重启） |
 | `app/ui/ui_external_page.{hpp,cpp}` | 外部入口页：CLI / HTTP / DLL 开关、HTTP 端口地址 |
 
 ### 3.2 页面渲染约定
@@ -96,10 +96,11 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 - **命中层必须是 stack 的第一个子元素**：`hitTest` 按 `orderedChildren` **逆序**遍历（`runtime_input.h:168`），而 `orderedChildren` 按 zIndex 升序 stable_sort，故逆序 = **后构建的先命中**。若把装饰性 rect 建在交互载体之前，它会抢走命中；一旦它 interactive 就成为 `capturedInteractionId()` 的捕获目标（`runtime_input.h:19`），后续 drag 事件全喂给它 → 交互失效。装饰 rect 不要挂任何回调。
 - **键盘回调需要显式 `focusable`**：`onKeyEvent` 只派发给 `focusedId_` 指向的元素（`runtime_input.h:446`），而 `onPress`/`onDrag`/`onRelease` **不会**自动设 `focusable`（`dsl.h:960-975`；只有 `onClick`/`onKeyEvent`/`onTextInput`/`onFocusChanged` 会）。需要键盘交互的元素必须显式 `.focusable()`，并用 `.tabStop(false)` 避免插入 Tab 顺序。
 
-### 3.3 单实例与托盘
+### 3.3 单实例、托盘与应用重启
 
 - **单实例**：`dslAppConfig()`（SDK 最早可控注入点）用命名互斥体 `Local\OCR_QF_SingleInstance` 检测；已有实例时按窗口标题前缀 `OCR QF` 找到并激活，新进程 `ExitProcess(0)`。
-- **托盘**：`ui.tray_on_close=1`（默认）时点「X」缩进托盘，托盘右键「退出」才退出；开关在**下次启动**生效（SDK 在窗口/托盘初始化前读取）。
+- **托盘**：`ui.tray_on_close=1`（默认）时点「X」缩进托盘，托盘右键「退出」才退出；开关在**下次启动**生效（SDK 在窗口/托盘初始化前读取）。右键菜单为「显示 / **重启** / 退出」。
+- **应用重启**（`restartApp()`，`app/ui/ui_flow.cpp`）：设置页「应用」卡按钮与托盘菜单「重启」共用同一入口。时序：保存配置（`saveConfig` 落盘）→ 关闭常驻引擎（`g_engine->stop()` + reset）→ `releaseInstanceMutex()`（`CloseHandle`，命名互斥体最后一个句柄关闭即销毁）→ `CreateProcess` 启动新进程（`--gui`）→ `app::shutdown()` 退出旧进程。**关键时序**：互斥体释放必须先于启动新进程，否则新进程会误判「已有实例」而激活旧窗口后自杀；释放后新进程走「新实例」分支正常启动，不执行窗口枚举。托盘侧：窗口过程置位 `g_restartRequested` → 刷新线程 `eui_tray_peek_restart_requested()` 驱动 `requestUpdate` → `compose`（UI 线程）`eui_tray_consume_restart_requested()` 消费并调 `restartApp()`——绕开 SDK 主循环只认 Show/Exit 的限制，保证重启在 UI 线程执行。
 
 ---
 
@@ -238,17 +239,19 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `ocr_qf_cli` | EXE（CONSOLE） | `core` + `engines` + `winhttp` | CLI |
 | `ocr_qf_http` | EXE（CONSOLE） | `core` + `engines` + `ws2_32` + `winhttp` | HTTP 服务 |
 | `ocr_qf_api` | SHARED | `core` + `engines` + `winhttp` | DLL |
-| `ocr_qf_dll_test` | EXE | DLL 验证宿主 | 23 用例 |
+| `ocr_qf_dll_test` | EXE | DLL 验证宿主 | 23 用例（部分需 `capture_phys_out.bmp`，见 [`TESTING.md`](TESTING.md) §2.5） |
 | `ocr_qf_bench` | EXE | `core` + `engines` | 分段性能基准 |
-| `reading_order_test` | EXE | `core/types.cpp` | 阅读顺序排序（17 用例） |
-| `text_fix_test` | EXE | `core/text_fix.cpp` | l/1 检测（11 用例） |
-| `tile_dedup_test` | EXE | `det_tile.cpp` | 分块规划/IoU/去重（21 用例） |
-| `refine_select_test` | EXE | `core/refine_select.hpp` | 二次识别候选选择/合并（15 用例） |
-| `block_dedup_test` | EXE | `core/block_dedup.hpp` | 文本级重复框去重（28 用例） |
-| `ctc_decode_test` | EXE | `core/ctc_decode.hpp` | CTC 解码（blank/重复合并/置信度均值，14 用例） |
-| `refine_crop_test` | EXE | `core/refine_crop.hpp` | refine 放大裁剪矩形几何（11 用例） |
-| `enhance_crop_test` | EXE | `engines/onnx/enhance_crop.hpp` | 低置信块增强预处理（7 用例，依赖 OpenCV） |
-| `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑 |
-| `capture_test` / `capture_phys_test` | EXE | 截图管线 | 独立测试 |
+| `reading_order_test` | EXE | `core/types.cpp` | 阅读顺序排序（19 断言） |
+| `text_fix_test` | EXE | `core/text_fix.cpp` | l/1 检测（11 断言） |
+| `tile_dedup_test` | EXE | `det_tile.cpp` | 分块规划/IoU/去重（22 断言） |
+| `refine_select_test` | EXE | `core/refine_select.hpp` | 二次识别候选选择/合并（16 断言） |
+| `block_dedup_test` | EXE | `core/block_dedup.hpp` | 文本级重复框去重（29 断言） |
+| `validate_config_test` | EXE | `config/app_config.cpp` | 配置钳制（52 断言） |
+| `ctc_decode_test` | EXE | `core/ctc_decode.hpp` | CTC 解码（blank/重复合并/置信度均值，15 断言） |
+| `refine_crop_test` | EXE | `core/refine_crop.hpp` | refine 放大裁剪矩形几何（12 断言） |
+| `enhance_crop_test` | EXE | `engines/onnx/enhance_crop.hpp` | 低置信块增强预处理（9 断言，依赖 OpenCV） |
+| `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑（2 场景） |
+| `capture_test` / `capture_phys_test` | EXE | `app/` | 截图管线独立测试 |
+| `make_lowcontrast_img` | EXE | `tools/make_lowcontrast_img.cpp` | 低对比度测试图生成（`rec.enhance` 端到端验证用） |
 
 > 所有目标均带 `/utf-8`（中文字面量编码）与 `NOMINMAX`（避免 `min/max` 宏冲突）。GUI 目标额外 `/MD`（对齐 EUI-NEO 静态库的 MD_DynamicRelease）。构建方式见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §8。

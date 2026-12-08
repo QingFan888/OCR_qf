@@ -21,6 +21,7 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 - **统一错误码**：CLI 退出码 / DLL 返回值 / HTTP `error_code` 三处一致（0/2/4/5/6/7）
 - **内置 Python 运行时**：CPU 版 PaddlePaddle 3.3.0，无需外部 GPU 环境
 - **零外部依赖**：HTTP 服务仅依赖 Winsock（`ws2_32`），CLI/DLL 仅依赖 WinHTTP（`winhttp`）
+- **应用重启**：设置页「应用」卡与系统托盘菜单（显示 / 重启 / 退出）均提供重启入口，安全保存配置后重启应用，让会话级设置（推理线程数 / 图优化等级 / 分块块大小）重新加载
 
 ## 安装方式
 
@@ -64,12 +65,13 @@ build/
 ├── ocr_qf_cli.exe       # CLI（由 OCR_qf.exe --cli 转发调用）
 ├── ocr_qf_http.exe      # HTTP 服务（由 OCR_qf.exe --http 转发调用）
 ├── ocr_qf_api.dll       # DLL（需 vcruntime140.dll + msvcp140.dll）
+├── ocr_qf_api.lib       # DLL 导入库（静态链接宿主用）
 ├── ocr_qf_dll_test.exe  # DLL 验证宿主
 ├── ocr_qf_bench.exe     # 分段性能基准（可选）
 ├── config.ini           # 配置文件（外部入口开关 / HTTP 端口地址等）
 ├── runtime/             # 内置 Python 运行时（tiny 引擎）
 ├── engines/             # OCR 引擎（tiny_worker / paddle / onnx）
-├── onnxruntime.dll      # Onnx 引擎动态库（onnxruntime.dll + opencv_world455.dll）
+├── onnxruntime.dll      # Onnx 引擎动态库（另需 opencv_world455.dll）
 └── assets/models/       # 模型文件、字体（含 PP-OCRv6_tiny 的 det/rec.onnx）
 ```
 
@@ -105,7 +107,9 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 
 侧边栏含「外部入口」设置页：可分别开启/关闭 CLI / HTTP / DLL 三种外部集成（自动检测产物是否就绪、HTTP 服务是否在运行），并可修改 HTTP 服务的监听端口与绑定地址（`external.http.port` / `external.http.bind`），避免端口冲突。开关与地址写入 `config.ini`。
 
-**识别结果卡片**：识别文本按阅读顺序排序、段落聚合拼接；存在低置信度块（< 0.75）或疑似 l/1 混淆块时，结果卡顶部显示黄色警示横幅，原文中仅对问题块按段渲染警示黄，其余保持正常色。结果卡顶部为「复制OCR内容 / 复制翻译 / 清空」三按钮（清空后原文、译文、识别块、分段、可信度与性能磁贴一并归零，状态栏提示「已清空识别结果」）。原文与译文各带独立的「折叠 / 展开」按钮，可单独收起某一区块。设置页「引擎」卡可开关「大图分块检测（onnx）」（`det.tile_size`，推荐 512）、「低置信度二次识别（onnx）」（`rec.refine`，阈值 `rec.refine_threshold`，默认 0.75）与「低置信块增强预处理（onnx）」（`rec.enhance`，默认关，需配合 `rec.refine=1`）。
+**应用重启**：设置页「应用」卡提供「重启」按钮，系统托盘右键菜单为「显示 / 重启 / 退出」。重启会安全地保存当前配置、关闭常驻 OCR 引擎、释放单实例互斥体后启动新进程并退出旧进程——用于让仅重启生效的会话级设置（`rec.intra_threads` 推理线程数、`rec.graph_opt` 图优化等级、`det.tile_size` 分块块大小）重新加载。
+
+**识别结果卡片**：识别文本按阅读顺序排序、段落聚合拼接；存在低置信度块（< 0.75）或疑似 l/1 混淆块时，结果卡顶部显示黄色警示横幅，原文中仅对问题块按段渲染警示黄，其余保持正常色。结果卡顶部为「复制OCR内容 / 复制翻译 / 清空」三按钮（清空后原文、译文、识别块、分段、可信度与性能磁贴一并归零，状态栏提示「已清空识别结果」）。原文与译文各带独立的「折叠 / 展开」按钮，可单独收起某一区块。设置页「引擎路径」卡可开关「大图分块检测（onnx）」（`det.tile_size`，推荐 512）、「低置信度二次识别（onnx）」（`rec.refine`，阈值 `rec.refine_threshold`，默认 0.75）、「低置信块增强预处理（onnx）」（`rec.enhance`，默认关，需配合 `rec.refine=1`）与「扩展图优化」（`rec.graph_opt`），并可设置「推理线程数」（`rec.intra_threads`，0=自动）。
 
 ### CLI 命令行工具
 
@@ -208,10 +212,10 @@ OCR_qf/
 │   │   ├── ui_flow.*       # runFlow/doWork/剪贴板/Toast 弹窗/刷新线程
 │   │   ├── ui_widgets.*    # 卡片/ⓘ 提示浮层/输入框/复选框等通用构件
 │   │   ├── ui_recognize_page.*  # 识别页（结果卡片、警示横幅、分段渲染、清空/折叠）
-│   │   ├── ui_settings_page.*   # 设置页（界面 / AI / 引擎路径 / 翻译参数）
+│   │   ├── ui_settings_page.*   # 设置页（界面 / AI / 引擎路径 / 翻译参数 / 应用重启）
 │   │   └── ui_external_page.*   # 外部入口页（CLI / HTTP / DLL 开关）
 │   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗
-│   ├── tray.cpp            # 自写 Win32 系统托盘（中文菜单、左键恢复）
+│   ├── tray.cpp            # 自写 Win32 系统托盘（中文菜单「显示/重启/退出」、左键恢复）
 │   ├── diag_log.hpp        # 诊断日志
 │   └── capture_test.cpp 等   # 截图管线独立测试
 ├── core/             # 核心逻辑（CLI/HTTP/DLL 共用）
@@ -258,7 +262,7 @@ OCR_qf/
 │   ├── ARCHITECTURE.md      # 架构文档：分层 / 模块 / 数据流 / 关键常量
 │   ├── TESTING.md           # 测试文档：单元测试清单与运行方式
 │   └── decisions-engine-path.md  # 决策记录：引擎路径存原始相对值
-├── config.ini        # 默认配置
+├── config.ini        # 默认配置（逐行注释）
 └── CMakeLists.txt    # 构建配置
 ```
 
@@ -306,4 +310,4 @@ OCR_qf/
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | **架构文档**：分层设计、GUI 模块拆分、数据流、线程模型、关键常量 |
 | [`docs/TESTING.md`](docs/TESTING.md) | **测试文档**：单元测试清单、构建与运行方式、覆盖范围 |
 | [`docs/decisions-engine-path.md`](docs/decisions-engine-path.md) | 决策记录：引擎路径存「原始相对值」，仅在真正使用时解析 |
-| [`engines/onnx/README.md`](engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、性能、验证） |
+| [`engines/onnx/README.md`](engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、二次识别、性能、验证） |

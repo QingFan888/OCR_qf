@@ -11,14 +11,17 @@
 
 | 测试目标 | 源文件 | 依赖 | 用例数 | 覆盖内容 |
 |---|---|---|---|---|
-| `reading_order_test` | `app/reading_order_test.cpp` | 无（纯逻辑） | 20 断言 | `OcrResult::sortInReadingOrder` / `fullText` / 段落聚合 / 跨块行合并 / 幂等性 |
-| `text_fix_test` | `app/text_fix_test.cpp` | 无（纯逻辑） | 12 断言 | `looksLikeOneForEll`（l/1 混淆检测：触发/不触发边界） |
+| `reading_order_test` | `app/reading_order_test.cpp` | 无（纯逻辑） | 19 断言 | `OcrResult::sortInReadingOrder` / `fullText` / 段落聚合 / 跨块行合并 / 幂等性 |
+| `text_fix_test` | `app/text_fix_test.cpp` | 无（纯逻辑） | 11 断言 | `looksLikeOneForEll`（l/1 混淆检测：触发/不触发边界） |
 | `tile_dedup_test` | `app/tile_dedup_test.cpp` | 无（纯几何） | 22 断言 | `det_tile::planTiles` / `polyIoU` / `dedupByIou`（分块规划、多边形 IoU、跨块去重） |
-| `refine_select_test` | `app/refine_select_test.cpp` | 无（纯逻辑） | 15 断言 | `selectRefineBlocks` / `applyRefineBlocks`（二次识别候选选择、阈值/尺寸筛选、更可信才替换） |
-| `block_dedup_test` | `app/block_dedup_test.cpp` | 无（纯逻辑） | 28 断言 | `normalizeBlockText` / `blocksGeomNear` / `dedupByText`（分块后文本级重复框去重：空白归一化、几何近似判定、高置信/长文本保留、空文本不参与） |
-| `validate_config_test` | `app/validate_config_test.cpp` | 无（纯逻辑） | 51 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads`（配置钳制：越界收敛、非法文本回落、saveConfig 落盘前兜底校验） |
+| `refine_select_test` | `app/refine_select_test.cpp` | 无（纯逻辑） | 16 断言 | `selectRefineBlocks` / `applyRefineBlocks`（二次识别候选选择、阈值/尺寸筛选、更可信才替换） |
+| `block_dedup_test` | `app/block_dedup_test.cpp` | 无（纯逻辑） | 29 断言 | `normalizeBlockText` / `blocksGeomNear` / `dedupByText`（分块后文本级重复框去重：空白归一化、几何近似判定、高置信/长文本保留、空文本不参与） |
+| `validate_config_test` | `app/validate_config_test.cpp` | 无（纯逻辑） | 52 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `clampGraphOpt`（配置钳制：越界收敛、非法文本回落、loadConfig 越界回落、saveConfig 落盘前兜底与 round-trip 一致性） |
+| `ctc_decode_test` | `app/ctc_decode_test.cpp` | 无（纯逻辑） | 15 断言 | `ctcDecodeProbs`（CTC 解码：空输入、全 blank、相邻重复合并、blank 断开、置信度均值、长序列） |
+| `refine_crop_test` | `app/refine_crop_test.cpp` | 无（纯几何） | 12 断言 | `refineCropRect`（二次识别放大裁剪矩形：中心扩展、越界裁剪、超小块跳过、scale=1 与原外接矩形一致） |
+| `enhance_crop_test` | `app/enhance_crop_test.cpp` | OpenCV | 9 断言 | `enhanceCrop`（低置信块定向增强：尺寸/通道保持、均匀图近似恒等、低对比度放大、确定性） |
 | `capture_cancel_test` | `app/capture_cancel_test.cpp` | Win32（user32/gdi32） | 2 场景 | 截图覆盖窗取消逻辑（拖拽中 Esc / 松开后右键） |
-| `ocr_qf_dll_test` | `dll/test_dll.cpp` | DLL 运行时 | 23 用例 | DLL 全流程（init/OCR/翻译/错误码/热缓存/异常数据） |
+| `ocr_qf_dll_test` | `dll/test_dll.cpp` | DLL 运行时 + 测试图 | 23 用例 | DLL 全流程（init/OCR/翻译/错误码/热缓存/异常数据）；真实 OCR 用例需 `capture_phys_out.bmp`（见 §2.5） |
 | `ocr_qf_bench` | `bench/bench_main.cpp` | 引擎运行时 | — | 分段性能基准（start/recognize/stop 三段计时） |
 
 > **验证工具**：`tools/make_lowcontrast_img.cpp`（构建目标 `make_lowcontrast_img`）生成低对比度测试图（灰字浅底 + 高斯模糊 + 噪声），供 `rec.enhance`（低置信块增强预处理）开/关端到端对比，非单元测试。
@@ -71,9 +74,9 @@
 2. `blocksGeomNear(a, b, 0.8)`：两框中心点距离 < max(w,h)×0.8 视为几何近似；临界值（= 阈值）不近似；空框（w/h ≤ 0）不参与比较；
 3. `dedupByText(blocks, 0.8)`：文本相同 + 几何近似才合并；保留策略为置信度高者 → 文本更长者 → 先出现者；空文本块不参与去重；返回下标按原顺序升序；输入为空返回空。
 
-### 2.3d 低置信块增强端到端（rec.enhance，非单元测试）
+### 2.3d 低置信块增强端到端（rec.enhance）
 
-`rec.enhance` 的增强逻辑（灰度化 + CLAHE）在 `ort_engine.cpp` 的 `enhanceCrop()`，无独立纯逻辑测试，走 CLI 端到端对比验证：
+`rec.enhance` 的增强逻辑已抽为 `engines/onnx/enhance_crop.hpp` 的 `enhanceCrop()`，有独立单元测试 `enhance_crop_test`（9 断言：尺寸/通道保持、均匀图近似恒等、低对比度放大、确定性）。另走 CLI 端到端对比验证真实识别效果：
 
 1. 用 `make_lowcontrast_img.exe` 生成低对比度测试图（如 `lowcontrast_hard.png`，灰字浅底 + 噪声）；
 2. `rec.refine=1` + 阈值调高（如 0.99）强制触发全部低置信块二次识别；
@@ -83,9 +86,10 @@
 
 验证 `config/app_config.*` 的钳制逻辑（步骤 G）：
 
-1. `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads`：合法值原样通过；越界值收敛到边界（如 99999→4096、2.5→0.99、9999→256）；0 的语义值（关闭/自动）保留；
-2. `loadConfig` 越界回落：写入越界 config.ini 后读取，数值被钳制（tile=4096、thr=0.99、threads=0）；非法文本（`abc`/`xyz`）回落默认值；`1e99` 等超 int 范围值经 `stoi` 抛 `out_of_range` 回落 0；
-3. `saveConfig` 落盘兜底：传入越界 `AppConfig`，落盘文件中的值已被 `validateConfig` 钳制，保证 config.ini 永远合法。
+1. `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `clampGraphOpt`：合法值原样通过；越界值收敛到边界（如 99999→4096、2.5→0.99、9999→256、2→0）；0 的语义值（关闭/自动）保留；
+2. `validateConfig`：整体校验把全部数值字段收敛到合法域，且幂等；
+3. `loadConfig` 越界回落：写入越界 config.ini 后读取，数值被钳制（tile=4096、thr=0.99、threads=0）；非法文本（`abc`/`xyz`）回落默认值；`1e99` 等超 int 范围值经 `stoi` 抛 `out_of_range` 回落 0；
+4. `saveConfig` 落盘兜底：传入越界 `AppConfig`，落盘文件中的值已被 `validateConfig` 钳制，重新 load 后与钳制后期望一致（round-trip 一致性），保证 config.ini 永远合法。
 
 ### 2.4 capture_cancel_test（截图取消逻辑）
 
@@ -107,6 +111,8 @@
 - `shutdown` 后调用返回 2，可重新 `init`；
 - Python ctypes 全流程正常。
 
+> **运行前置**：真实 OCR 用例依赖 build 目录下的 `capture_phys_out.bmp`（由 `capture_phys_test` 真实点击屏幕生成的截图）。该文件缺失时这组用例会以「无法读取图片文件」（退出码 7）失败——属环境缺失而非功能缺陷，重新运行 `capture_phys_test` 生成即可。
+
 ### 2.6 ocr_qf_bench（分段性能基准）
 
 `bench/bench_main.cpp` 直接调用引擎 `start / recognize / stop` 三段分别计时：
@@ -126,7 +132,7 @@
 ```bash
 cd build
 MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
-ninja reading_order_test text_fix_test tile_dedup_test refine_select_test block_dedup_test validate_config_test capture_cancel_test ocr_qf_dll_test
+ninja reading_order_test text_fix_test tile_dedup_test refine_select_test block_dedup_test validate_config_test ctc_decode_test refine_crop_test enhance_crop_test capture_cancel_test ocr_qf_dll_test
 ```
 
 > **CMake 4.4 + Git Bash 注意**：`vs_link_exe --rc=rc` 在 Git Bash 下找不到 `rc.exe`（cmd 子进程 PATH 问题），`build/CMakeFiles/rules.ninja` 中的 rc 路径已改为完整路径；若重新 configure 需再改一次。详见工作日志。
@@ -141,8 +147,11 @@ cd build
 ./refine_select_test.exe   # 期望：ALL PASS，退出码 0
 ./block_dedup_test.exe     # 期望：ALL PASS，退出码 0
 ./validate_config_test.exe # 期望：ALL PASS，退出码 0
+./ctc_decode_test.exe      # 期望：ALL PASS，退出码 0
+./refine_crop_test.exe     # 期望：ALL PASS，退出码 0
+./enhance_crop_test.exe    # 期望：ALL PASS，退出码 0
 ./capture_cancel_test.exe  # 期望：2 场景均 PASS，退出码 0
-./ocr_qf_dll_test.exe      # 期望：23/23 PASS
+./ocr_qf_dll_test.exe      # 期望：23/23 PASS（需 capture_phys_out.bmp，见 §2.5）
 ```
 
 **判定标准**：所有测试以退出码为准——全部断言通过返回 `0`，任一失败返回 `1`（`capture_cancel_test` 同）。可在 CI / 脚本中用 `if ($LASTEXITCODE -ne 0)` 或 shell `&&` 串联。
@@ -154,6 +163,9 @@ cd build
 - 改动 `engines/onnx/det_tile.*` 或分块逻辑 → 跑 `tile_dedup_test`；
 - 改动 `core/refine_select.hpp` 或 `ort_engine.cpp` 的 `refineBlocks` / `enhanceCrop` → 跑 `refine_select_test`；`rec.enhance` 增强路径另做端到端对比（见 §2.3d，用 `make_lowcontrast_img` 生成的低对比度图）；
 - 改动 `core/block_dedup.hpp` 或 `ort_engine.cpp` 的 `dedupByText` 接入 → 跑 `block_dedup_test`；
+- 改动 `core/ctc_decode.hpp` 或 `ort_engine.cpp` 的 `ctcDecode` 转发 → 跑 `ctc_decode_test`；
+- 改动 `core/refine_crop.hpp` 或 `ort_engine.cpp` 的 `refineBlocks` 裁剪循环 → 跑 `refine_crop_test`；
+- 改动 `engines/onnx/enhance_crop.hpp` → 跑 `enhance_crop_test`；
 - 改动 `config/app_config.*` 或设置页数值输入钳制 → 跑 `validate_config_test`；
 - 改动 `app/screen_capture.cpp` → 跑 `capture_cancel_test`；
 - 改动 `dll/` → 跑 `ocr_qf_dll_test`；
@@ -164,5 +176,5 @@ cd build
 ## 4. 已知限制
 
 - `capture_cancel_test` 依赖真实屏幕与合成事件注入，需在**有桌面会话**的环境下运行（无显示器会话中覆盖窗无法创建）。
-- `ocr_qf_dll_test` 与 `ocr_qf_bench` 需要引擎运行时（`runtime/python/` 或 onnx 模型），纯核心逻辑测试（前三者）无此依赖。
-- 金样例回归（固定截图 + 期望输出 JSON 的端到端比对）尚未实现，是后续改进方向（见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) 的建议章节）。
+- `ocr_qf_dll_test` 与 `ocr_qf_bench` 需要引擎运行时（`runtime/python/` 或 onnx 模型）；`ocr_qf_dll_test` 的真实 OCR 用例还需 `capture_phys_out.bmp` 测试图（见 §2.5）。纯核心逻辑测试（`reading_order_test` / `text_fix_test` / `tile_dedup_test` / `refine_select_test` / `block_dedup_test` / `validate_config_test` / `ctc_decode_test` / `refine_crop_test`）无此依赖，可在任意环境运行。
+- 金样例回归（固定截图 + 期望输出 JSON 的端到端比对）尚未实现，是后续改进方向。

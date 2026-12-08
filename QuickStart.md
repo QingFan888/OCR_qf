@@ -1,11 +1,10 @@
-# OCR_qf v1.0.2 — 快速上手
+# OCR_qf 快速上手
+
+> 本文是 5 分钟上手指南。完整说明见 [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md)（主使用文档）。
 
 OCR_qf 是一个基于 C++17 的 **OCR + 翻译** 工具，核心思想是 **"一套核心逻辑，四种部署形态"**：
 `OCR_qf.exe`（GUI）/ `ocr_qf_cli.exe`（命令行）/ `ocr_qf_http.exe`（HTTP 服务）/ `ocr_qf_api.dll`（动态库）。
 内置四种 OCR 引擎：`tiny` / `paddle` / `ai` / `onnx`。
-
-v1.0.2 起 GUI 新增：**关闭时最小化到系统托盘**（点「X」缩进托盘，右键「退出」才真正退出；`config.ini` 的 `ui.tray_on_close` 控制）与**单实例**（重复启动不会开出第二个窗口，只激活已有窗口）。
-v1.0.3 起新增：**识别排版纠错**（阅读顺序排序 + 段落聚合，`fullText` 输出）、**低置信度/l1 混淆按块黄色高亮**（结果卡警示横幅 + 分段着色）、**onnx 大图分块检测**（`det.tile_size`，推荐 512，设置页可开关）。
 
 ## 目录布局（扁平）
 
@@ -22,17 +21,18 @@ v1.0.3 起新增：**识别排版纠错**（阅读顺序排序 + 段落聚合，
 ├── onnxruntime.dll       # onnx 引擎动态库
 ├── onnxruntime_providers_shared.dll
 ├── opencv_world455.dll   # OpenCV 运行时（onnx 引擎 + GUI 依赖）
-├── opencv_world4100.dll  # OpenCV 运行时（备用）
+├── vcruntime140.dll      # MSVC 运行时（DLL 场景必需）
+├── msvcp140.dll
 ├── assets/models/PP-OCRv6_tiny/
 │   ├── det/det.onnx      # 检测模型
 │   └── rec/rec.onnx      # 识别模型
-└── config.ini
+└── assets/icon.png       # 窗口/托盘图标
 ```
 
 ## 第一步：GUI
 
 双击 `OCR_qf.exe` 启动图形界面（EUI-NEO）。截图 → 选引擎（tiny/paddle/ai/onnx）→ 识别 → 翻译 → 复制到剪贴板。
-在「设置」页可调整字体大小、引擎路径（含 onnx 模型目录 / onnxruntime.dll 路径）与大图分块检测开关。
+在「设置」页可调整字体大小、引擎路径（含 onnx 模型目录 / onnxruntime.dll 路径）、大图分块检测、低置信度二次识别与推理线程数；末尾「应用」卡提供**重启**按钮（保存配置并重启应用，让会话级设置生效）。系统托盘右键菜单为「显示 / 重启 / 退出」。
 
 ## 第二步：CLI（最快上手）
 
@@ -41,7 +41,7 @@ ocr_qf_cli.exe --engine onnx --image icon.png --no-translate
 ```
 
 - 输出单行 JSON：`{"ok":true,"original_text":"...","blocks":[{"text":"...","confidence":0.95,"box":[x,y,w,h]},...],...}`
-- `--engine`：`tiny` / `paddle` / `ai` / `onnx`（默认 `onnx`，冷启动 ~308ms）
+- `--engine`：`tiny` / `paddle` / `ai` / `onnx`（缺省读 `config.ini`）
 - `--no-translate`：跳过翻译，仅识别
 - 退出码：`0` 成功 / `2` 参数错误 / `4` 引擎启动失败 / `5` OCR 失败 / `6` 翻译失败（识别结果仍返回）/ `7` 输入读取失败
 
@@ -55,7 +55,7 @@ curl -s -X POST http://localhost:8080/ocr \
   -d "{\"image_base64\":\"$B64\",\"engine\":\"onnx\"}"
 ```
 
-返回与 CLI 相同结构的 JSON。详见 `docs/USAGE_GUIDE.md` §6。
+返回与 CLI 相同结构的 JSON。详见 [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) §6。
 
 ## 第四步：DLL（嵌入宿主）
 
@@ -69,7 +69,7 @@ if (rc == 0) { /* out 是 UTF-8 JSON，解析 original_text */ }
 ocr_qf_shutdown();
 ```
 
-DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 `docs/USAGE_GUIDE.md` §7。
+DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) §7。
 
 ## 引擎与性能
 
@@ -84,12 +84,14 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 `docs/USAGE_
 
 ## 配置
 
-编辑 `config.ini`（重启生效）：
+编辑 `config.ini`（改后重启生效，也可用 GUI 设置页「应用」卡的重启按钮）：
 
 - `engine=Onnx`：默认引擎
 - `paths.onnx_model_dir=assets/models/PP-OCRv6_tiny`：onnx 模型目录（需含 `det/det.onnx` + `rec/rec.onnx`）
 - `paths.onnx_runtime=`：onnxruntime.dll 路径（空时按 `runtime/` → `engines/onnx/runtime/` → 当前目录自动探测）
 - `det.tile_size=0`：onnx 大图分块检测（`0` 关闭；`512` 推荐，设置页「大图分块检测」开关）
+- `rec.refine=0` / `rec.refine_threshold=0.75` / `rec.enhance=0`：低置信度二次识别与定向增强（见设置页「引擎路径」卡）
+- `rec.intra_threads=0` / `rec.graph_opt=0`：ORT 推理线程数与图优化等级（物理核多的机器建议显式设 4~8 线程，需重启引擎）
 - `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`：外部入口开关
 - `translate.*` / `ai.*`：翻译后端与 AI 服务商参数
 
@@ -97,7 +99,7 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 `docs/USAGE_
 
 | 文档 | 内容 |
 |---|---|
-| `docs/USAGE_GUIDE.md` | **主使用文档**：四形态同等深度 + 架构 + 错误码 + 构建部署 + 性能 |
-| `docs/ARCHITECTURE.md` | 架构文档：分层 / 模块 / 数据流 / 线程模型 / 关键常量 |
-| `docs/TESTING.md` | 测试文档：单元测试清单与运行方式 |
-| `README.md` | 项目总览与文档索引 |
+| [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) | **主使用文档**：四形态同等深度 + 架构 + 错误码 + 构建部署 + 性能 |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 架构文档：分层 / 模块 / 数据流 / 线程模型 / 关键常量 |
+| [`docs/TESTING.md`](docs/TESTING.md) | 测试文档：单元测试清单与运行方式 |
+| [`README.md`](README.md) | 项目总览与文档索引 |

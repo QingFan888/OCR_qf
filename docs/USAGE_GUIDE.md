@@ -103,7 +103,7 @@ OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
 | **识别配置卡** | 引擎分段选择器（`tiny` / `paddle` / `ai` / `onnx`）、翻译后端选择器（`mymemory`/`onlineapi`/`localhttp`/`llamacpp`）、源/目标语言输入 |
 | **执行卡** | 三个输入源按钮：截图 / 剪贴板图 / 剪贴板文字。截图框选覆盖窗的选区外按 `kDim = 150`（≈0.59 亮度）暗化，取景时仍能看清屏幕内容 |
 | **结果卡** | 顶部三按钮「复制OCR内容 / 复制翻译 / **清空**」（清空：原文、译文、识别块、分段、可信度、警示标志与性能磁贴一并归零，状态栏提示「已清空识别结果」）；识别文本（按阅读顺序排序 + 段落聚合拼接）+ 译文，整段复制走顶部按钮，原文与译文各带独立「折叠 / 展开」按钮；识别块（bbox + 置信度）、性能指标（引擎启动 / OCR / 翻译 / 总耗时）、自动复制开关、识别成功提示弹窗（toast，字号可调）；**低置信度/疑似 l/1 混淆时顶部黄色警示横幅，原文仅对问题块按段渲染警示黄** |
-| **设置页** | Python 解释器 / tiny worker / 模型目录 / PaddleOCR exe / onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**、**低置信度二次识别开关与阈值**、**低置信块增强预处理开关**、**推理线程数与扩展图优化**、翻译参数、字号、toast 时长与字号、AI 服务商与 API 配置；数值输入非法/越界自动钳制（与 CLI 读配置同一套规则，见 §5.1） |
+| **设置页** | 「界面」卡（字号 / toast 时长与字号 / 自动复制 / 关闭时最小化到托盘）、「AI 识别」卡（服务商与 API 配置，仅已配置时显示）、「引擎路径」卡（Python 解释器 / tiny worker / 模型目录 / PaddleOCR exe / onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**、**低置信度二次识别开关与阈值**、**低置信块增强预处理开关**、**推理线程数与扩展图优化**）、「翻译参数」卡；仅列已安装引擎与当前后端相关项；数值输入非法/越界自动钳制（与 CLI 读配置同一套规则，见 §5.1）；末尾「应用」卡提供**重启**按钮（保存配置并重启应用，让会话级设置生效） |
 | **外部入口页** | 开关 CLI / HTTP / DLL 三种外部形态（自动检测产物是否就绪、HTTP 服务是否运行），修改 HTTP 端口 / 绑定地址 |
 
 ### 3.3 交互流程
@@ -117,7 +117,8 @@ OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
 7. **结果文本复制**：整段复制走结果卡顶部「复制OCR内容 / 复制翻译」按钮（复制的是完整原文 / 译文）。
 8. **清空结果**：点「清空」按钮，加锁清除 `originalText` / `translatedText` / `blocks` / `segs` / 可信度与警示标志 / 五个耗时字段，并把两个折叠状态复位为展开；性能磁贴显示 `—`。清空只是抹掉界面结果，不改动引擎与配置。
 9. **原文 / 译文独立折叠**：两个区块的标签行右侧各有「折叠 / 展开」按钮（`btn_fold_orig` / `btn_fold_trans`），状态存 `AppState::collapseOrig` / `collapseTrans`，互不影响；折叠时只隐藏内容区，标签行保留，便于在长文本间快速跳转。
-10. **状态栏**：`就绪 | 引擎:onnx | 后端:mymemory | 源:截图`，完成后追加耗时与复制状态。
+10. **应用重启**：设置页「应用」卡的「重启」按钮，或系统托盘右键菜单「显示 / **重启** / 退出」中的「重启」。重启流程：保存当前配置 → 关闭常驻 OCR 引擎 → 释放单实例互斥体 → 启动新进程 → 退出旧进程。用于让仅重启生效的会话级设置（`rec.intra_threads` / `rec.graph_opt` / `det.tile_size`）重新加载。
+11. **状态栏**：`就绪 | 引擎:onnx | 后端:mymemory | 源:截图`，完成后追加耗时与复制状态。
 
 ### 3.4 线程安全
 
@@ -676,7 +677,6 @@ build/
 ├── onnxruntime.dll      # Onnx 引擎动态库
 ├── onnxruntime_providers_shared.dll  # Onnx 引擎共享库
 ├── opencv_world455.dll  # OpenCV 运行时（OnnxEngine 静态链接 + GUI 依赖）
-├── opencv_world4100.dll # OpenCV 运行时（备用）
 ├── vcruntime140.dll / msvcp140.dll  # MSVC 运行时（DLL 场景必需）
 └── assets/models/       # 模型文件（含 PP-OCRv6_tiny 的 det/rec.onnx）
 ```
@@ -703,6 +703,7 @@ build/
 | `tiny` | ~6158ms | ~200ms | Python 子进程 + 模型加载 |
 | `paddle` | ~5801ms | ~200ms | 外部 exe + 模型加载 |
 | `onnx` | **~308ms** | ~200ms | 原生 C++ ORT 动态加载 |
+| `ai` | 0ms | ~4000ms | 依赖外部 LLM 服务（网络延迟为主） |
 
 > onnx 引擎冷启动比 tiny/paddle 快约 **20 倍**（~308ms vs ~6s），OCR 识别本身三家速度相近（~200ms）。热调用（引擎常驻复用）实测 0.06s。
 >
@@ -719,7 +720,7 @@ OCR_qf/
 │   ├── main.cpp            # EUI-NEO GUI 入口：compose 骨架 + 侧边栏 + 单实例
 │   ├── ui/                 # GUI 页面与构件（ui_state / ui_flow / ui_widgets / 三个页面）
 │   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗（选区外暗化 kDim=150）
-│   ├── tray.cpp            # 自写 Win32 系统托盘（中文菜单、左键恢复）
+│   ├── tray.cpp            # 自写 Win32 系统托盘（中文菜单「显示/重启/退出」、左键恢复）
 │   ├── diag_log.hpp        # 诊断日志
 │   └── capture_test.cpp 等   # 截图管线独立测试
 ├── core/             # 核心逻辑（CLI/HTTP/DLL 共用）
@@ -730,6 +731,8 @@ OCR_qf/
 │   ├── text_fix.cpp/.hpp   # OCR 文本后处理（l/1 混淆检测）
 │   ├── refine_select.hpp   # 二次识别候选选择与合并纯逻辑（低置信块筛选 / 更可信才替换 / 增强预处理开关透传）
 │   ├── block_dedup.hpp     # 分块后文本级重复框去重纯逻辑（空白归一化 / 几何近似判定 / 高置信保留）
+│   ├── ctc_decode.hpp      # CTC 解码纯逻辑（blank/相邻重复合并 / 置信度均值）
+│   ├── refine_crop.hpp     # 二次识别放大裁剪矩形几何（中心扩展 / 越界裁剪）
 │   └── cli_utils.cpp/.hpp   # 共享工具函数（resolvePath / fileExists）
 ├── engines/          # OCR + 翻译引擎实现
 │   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型，Python 子进程）
@@ -738,6 +741,7 @@ OCR_qf/
 │   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）
 │   │   ├── ort_engine.cpp/.hpp  # 引擎实现（ORT C API 动态加载 + det/rec 管线 + 分块检测 + 二次识别）
 │   │   ├── det_tile.cpp/.hpp    # det 分块滑窗纯几何辅助（分块规划 / 多边形 IoU / 跨块去重）
+│   │   ├── enhance_crop.hpp     # 低置信块定向增强预处理纯逻辑（灰度化 + CLAHE）
 │   │   ├── char_dict.hpp        # 6906 维 CTC 字符字典
 │   │   ├── deps/                # ORT/OpenCV 头文件 + pyclipper 源码
 │   │   ├── runtime/             # onnxruntime.dll + opencv_world455.dll/lib
@@ -776,6 +780,7 @@ OCR_qf/
 
 | 文档 | 内容 |
 |---|---|
+| [`../QuickStart.md`](../QuickStart.md) | 快速上手：5 分钟跑通四种形态 |
 | 本文 `USAGE_GUIDE.md` | 四种形态完整使用指南（GUI/CLI/HTTP/DLL 同等深度 + 统一约定 + 构建部署 + 性能） |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 架构文档：分层设计、GUI 模块拆分、数据流、线程模型、关键常量 |
 | [`TESTING.md`](TESTING.md) | 测试文档：单元测试清单、构建与运行方式、覆盖范围 |

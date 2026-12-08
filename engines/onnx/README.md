@@ -40,7 +40,10 @@
 | `opencv2/` | `engines/onnx/deps/include/` | OpenCV 头 |
 | `pyclipper/clipper.{hpp,cpp}` | `engines/onnx/deps/src/pyclipper/` | unclip 多边形扩张（DB 后处理用） |
 | `det_tile.{hpp,cpp}` | `engines/onnx/` | det 分块滑窗纯几何辅助（分块规划 / 多边形 IoU / 跨块去重，见 §3.4） |
+| `enhance_crop.hpp` | `engines/onnx/` | 低置信块定向增强预处理纯逻辑（灰度化 + CLAHE，见 §3.5） |
 | `refine_select.hpp` | `core/` | 二次识别候选选择与合并纯逻辑（低置信块筛选 / 更可信才替换，见 §3.5） |
+| `ctc_decode.hpp` | `core/` | CTC 解码纯逻辑（blank/相邻重复合并 / 置信度均值） |
+| `refine_crop.hpp` | `core/` | 二次识别放大裁剪矩形几何（中心扩展 / 越界裁剪） |
 | `char_dict.hpp` | `engines/onnx/` | 6906 维 CTC 字符字典（index 1..6904 → `kCharDict`，6905=space） |
 
 > `onnxruntime.dll` 与 `opencv_world455.dll` 需与可执行文件（CLI/HTTP exe 或 DLL）同目录或按探测顺序找到（见 §4 配置）。
@@ -93,10 +96,10 @@
 crop 图 → resize 到 H=48（保持比例，≤ max_imgW=3200）
   → /255 -0.5 /0.5（HWC→CHW）→ ToBatch（pad 到 maxW）→ 张量 [B, 3, 48, maxW]
   → ORT rec.onnx（输入 "x" → 输出 "fetch_name_0" [B, T, 6906]）
-  → CTC decode：
-       argmax（每时间步）
-       is_remove_duplicate（去连续重复）
-       去 blank（index 0）
+  → CTC decode（纯逻辑已抽至 core/ctc_decode.hpp，可独立单测）：
+       每时间步 argmax
+       相邻同 index 合并（is_remove_duplicate）
+       blank（列 0）直接丢弃（不重置 prev：a blank a → "a"）
        6906 维 → 字符（1..6904=字典，6905=space）
        置信度 = 选中字符最大概率的均值
   → 每 box 一个 OcrBlock（text / x,y,w,h / confidence）
@@ -160,7 +163,7 @@ rec.refine = 1 时启用
 
 **开销控制**：高置信块直通（不重识别）；全部低置信块合并为一次 rec 批处理；每块最多二次识别 1 次（总识别调用 ≤2 次）；二次结果不更可信则保留原结果；二次识别失败静默降级（主结果仍可用）；增强预处理仅作用于已入选的低置信块，不引入额外模型调用。
 
-> 纯逻辑部分（候选选择与合并）在 `core/refine_select.hpp`，有独立单元测试 `refine_select_test`；放大重识别在 `ort_engine.cpp` 的 `refineBlocks()`。
+> 纯逻辑部分（候选选择与合并）在 `core/refine_select.hpp`（`refine_select_test`），放大裁剪矩形几何在 `core/refine_crop.hpp`（`refine_crop_test`），增强预处理在 `engines/onnx/enhance_crop.hpp`（`enhance_crop_test`）；放大重识别编排在 `ort_engine.cpp` 的 `refineBlocks()`。
 
 ---
 
@@ -180,7 +183,7 @@ rec.refine = 1 时启用
 | `rec.intra_threads` | ORT 推理线程数：`0` = 自动（ORT 默认=物理核数）；物理核多时设 `4~8` 避免超线程争抢；范围 1~256；**改后需重启引擎**（会话选项只在 CreateSession 时生效） | `0` |
 | `rec.graph_opt` | ORT 图优化等级：`0` = ORT_ALL（默认，基础算子融合/常量折叠）；`1` = ORT_EXTENDED（图分割等高级优化，首次编译开销略增）；**改后需重启引擎** | `0` |
 
-> 数值配置（`det.tile_size` / `rec.refine_threshold` / `rec.intra_threads` / `rec.graph_opt`）的越界钳制由 `config/app_config.*` 的 `validateConfig()` 集中处理（load/save 两侧共用），单元测试 `validate_config_test`（51 断言）；本引擎只消费合法值。
+> 数值配置（`det.tile_size` / `rec.refine_threshold` / `rec.intra_threads` / `rec.graph_opt`）的越界钳制由 `config/app_config.*` 的 `validateConfig()` 集中处理（load/save 两侧共用），单元测试 `validate_config_test`（52 断言）；本引擎只消费合法值。
 
 > `onnx_model_dir` 与 tiny 引擎的 `paths.tiny_model_dir` 指向同一目录，但 tiny 走 Python 子进程，onnx 直接在进程内加载 `det/rec.onnx`。
 
@@ -250,4 +253,4 @@ ninja OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_bench
 | 二次识别端到端（低置信图，`rec.refine=1`） | 低置信块触发放大重识别，二次结果更差时保留原结果，高置信块直通零开销 | ✅ |
 | `block_dedup_test` 单元测试 | 空白归一化 / 几何近似判定 / 合并策略（高置信/长文本保留）全部 PASS | ✅ |
 | 增强预处理端到端（低对比度图，`rec.enhance=1`） | `oCR_qf enhance test line` 误识块由「不替换」变为「更可信替换」，`[enhance=on]` 日志标记正常 | ✅ |
-| `validate_config_test` 单元测试 | 数值配置钳制（越界收敛 / 非法回落 / 落盘兜底）51 断言全部 PASS | ✅ |
+| `validate_config_test` 单元测试 | 数值配置钳制（越界收敛 / 非法回落 / 落盘兜底）52 断言全部 PASS | ✅ |
