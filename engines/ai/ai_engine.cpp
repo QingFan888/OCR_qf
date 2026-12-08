@@ -3,6 +3,7 @@
 #include "ai_engine.hpp"
 #include "../../core/pipe_utils.hpp"
 #include "../../core/json_extract.hpp"
+#include "../../core/url_utils.hpp"
 #include <windows.h>
 #include <winhttp.h>
 #include <sstream>
@@ -19,20 +20,20 @@ namespace {
 
 struct Url { std::wstring host, path; INTERNET_PORT port; bool https; };
 
+// 端口解析收敛到 core/url_utils（C5，2026-12-08）：旧实现 atoi 后直接
+// static_cast<INTERNET_PORT>（unsigned short），端口越界时静默截断
+// （如 99999 → 34463 连到错误地址）。urlPort 严格校验 1~65535，
+// 非法回落默认端口（http=80 / https=443）。
 Url parseUrl(const std::string& url) {
     Url u{ L"", L"/", 80, true };
-    size_t p = url.find("://");
-    std::string rest = (p == std::string::npos) ? url : url.substr(p + 3);
-    u.https = url.compare(0, 5, "https") == 0;
-    size_t slash = rest.find('/');
-    std::string auth = (slash == std::string::npos) ? rest : rest.substr(0, slash);
-    u.path = utf8ToWide((slash == std::string::npos) ? "/" : rest.substr(slash));
-    size_t colon = auth.find(':');
-    std::string host = (colon == std::string::npos) ? auth : auth.substr(0, colon);
-    u.port = (colon == std::string::npos)
-        ? (u.https ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT)
-        : static_cast<INTERNET_PORT>(std::atoi(auth.c_str() + colon + 1));
-    u.host = utf8ToWide(host);
+    const url::UrlHead h = url::splitUrl(url);
+    u.https = h.https;
+    u.path = utf8ToWide(h.path);
+    u.host = utf8ToWide(h.host);
+    const int p = url::urlPort(url);
+    u.port = (p > 0) ? static_cast<INTERNET_PORT>(p)
+                     : static_cast<INTERNET_PORT>(u.https ? INTERNET_DEFAULT_HTTPS_PORT
+                                                          : INTERNET_DEFAULT_HTTP_PORT);
     return u;
 }
 
