@@ -19,7 +19,10 @@
 #include "deps/src/pyclipper/clipper.hpp"
 #include "char_dict.hpp"
 #include "det_tile.hpp"
+#include "enhance_crop.hpp"
 #include "../../core/refine_select.hpp"
+#include "../../core/refine_crop.hpp"
+#include "../../core/ctc_decode.hpp"
 #include "../../core/block_dedup.hpp"
 
 #include <algorithm>
@@ -565,23 +568,7 @@ static void refineDiagLog(const std::string& msg) {
 }
 
 // ── 增强预处理（低置信块定向增强，步骤 F）──
-// 把 BGR crop 转为适合 rec 输入的灰度图，并做对比度增强：
-//   1. cvtColor COLOR_BGR2GRAY
-//   2. CLAHE（clipLimit=2.0，tileGrid 8×8）：自适应局部直方图均衡，
-//      提升局部对比度（光照不均/低对比度文字受益）。
-// 注意：rec.onnx 是 3 通道输入，灰度结果用 COLOR_GRAY2BGR 复制回 3 通道，
-// 后续 /255 -0.5 /0.5 归一化路径与彩色完全一致，模型无需改动。
-// 要求 OpenCV ≥ 4.x（本项目 opencv_world455 已含 cv::CLAHE）。
-static cv::Mat enhanceCrop(const cv::Mat& crop) {
-    cv::Mat gray;
-    cv::cvtColor(crop, gray, cv::COLOR_BGR2GRAY);
-    cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(2.0, cv::Size(8, 8));
-    cv::Mat eq;
-    clahe->apply(gray, eq);
-    cv::Mat out;
-    cv::cvtColor(eq, out, cv::COLOR_GRAY2BGR);
-    return out;
-}
+// 实现已移至 engines/onnx/enhance_crop.hpp（纯 cv 变换，可独立单测）。
 
 int OnnxEngine::refineBlocks(const cv::Mat& img,
                              const std::vector<std::vector<std::pair<int, int>>>& polys,
@@ -615,24 +602,11 @@ int OnnxEngine::refineBlocks(const cv::Mat& img,
     validIdx.reserve(idx.size());
     for (size_t i : idx) {
         if (i >= polys.size()) continue;
-        const auto& poly = polys[i];
-        // 外接矩形
-        int minx = INT_MAX, miny = INT_MAX, maxx = 0, maxy = 0;
-        for (auto& pt : poly) {
-            minx = std::min(minx, pt.first);  maxx = std::max(maxx, pt.first);
-            miny = std::min(miny, pt.second); maxy = std::max(maxy, pt.second);
-        }
-        if (maxx <= minx || maxy <= miny) continue;
-        int bw = maxx - minx, bh = maxy - miny;
-        // 放大：中心扩展 scale 倍（p.scale=2 → 宽高各扩为 2 倍）
-        int cx = minx + bw / 2, cy = miny + bh / 2;
-        int nw = static_cast<int>(bw * p.scale);
-        int nh = static_cast<int>(bh * p.scale);
-        int x0 = std::max(0, cx - nw / 2);
-        int y0 = std::max(0, cy - nh / 2);
-        int x1 = std::min(img.cols, x0 + nw);
-        int y1 = std::min(img.rows, y0 + nh);
-        if (x1 - x0 < 4 || y1 - y0 < 4) continue;   // 放大后仍太小：跳过
+        // 放大裁剪矩形几何（纯逻辑已移至 core/refine_crop.hpp，可独立单测）
+        int x0 = 0, y0 = 0, rw = 0, rh = 0;
+        if (!ocr_qf::refineCropRect(polys[i], img.cols, img.rows, p.scale,
+                                    x0, y0, rw, rh)) continue;
+        int x1 = x0 + rw, y1 = y0 + rh;
         // 以放大区域的四角构造 poly（cropQuad 会取 minAreaRect 再透视）
         std::vector<std::pair<int,int>> quad = {
             {x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}
@@ -736,26 +710,11 @@ int OnnxEngine::refineBlocks(const cv::Mat& img,
 // ════════════════════ rec CTC decode ════════════════
 
 OnnxEngine::CtcResult OnnxEngine::ctcDecode(const float* probs, int t) {
-    std::string text;
-    int prev = -1;
-    double confSum = 0.0;
-    int confCnt = 0;
-    for (int i = 0; i < t; ++i) {
-        const float* row = probs + i * (kDictSize + 2);
-        int best = 0;
-        float bestv = row[0];
-        for (int c = 1; c <= kDictSize + 1; ++c) {
-            if (row[c] > bestv) { bestv = row[c]; best = c; }
-        }
-        if (best == 0) continue;                 // blank（ignored_tokens=[0]）
-        if (best == prev) continue;              // is_remove_duplicate
-        prev = best;
-        text += dictChar(best);
-        confSum += static_cast<double>(bestv);   // 选中字符最大概率
-        ++confCnt;
-    }
-    double confidence = confCnt > 0 ? confSum / confCnt : 0.0;
-    return {text, confidence};
+    // 解码纯逻辑已移至 core/ctc_decode.hpp（可独立单测）；
+    // 字符映射仍走本文件的 dictChar（依赖 kCharDict）。
+    auto r = ctcDecodeProbs(probs, t, kDictSize,
+                            [this](int idx) { return dictChar(idx); });
+    return {r.text, r.confidence};
 }
 
 std::string OnnxEngine::dictChar(int idx) const {

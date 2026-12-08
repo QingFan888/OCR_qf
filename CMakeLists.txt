@@ -227,6 +227,35 @@ target_include_directories(block_dedup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(block_dedup_test PRIVATE /utf-8)
 target_compile_definitions(block_dedup_test PRIVATE NOMINMAX)
 
+# CTC 解码测试（纯逻辑，不依赖 ORT/OpenCV）：验证 ctcDecodeProbs 的
+# blank 丢弃、相邻重复合并、blank 断开重复、空格列映射、置信度均值、
+# argmax 并列取小、字典大小参数化。
+add_executable(ctc_decode_test
+    app/ctc_decode_test.cpp
+)
+target_include_directories(ctc_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(ctc_decode_test PRIVATE /utf-8)
+target_compile_definitions(ctc_decode_test PRIVATE NOMINMAX)
+
+# refine 放大裁剪矩形几何测试（纯逻辑，不依赖 ORT/OpenCV）：验证
+# refineCropRect 的中心扩展、边界钳制、退化/过小跳过、scale=1 恒等。
+add_executable(refine_crop_test
+    app/refine_crop_test.cpp
+)
+target_include_directories(refine_crop_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(refine_crop_test PRIVATE /utf-8)
+target_compile_definitions(refine_crop_test PRIVATE NOMINMAX)
+
+# 低置信块定向增强预处理测试（仅依赖 OpenCV，不依赖 ORT）：验证
+# enhanceCrop 尺寸/通道保持、均匀图近似恒等、低对比度放大、确定性。
+add_executable(enhance_crop_test
+    app/enhance_crop_test.cpp
+)
+target_include_directories(enhance_crop_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
+target_compile_options(enhance_crop_test PRIVATE /utf-8)
+target_compile_definitions(enhance_crop_test PRIVATE NOMINMAX)
+target_link_libraries(enhance_crop_test PRIVATE ${OCRQF_OPENCV_LIB})
+
 # 配置校验集中化测试（步骤 G，纯逻辑，不依赖 ORT/OpenCV）：
 # 验证 clampTileSize/clampRefineThreshold/clampIntraThreads/clampGraphOpt
 # 边界钳制、validateConfig 整体校验与幂等、loadConfig/saveConfig 全链路

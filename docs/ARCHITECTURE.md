@@ -41,8 +41,9 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，40 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用 |
 | **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥） |
 | **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
-| **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*` 纯几何辅助 |
+| **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*`（分块几何）、`enhance_crop.hpp`（增强预处理）纯逻辑辅助 |
 | **后处理** | `core/types.hpp`、`core/text_fix.cpp` | `OcrResult`（阅读顺序排序 `sortInReadingOrder`、分段渲染 `buildSegmented`）、`looksLikeOneForEll`（l/1 混淆检测） |
+| **纯逻辑单元** | `core/ctc_decode.hpp`、`core/refine_crop.hpp`、`core/refine_select.hpp`、`core/block_dedup.hpp` | 从 `ort_engine.cpp` 抽出的无 ORT/UI 依赖单元：CTC 解码、refine 放大裁剪几何、二次识别候选选择/合并、文本级去重；各有独立测试目标 |
 | **外壳层** | `app/`（GUI）、`cli/`、`http/`、`dll/` | 四种形态各自的入口，复用核心层 |
 
 ### 2.1 配置键（`config/app_config.cpp`）
@@ -244,6 +245,9 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `tile_dedup_test` | EXE | `det_tile.cpp` | 分块规划/IoU/去重（21 用例） |
 | `refine_select_test` | EXE | `core/refine_select.hpp` | 二次识别候选选择/合并（15 用例） |
 | `block_dedup_test` | EXE | `core/block_dedup.hpp` | 文本级重复框去重（28 用例） |
+| `ctc_decode_test` | EXE | `core/ctc_decode.hpp` | CTC 解码（blank/重复合并/置信度均值，14 用例） |
+| `refine_crop_test` | EXE | `core/refine_crop.hpp` | refine 放大裁剪矩形几何（11 用例） |
+| `enhance_crop_test` | EXE | `engines/onnx/enhance_crop.hpp` | 低置信块增强预处理（7 用例，依赖 OpenCV） |
 | `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑 |
 | `capture_test` / `capture_phys_test` | EXE | 截图管线 | 独立测试 |
 
