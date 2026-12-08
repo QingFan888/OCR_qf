@@ -2,6 +2,7 @@
 // 四种翻译后端实现：MyMemory / 在线 API / 本地 HTTP / llama.cpp
 #include "translators.hpp"
 #include "../../core/pipe_utils.hpp"
+#include "../../core/cli_utils.hpp"
 #include <windows.h>
 #include <winhttp.h>
 #include <sstream>
@@ -172,17 +173,15 @@ TranslateResult openAiChat(const std::string& url, const std::string& apiKey,
                            const std::string& text, const std::string& tgt,
                            bool allowInvalidCert = false) {
     TranslateResult r;
-    std::string sys = "You are a translator. Translate the user's text into " + tgt
-                    + ". Output ONLY the translation, no explanation.";
-    // 构造 JSON（text 需转义引号与反斜杠）
-    std::string esc;
-    for (char c : text) {
-        if (c == '"' || c == '\\') esc += '\\';
-        esc += c;
-    }
-    std::string body = "{\"model\":\"" + model
-        + "\",\"messages\":[{\"role\":\"system\",\"content\":\"" + sys
-        + "\"},{\"role\":\"user\",\"content\":\"" + esc + "\"}],\"temperature\":0}";
+    // 构造 JSON：所有用户可控字符串（text / tgt / model）经 cli::jsonStr 转义，
+    // 避免 OCR 文本中的换行、制表符、引号破坏 JSON 结构（P1-3）。
+    // 旧实现只转义 " 和 \，不处理控制字符，含 \n 的 OCR 文本会导致请求体非法。
+    std::string sys = "You are a translator. Translate the user's text into "
+                    + tgt + ". Output ONLY the translation, no explanation.";
+    std::string body = "{\"model\":" + ocr_qf::cli::jsonStr(model)
+        + ",\"messages\":[{\"role\":\"system\",\"content\":" + ocr_qf::cli::jsonStr(sys)
+        + "},{\"role\":\"user\",\"content\":" + ocr_qf::cli::jsonStr(text)
+        + "}],\"temperature\":0}";
     std::string headers = "Content-Type: application/json\r\n";
     if (!apiKey.empty()) headers += "Authorization: Bearer " + apiKey + "\r\n";
     std::string resp = httpRequest(url, "POST", body, headers, 60000, allowInvalidCert);
@@ -313,11 +312,15 @@ TranslateResult LlamaCppTranslator::translate(const std::string& text,
         r.error = "启动 llama-cli 失败";
         return r;
     }
-    // 读全部输出
+    // 读全部输出（限制 4MB，防止异常进程撑爆内存；P1-2）
     std::string out;
+    constexpr size_t kMaxLlamaOut = 4ull * 1024 * 1024;
     char buf[4096];
     DWORD n = 0;
-    while (ReadFile(hRead, buf, sizeof(buf), &n, nullptr) && n > 0) out.append(buf, n);
+    while (ReadFile(hRead, buf, sizeof(buf), &n, nullptr) && n > 0) {
+        out.append(buf, n);
+        if (out.size() > kMaxLlamaOut) break;   // 超限截断，后续取已收部分
+    }
     WaitForSingleObject(pi.hProcess, 120000);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(hRead);
     DeleteFileW(tmpFile);

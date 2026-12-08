@@ -102,6 +102,13 @@ struct AppConfig {
     // 命令行 --port/--bind 优先级高于配置值。
     std::string external_http_port = "8080";
     std::string external_http_bind = "127.0.0.1";
+    // ── HTTP 服务访问令牌（2026-12-08，P0-1）──
+    // 服务本身无用户体系，令牌是唯一的访问控制手段。
+    // 策略（fail-closed）：bind 为回环地址（127.0.0.1/localhost/::1）时
+    // 令牌可选；bind 为非回环地址（0.0.0.0 或局域网 IP）时**必须**配置令牌，
+    // 否则 HTTP 服务拒绝启动——避免「配置写错就把识别能力与在线 API 额度
+    // 暴露给局域网」。命令行 --token 优先级高于本配置值。
+    std::string external_http_token;
 };
 
 AppConfig defaultConfig();

@@ -4,6 +4,12 @@ project(OCR_qf LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# 默认 Release（P2-2）：未显式指定 -DCMAKE_BUILD_TYPE 时采用 Release，
+# 避免 Ninja 单配置生成器下默认空配置导致无优化 + 无 NDEBUG。
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 # 统一使用动态 CRT（/MD），与 EUI-NEO 预编译静态库（MD_DynamicRelease）对齐，
 # 避免 LNK2038 RuntimeLibrary 不匹配（MT vs MD）导致 GUI 链接失败。
 # 注：CMake 4.4 Ninja 生成器未将 CMAKE_MSVC_RUNTIME_LIBRARY 注入 MSVC 编译标志，
@@ -116,6 +122,7 @@ add_executable(ocr_qf_http
     core/ocr_engine.cpp
     core/translator.cpp
     core/cli_utils.cpp
+    core/json_parse.cpp    # 递归下降 JSON 解析（HTTP 请求体，P0-3）
     core/text_fix.cpp
     core/pipe_reader.cpp
     core/pipe_utils.cpp

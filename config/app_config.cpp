@@ -245,6 +245,10 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.external_http_port = val;
         } else if (key == "external.http.bind") {
             cfg.external_http_bind = val;
+        } else if (key == "external.http.token") {
+            // HTTP 服务访问令牌（P0-1）。非回环 bind 时必填，
+            // 由 http/main.cpp 启动时强制校验（fail-closed）。
+            cfg.external_http_token = val;
         }
     }
     // 步骤 G：整体校验兜底——无论哪个键、以何种路径进入 cfg，
@@ -253,7 +257,8 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
     return true;
 }
 
-// 将配置写入 key=value 文本文件（全部 43 个 key，含 security.allow_invalid_cert）
+// 将配置写入 key=value 文本文件（全部 44 个 key，含 security.allow_invalid_cert
+// 与 external.http.token）
 bool saveConfig(const std::string& path, const AppConfig& cfg) {
     std::ofstream fout(path);
     if (!fout) return false;
@@ -307,6 +312,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "external.dll.enabled=" << (safe.external_dll ? "1" : "0") << "\n";
     fout << "external.http.port=" << safe.external_http_port << "\n";
     fout << "external.http.bind=" << safe.external_http_bind << "\n";
+    fout << "external.http.token=" << safe.external_http_token << "\n";
 
     return true;
 }
