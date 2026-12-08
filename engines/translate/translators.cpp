@@ -3,6 +3,7 @@
 #include "translators.hpp"
 #include "../../core/pipe_utils.hpp"
 #include "../../core/cli_utils.hpp"
+#include "../../core/json_extract.hpp"
 #include <windows.h>
 #include <winhttp.h>
 #include <sstream>
@@ -20,9 +21,9 @@ constexpr DWORD kMaxLlamaWaitMs = 120000;
 
 // ─────────── 通用工具 ───────────
 
-// 注：utf8ToWide / appendUtf8 已收敛到 core/pipe_utils（P2-MAINT1，
-// 消除 paddle/tiny/ai/translators 四处重复），本文件只保留翻译协议
-// 特有的 URL 编码与 JSON 提取。
+// 注：utf8ToWide / appendUtf8 已收敛到 core/pipe_utils（P2-MAINT1）；
+// JSON 提取（jsonGetString/jsonGetNumber）已收敛到 core/json_extract
+//（M1，2026-12-08）——本文件只保留翻译协议特有的 URL 编码与 HTTP 请求。
 
 // URL percent 编码
 std::string urlEncode(const std::string& s) {
@@ -36,63 +37,6 @@ std::string urlEncode(const std::string& s) {
         }
     }
     return os.str();
-}
-
-// 从 JSON 中提取字符串值（支持 \uXXXX）
-std::string jsonGetString(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\":";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return "";
-    pos += pat.size();
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
-    if (pos >= json.size() || json[pos] != '"') return "";
-    ++pos;
-    std::string out;
-    while (pos < json.size()) {
-        char c = json[pos];
-        if (c == '"') break;
-        if (c == '\\' && pos + 1 < json.size()) {
-            char n = json[pos + 1];
-            if (n == 'u' && pos + 5 < json.size()) {
-                unsigned int cp = static_cast<unsigned int>(
-                    std::strtoul(json.substr(pos + 2, 4).c_str(), nullptr, 16));
-                appendUtf8(out, cp);
-                pos += 6;
-                continue;
-            }
-            switch (n) {
-                case 'n': out += '\n'; break;
-                case 't': out += '\t'; break;
-                case 'r': out += '\r'; break;
-                default:  out += n; break;
-            }
-            pos += 2;
-            continue;
-        }
-        out += c;
-        ++pos;
-    }
-    return out;
-}
-
-// 从 JSON 中提取数字值。兼容两种形式：
-//   "responseStatus": 200   （无引号数字）
-//   "responseStatus": "403" （引号包裹的数字，MyMemory 异常时返回字符串）
-int jsonGetNumber(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\":";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return -1;
-    pos += pat.size();
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
-    // 若值是字符串形式（引号包裹的数字），剥掉开引号再读
-    if (pos < json.size() && json[pos] == '"') ++pos;
-    int val = 0;
-    bool any = false;
-    while (pos < json.size() && std::isdigit(static_cast<unsigned char>(json[pos]))) {
-        val = val * 10 + (json[pos] - '0');
-        ++pos; any = true;
-    }
-    return any ? val : -1;
 }
 
 // 拆分 URL：scheme://host:port/path
@@ -192,7 +136,7 @@ TranslateResult openAiChat(const std::string& url, const std::string& apiKey,
     if (!apiKey.empty()) headers += "Authorization: Bearer " + apiKey + "\r\n";
     std::string resp = httpRequest(url, "POST", body, headers, 60000, allowInvalidCert);
     if (resp.empty()) { r.error = "HTTP 请求失败或超时"; return r; }
-    std::string content = jsonGetString(resp, "content");
+    std::string content = jsonExtractString(resp, "content");
     if (content.empty()) { r.error = "响应中未找到 content"; return r; }
     r.ok = true;
     r.text = content;
@@ -223,7 +167,7 @@ TranslateResult MyMemoryTranslator::translate(const std::string& text,
         // P0-SEC1：默认严格校验证书；仅用户显式配置时放宽
         std::string resp = httpRequest(url, "GET", "", "", 20000, cfg_.allow_invalid_cert);
         if (resp.empty()) { r.error = "MyMemory 请求失败（网络错误或超时）"; return r; }
-        int status = jsonGetNumber(resp, "responseStatus");
+        int status = jsonExtractNumber(resp, "responseStatus");
         if (status == 429) {
             // 免费接口按 IP 每日限流，耗尽后需等待重置（外部限制，非代码问题）
             r.error = "MyMemory 免费额度已用尽（每日限流，约 24 小时后重置）；"
@@ -235,7 +179,7 @@ TranslateResult MyMemoryTranslator::translate(const std::string& text,
             return r;
         }
         if (status != 200) { r.error = "MyMemory 状态异常: " + std::to_string(status); return r; }
-        std::string t = jsonGetString(resp, "translatedText");
+        std::string t = jsonExtractString(resp, "translatedText");
         if (t.empty()) { r.error = "MyMemory 无译文"; return r; }
         result += t;
     }

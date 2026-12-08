@@ -69,6 +69,7 @@ add_executable(OCR_qf
     core/cli_utils.cpp     # resolveVenvPython（GUI 与 CLI/DLL 共用 Python 解释器解析）
     core/pipe_reader.cpp   # 带超时的子进程管道读取（paddle/tiny 防卡死，P0-REL1/REL2）
     core/pipe_utils.cpp    # base64/utf8ToWide/appendUtf8 共享实现（P2-MAINT1）
+    core/json_extract.cpp  # 引擎 JSON 字段提取收敛（M1）
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
     engines/ai/ai_engine.cpp
@@ -120,6 +121,7 @@ add_executable(ocr_qf_cli
     core/text_fix.cpp
     core/pipe_reader.cpp
     core/pipe_utils.cpp
+    core/json_extract.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -146,6 +148,7 @@ add_executable(ocr_qf_http
     core/text_fix.cpp
     core/pipe_reader.cpp
     core/pipe_utils.cpp
+    core/json_extract.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -170,6 +173,7 @@ add_library(ocr_qf_api SHARED
     core/text_fix.cpp
     core/pipe_reader.cpp
     core/pipe_utils.cpp
+    core/json_extract.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -220,6 +224,7 @@ add_executable(ocr_qf_bench
     core/text_fix.cpp
     core/pipe_reader.cpp
     core/pipe_utils.cpp
+    core/json_extract.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -271,6 +276,7 @@ add_executable(session_json_test
     core/text_fix.cpp
     core/pipe_reader.cpp
     core/pipe_utils.cpp
+    core/json_extract.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -355,6 +361,19 @@ target_include_directories(http_util_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(http_util_test PRIVATE /utf-8)
 target_compile_definitions(http_util_test PRIVATE NOMINMAX)
 
+# 引擎 JSON 字段提取测试（M1，2026-12-08）：验证 core/json_extract.cpp 的
+# jsonExtractString / jsonExtractNumber / jsonExtractArray / jsonParseBlocks
+# （从 ai/translators/tiny/paddle 四处重复实现收敛），含转义还原、\uXXXX、
+# 引号数字、嵌套数组、块解析外接矩形。零外部依赖，任意机器可跑。
+add_executable(json_extract_test
+    app/json_extract_test.cpp
+    core/json_extract.cpp
+    core/pipe_utils.cpp
+)
+target_include_directories(json_extract_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(json_extract_test PRIVATE /utf-8)
+target_compile_definitions(json_extract_test PRIVATE NOMINMAX)
+
 # 配置校验集中化测试（步骤 G，纯逻辑，不依赖 ORT/OpenCV）：
 # 验证 clampTileSize/clampRefineThreshold/clampIntraThreads/clampGraphOpt
 # 边界钳制、validateConfig 整体校验与幂等、loadConfig/saveConfig 全链路
@@ -417,6 +436,7 @@ add_test(NAME reading_order   COMMAND reading_order_test)
 add_test(NAME text_fix        COMMAND text_fix_test)
 add_test(NAME cli_utils       COMMAND cli_utils_test)
 add_test(NAME http_util       COMMAND http_util_test)
+add_test(NAME json_extract    COMMAND json_extract_test)
 add_test(NAME tile_dedup      COMMAND tile_dedup_test)
 add_test(NAME refine_select   COMMAND refine_select_test)
 add_test(NAME block_dedup     COMMAND block_dedup_test)

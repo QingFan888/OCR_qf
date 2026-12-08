@@ -2,6 +2,7 @@
 // PP-OCRv6_tiny 引擎实现：stdin/stdout 逐行 JSON 协议
 #include "tiny_engine.hpp"
 #include "../../core/pipe_utils.hpp"
+#include "../../core/json_extract.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -10,98 +11,8 @@ namespace ocr_qf {
 namespace {
 
 // 注：base64Encode / appendUtf8 / utf8ToWide 已收敛到 core/pipe_utils
-//（P2-MAINT1，消除 paddle/tiny/ai/translators 四处重复），本文件只保留
-// tiny 协议特有的 JSON 解析（jsonStr/jsonCode/jsonArray/parseBlocks）。
-
-std::string jsonStr(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\":";
-    size_t p = json.find(pat);
-    if (p == std::string::npos) return "";
-    p += pat.size();
-    while (p < json.size() && json[p] == ' ') ++p;
-    if (p >= json.size() || json[p] != '"') return "";
-    ++p;
-    std::string out;
-    while (p < json.size()) {
-        char c = json[p];
-        if (c == '"') break;
-        if (c == '\\' && p + 1 < json.size()) {
-            char n = json[p + 1];
-            if (n == 'u' && p + 5 < json.size()) {
-                unsigned int cp = static_cast<unsigned int>(
-                    std::strtoul(json.substr(p + 2, 4).c_str(), nullptr, 16));
-                appendUtf8(out, cp);
-                p += 6; continue;
-            }
-            out += (n == 'n' ? '\n' : n == 't' ? '\t' : n == 'r' ? '\r' : n);
-            p += 2; continue;
-        }
-        out += c; ++p;
-    }
-    return out;
-}
-
-int jsonCode(const std::string& json) {
-    size_t p = json.find("\"code\":");
-    if (p == std::string::npos) return -1;
-    p += 7;
-    while (p < json.size() && json[p] == ' ') ++p;
-    int v = 0; bool any = false;
-    while (p < json.size() && std::isdigit(static_cast<unsigned char>(json[p]))) {
-        v = v * 10 + (json[p] - '0'); ++p; any = true;
-    }
-    return any ? v : -1;
-}
-
-std::string jsonArray(const std::string& json) {
-    size_t p = json.find("\"data\":");
-    if (p == std::string::npos) return "";
-    p += 7;
-    while (p < json.size() && json[p] != '[') ++p;
-    if (p >= json.size()) return "";
-    size_t st = p; int depth = 0;
-    for (; p < json.size(); ++p) {
-        if (json[p] == '[') ++depth;
-        else if (json[p] == ']') { --depth; if (!depth) { ++p; break; } }
-    }
-    return json.substr(st, p - st);
-}
-
-std::vector<OcrBlock> parseBlocks(const std::string& arr) {
-    std::vector<OcrBlock> blocks;
-    size_t p = 0;
-    while ((p = arr.find('{', p)) != std::string::npos) {
-        size_t e = arr.find('}', p);
-        if (e == std::string::npos) break;
-        std::string obj = arr.substr(p, e - p + 1);
-        OcrBlock b;
-        b.text = jsonStr(obj, "text");
-        size_t sp = obj.find("\"score\":");
-        if (sp != std::string::npos) b.confidence = std::atof(obj.c_str() + sp + 8);
-        size_t bp = obj.find("\"box\":");
-        if (bp != std::string::npos) {
-            int mnX = 1000000000, mnY = 1000000000, mxX = -1000000000, mxY = -1000000000;
-            size_t q = bp;
-            while ((q = obj.find('[', q)) != std::string::npos && q + 1 < obj.size()) {
-                if (obj[q + 1] == '[') {
-                    size_t comma = obj.find(',', q);
-                    size_t end = obj.find(']', comma);
-                    if (comma != std::string::npos && end != std::string::npos) {
-                        int x = std::atoi(obj.substr(q + 2, comma - q - 2).c_str());
-                        int y = std::atoi(obj.substr(comma + 1, end - comma - 1).c_str());
-                        mnX = std::min(mnX, x); mnY = std::min(mnY, y);
-                        mxX = std::max(mxX, x); mxY = std::max(mxY, y);
-                    }
-                }
-                ++q;
-            }
-            if (mnX != 1e9) { b.x = mnX; b.y = mnY; b.w = mxX - mnX; b.h = mxY - mnY; }
-        }
-        blocks.push_back(b);
-        p = e + 1;
-    }
-    return blocks;
-}
+//（P2-MAINT1）；JSON 提取（jsonStr/jsonCode/jsonArray/parseBlocks）已收敛到
+// core/json_extract（M1，2026-12-08）——本文件只保留 tiny 协议流程。
 
 } // namespace
 
@@ -154,7 +65,7 @@ bool TinyEngine::start(const AppConfig& cfg) {
     // 带超时等 init 响应：worker 启动/模型加载卡死时不再无限等待（P0-REL2）。
     std::string resp;
     bool timedOut = false;
-    if (!readLineTimed(resp, kInitTimeoutMs, &timedOut) || jsonCode(resp) != 100) {
+    if (!readLineTimed(resp, kInitTimeoutMs, &timedOut) || jsonExtractNumber(resp, "code") != 100) {
         stop();
         return false;
     }
@@ -179,10 +90,10 @@ OcrResult TinyEngine::recognize(const std::vector<unsigned char>& pngBytes) {
                            : "tiny worker 管道断开（进程可能已崩溃）";
         return r;
     }
-    int code = jsonCode(resp);
+    int code = jsonExtractNumber(resp, "code");
     if (code == 101) { r.ok = true; return r; }
     if (code != 100) { r.error = "worker 返回码 " + std::to_string(code); return r; }
-    r.blocks = parseBlocks(jsonArray(resp));
+    r.blocks = jsonParseBlocks(jsonExtractArray(resp, "data"));
     // worker 输出顺序不保证阅读顺序，按行聚类重排
     r.sortInReadingOrder();
     r.ok = true;

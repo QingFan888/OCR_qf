@@ -16,9 +16,13 @@
 | `tile_dedup_test` | `app/tile_dedup_test.cpp` | 无（纯几何） | 22 断言 | `det_tile::planTiles` / `polyIoU` / `dedupByIou`（分块规划、多边形 IoU、跨块去重） |
 | `refine_select_test` | `app/refine_select_test.cpp` | 无（纯逻辑） | 16 断言 | `selectRefineBlocks` / `applyRefineBlocks`（二次识别候选选择、阈值/尺寸筛选、更可信才替换） |
 | `block_dedup_test` | `app/block_dedup_test.cpp` | 无（纯逻辑） | 29 断言 | `normalizeBlockText` / `blocksGeomNear` / `dedupByText`（分块后文本级重复框去重：空白归一化、几何近似判定、高置信/长文本保留、空文本不参与） |
-| `validate_config_test` | `app/validate_config_test.cpp` | 无（纯逻辑） | 52 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `clampGraphOpt`（配置钳制：越界收敛、非法文本回落、loadConfig 越界回落、saveConfig 落盘前兜底与 round-trip 一致性） |
+| `validate_config_test` | `app/validate_config_test.cpp` | 无（纯逻辑） | 98 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `clampGraphOpt` / `clampFontSize` / `clampToastDuration` / `clampToastFontSize`（配置钳制：越界收敛、非法文本回落、NaN 防护、loadConfig 越界回落、saveConfig 落盘前兜底与 round-trip 一致性） |
 | `ctc_decode_test` | `app/ctc_decode_test.cpp` | 无（纯逻辑） | 15 断言 | `ctcDecodeProbs`（CTC 解码：空输入、全 blank、相邻重复合并、blank 断开、置信度均值、长序列） |
 | `refine_crop_test` | `app/refine_crop_test.cpp` | 无（纯几何） | 12 断言 | `refineCropRect`（二次识别放大裁剪矩形：中心扩展、越界裁剪、超小块跳过、scale=1 与原外接矩形一致） |
+| `cli_utils_test` | `app/cli_utils_test.cpp` | 无（纯逻辑） | 20 断言 | `cli::jsonStr` / `jsonEscape` / `resolveVenvPython`（JSON 转义、Python 解释器路径解析，P2-6） |
+| `http_util_test` | `app/http_util_test.cpp` | 无（纯逻辑） | 87 断言 | `http::base64Decode` / `parseBody` / `findHeaderLineStart` / `contentLength` 三态 / `headerValue` / `queryParam` / `tokenOk` / `parseRequest` / `jsonError` / `httpResponse`（HTTP 纯函数工具集，T2：含 P0-2/P0-3/S1 回归） |
+| `json_extract_test` | `app/json_extract_test.cpp` | 无（纯逻辑） | 52 断言 | `jsonExtractString` / `jsonExtractNumber` / `jsonExtractArray` / `jsonParseBlocks`（引擎 JSON 字段提取，M1 收敛：转义还原、`\uXXXX`、引号数字、嵌套数组、块解析与 box 外接矩形修复） |
+| `session_json_test` | `app/session_json_test.cpp` | OpenCV | 31 断言 | `session` JSON 序列化字段与 `has_confidence` 语义（P2-6） |
 | `enhance_crop_test` | `app/enhance_crop_test.cpp` | OpenCV | 9 断言 | `enhanceCrop`（低置信块定向增强：尺寸/通道保持、均匀图近似恒等、低对比度放大、确定性） |
 | `capture_cancel_test` | `app/capture_cancel_test.cpp` | Win32（user32/gdi32） | 2 场景 | 截图覆盖窗取消逻辑（拖拽中 Esc / 松开后右键） |
 | `ocr_qf_dll_test` | `dll/test_dll.cpp` | DLL 运行时 + 测试图 | 23 用例 | DLL 全流程（init/OCR/翻译/错误码/热缓存/异常数据）；真实 OCR 用例需 `capture_phys_out.bmp`（见 §2.5） |

@@ -43,7 +43,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
 | **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*`（分块几何）、`enhance_crop.hpp`（增强预处理）纯逻辑辅助；`core/pipe_reader.*`（带超时管道读，防子进程卡死）、`core/pipe_utils.*`（base64/utf8ToWide 共享实现） |
 | **后处理** | `core/types.hpp`、`core/text_fix.cpp` | `OcrResult`（阅读顺序排序 `sortInReadingOrder`、分段渲染 `buildSegmented`）、`looksLikeOneForEll`（l/1 混淆检测） |
-| **纯逻辑单元** | `core/ctc_decode.hpp`、`core/refine_crop.hpp`、`core/refine_select.hpp`、`core/block_dedup.hpp` | 从 `ort_engine.cpp` 抽出的无 ORT/UI 依赖单元：CTC 解码、refine 放大裁剪几何、二次识别候选选择/合并、文本级去重；各有独立测试目标 |
+| **纯逻辑单元** | `core/ctc_decode.hpp`、`core/refine_crop.hpp`、`core/refine_select.hpp`、`core/block_dedup.hpp`、`core/json_extract.hpp` | 从 `ort_engine.cpp` 抽出的无 ORT/UI 依赖单元：CTC 解码、refine 放大裁剪几何、二次识别候选选择/合并、文本级去重；`json_extract`（M1）收敛 ai/translators/tiny/paddle 四处重复的 JSON 字段提取；各有独立测试目标 |
 | **外壳层** | `app/`（GUI）、`cli/`、`http/`、`dll/` | 四种形态各自的入口，复用核心层 |
 
 ### 2.1 配置键（`config/app_config.cpp`）
@@ -280,11 +280,13 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 | `tile_dedup_test` | EXE | `det_tile.cpp` | 分块规划/IoU/去重（22 断言） |
 | `refine_select_test` | EXE | `core/refine_select.hpp` | 二次识别候选选择/合并（16 断言） |
 | `block_dedup_test` | EXE | `core/block_dedup.hpp` | 文本级重复框去重（29 断言） |
-| `validate_config_test` | EXE | `config/app_config.cpp` | 配置钳制（52 断言） |
+| `validate_config_test` | EXE | `config/app_config.cpp` | 配置钳制（98 断言，含 C1 UI 字号/时长） |
 | `ctc_decode_test` | EXE | `core/ctc_decode.hpp` | CTC 解码（blank/重复合并/置信度均值，15 断言） |
 | `refine_crop_test` | EXE | `core/refine_crop.hpp` | refine 放大裁剪矩形几何（12 断言） |
 | `enhance_crop_test` | EXE | `engines/onnx/enhance_crop.hpp` | 低置信块增强预处理（9 断言，依赖 OpenCV） |
 | `cli_utils_test` | EXE | `core/cli_utils.cpp` | JSON 转义/路径解析（20 断言，P2-6） |
+| `http_util_test` | EXE | `http/http_util.cpp` | HTTP 纯函数工具集（87 断言，T2：base64/头解析/令牌/请求解析/CORS） |
+| `json_extract_test` | EXE | `core/json_extract.cpp` | 引擎 JSON 字段提取（52 断言，M1 收敛 + box 外接矩形修复） |
 | `session_json_test` | EXE | `core/session.cpp` | JSON 序列化字段与 has_confidence 语义（31 断言，P2-6） |
 | `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑（2 场景） |
 | `capture_test` / `capture_phys_test` | EXE | `app/` | 截图管线独立测试 |

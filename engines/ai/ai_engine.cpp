@@ -2,6 +2,7 @@
 // AI OCR 引擎：OpenAI 兼容 vision 接口（支持 OpenAI/豆包/Kimi/智谱/Ollama）
 #include "ai_engine.hpp"
 #include "../../core/pipe_utils.hpp"
+#include "../../core/json_extract.hpp"
 #include <windows.h>
 #include <winhttp.h>
 #include <sstream>
@@ -13,36 +14,8 @@ namespace ocr_qf {
 namespace {
 
 // 注：base64Encode / appendUtf8 / utf8ToWide 已收敛到 core/pipe_utils
-//（P2-MAINT1，消除 paddle/tiny/ai/translators 四处重复），本文件只保留
-// AI 协议特有的 JSON 提取与 URL 解析。
-
-// 提取 JSON 字符串值（支持 \uXXXX；注意匹配最后一个 message.content 更简单，这里取第一个 content）
-std::string jsonString(const std::string& json, const std::string& key) {
-    std::string pat = "\"" + key + "\":";
-    size_t p = json.find(pat);
-    if (p == std::string::npos) return "";
-    p += pat.size();
-    while (p < json.size() && (json[p] == ' ' || json[p] == '\t')) ++p;
-    if (p >= json.size() || json[p] != '"') return "";
-    ++p;
-    std::string out;
-    while (p < json.size()) {
-        char c = json[p];
-        if (c == '"') break;
-        if (c == '\\' && p + 1 < json.size()) {
-            char n = json[p + 1];
-            if (n == 'u' && p + 5 < json.size()) {
-                appendUtf8(out, static_cast<unsigned int>(
-                    std::strtoul(json.substr(p + 2, 4).c_str(), nullptr, 16)));
-                p += 6; continue;
-            }
-            out += (n == 'n' ? '\n' : n == 't' ? '\t' : n == 'r' ? '\r' : n);
-            p += 2; continue;
-        }
-        out += c; ++p;
-    }
-    return out;
-}
+//（P2-MAINT1）；JSON 字符串提取已收敛到 core/json_extract（M1，2026-12-08）
+//——本文件只保留 AI 协议特有的 URL 解析。
 
 struct Url { std::wstring host, path; INTERNET_PORT port; bool https; };
 
@@ -118,7 +91,7 @@ OcrResult AIEngine::recognize(const std::vector<unsigned char>& pngBytes) {
     char buf[8192]; DWORD n = 0;
     while (WinHttpReadData(hReq, buf, sizeof(buf), &n) && n > 0) resp.append(buf, n);
     WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hOpen);
-    std::string text = jsonString(resp, "content");
+    std::string text = jsonExtractString(resp, "content");
     if (text.empty()) { r.error = "AI 响应无 content"; return r; }
     OcrBlock b;
     b.text = text;
