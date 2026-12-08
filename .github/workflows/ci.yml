@@ -1,0 +1,72 @@
+# OCR_qf CI（2026-12-08）
+#
+# 覆盖范围：13 个纯逻辑测试目标（ctest），全量编译警告检查。
+# 不覆盖：GUI 目标 OCR_qf —— 它依赖 EUI-NEO 二进制 SDK（28MB，仓库外，
+#         无公开下载地址），GitHub runner 上无法获取。故传
+#         -DOCRQF_BUILD_GUI=OFF 跳过，其余目标（cli/http/dll/bench/测试）
+#         均不链接 EUI-NEO，照常构建。
+#
+# 已知缺口：GUI 代码的编译错误 CI 抓不到，须靠本地构建。
+#           核心逻辑（21k 行中的绝大部分）已被完整覆盖。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # 允许手动触发，便于本地提交未推送时验证 workflow 本身
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Windows / MSVC / CTest
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # windows-latest 自带 MSVC + Windows SDK，无需额外安装。
+      # action/setup-msvc 只是把 vcvars 环境暴露给后续 step。
+      - name: 设置 MSVC 环境
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: 配置（CMake）
+        # -DOCRQF_BUILD_GUI=OFF：跳过 GUI 目标与 EUI-NEO 依赖（见文件头说明）
+        # -DCMAKE_BUILD_TYPE=Release：与本地默认一致（CMakeLists 已兜底，此处显式声明以免歧义）
+        run: >
+          cmake -S . -B build
+          -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DOCRQF_BUILD_GUI=OFF
+
+      - name: 编译（13 个测试目标）
+        # 用 CMakeLists 里的 tests 聚合目标一次构建全部测试可执行文件；
+        # 不构建 cli/http/dll/bench 等外壳（它们链接 OpenCV world 导入库，
+        # 体积大且 CI 无需运行）
+        run: cmake --build build --config Release --target tests
+
+      - name: 运行测试（CTest）
+        working-directory: build
+        run: ctest --output-on-failure -C Release
+
+      # 测试通过后再做一次干净的全量编译警告检查：
+      # /W4 已全局开启，但 warning 不会让构建失败，故单独抓取并汇总。
+      - name: 编译警告检查（/W4）
+        shell: bash
+        run: |
+          set +e
+          cmake --build build --config Release 2>&1 | tee build_full.log
+          # 排除第三方（/external:I 已抑制，此处双保险）与 rc.exe 沙箱类问题
+          warns=$(grep -aE "warning C[0-9]+" build_full.log | grep -avE "pyclipper|clipper\.cpp" | wc -l)
+          echo "::warning::自有代码编译警告数: $warns"
+          if [ "$warns" -gt 0 ]; then
+            echo "存在编译警告，详情见上方日志："
+            grep -aE "warning C[0-9]+" build_full.log | grep -avE "pyclipper|clipper\.cpp" | head -30
+            exit 1
+          fi
+          echo "零编译警告"

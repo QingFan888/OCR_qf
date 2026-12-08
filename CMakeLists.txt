@@ -26,11 +26,28 @@ endif()
 # 注：CMake 4.4 Ninja 生成器未将 CMAKE_MSVC_RUNTIME_LIBRARY 注入 MSVC 编译标志，
 # 故改为对 GUI 目标显式加 /MD（仅链接 EUI-NEO 的目标需要，非 GUI 目标保持默认）。
 
-# EUI-NEO SDK 路径（可通过 -DEUI_NEO_DIR 覆盖）
-if(NOT DEFINED EUI_NEO_DIR)
-    set(EUI_NEO_DIR "E:/Functional/IntelliJ IDEA 2024.3.6/project/EUI-NEO-v0.6.7-windows-x64-sdk")
+# ── 是否构建 GUI 目标（2026-12-08）──
+# GUI 目标 OCR_qf 是全项目唯一依赖 EUI-NEO 的目标（eui_neo_configure_app）；
+# 其余目标（cli / http / dll / bench / 13 个测试）均不链接 EUI-NEO。
+# 但 find_package 在 configure 阶段即生效，SDK 缺失时整个工程无法配置。
+# 故把 GUI 构建做成开关：默认 ON 保持本机构建行为不变；
+# 无 SDK 的环境（如 CI runner）传 -DOCRQF_BUILD_GUI=OFF 即可只构建纯逻辑部分。
+# 注：OFF 时 GUI 不参与 CI 回归，改动 app/main.cpp 引入的编译错误需靠本地构建发现。
+option(OCRQF_BUILD_GUI "构建 GUI 目标 OCR_qf（需要 EUI-NEO SDK）" ON)
+
+set(OCRQF_GUI_ENABLED OFF)
+if(OCRQF_BUILD_GUI)
+    # EUI-NEO SDK 路径（可通过 -DEUI_NEO_DIR 覆盖）
+    if(NOT DEFINED EUI_NEO_DIR)
+        set(EUI_NEO_DIR "E:/Functional/IntelliJ IDEA 2024.3.6/project/EUI-NEO-v0.6.7-windows-x64-sdk")
+    endif()
+    # REQUIRED：开了 GUI 却找不到 SDK 属于配置错误，必须显式失败而非静默跳过，
+    # 否则会得到一个「没有 GUI 的可执行文件」这种更难排查的结果。
+    find_package(EuiNeo CONFIG REQUIRED PATHS "${EUI_NEO_DIR}" NO_DEFAULT_PATH)
+    set(OCRQF_GUI_ENABLED ON)
+else()
+    message(STATUS "OCR_qf: GUI 构建已关闭（OCRQF_BUILD_GUI=OFF），跳过 EUI-NEO 依赖")
 endif()
-find_package(EuiNeo CONFIG REQUIRED PATHS "${EUI_NEO_DIR}" NO_DEFAULT_PATH)
 
 # OnnxEngine（原生 C++ ORT）：OpenCV world 导入库（静态链接，运行期依赖 opencv_world455.dll）
 set(OCRQF_OPENCV_LIB "${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/runtime/opencv_world455.lib")
@@ -48,6 +65,8 @@ if(MSVC)
     set_source_files_properties(engines/onnx/deps/src/pyclipper/clipper.cpp
         PROPERTIES COMPILE_OPTIONS "/wd4828;/wd4456")
 endif()
+
+if(OCRQF_GUI_ENABLED)
 
 add_executable(OCR_qf
     app/launcher.cpp      # 统一入口：--cli / --http 转发，默认 GUI
@@ -107,6 +126,8 @@ add_custom_command(TARGET OCR_qf POST_BUILD
 target_link_libraries(OCR_qf PRIVATE winhttp shell32 ${OCRQF_OPENCV_LIB})
 
 # 右键菜单无需管理员权限（uac manifest 由 SDK 处理）
+
+endif()  # OCRQF_GUI_ENABLED
 
 # ── CLI 命令行工具（ocr_qf_cli）──
 # 独立于 GUI：复用 core / engines（OCR + 翻译），不链接 EUI-NEO 与 app/main.cpp。
@@ -447,3 +468,15 @@ add_test(NAME validate_config COMMAND validate_config_test)
 # ── 依赖 OpenCV / 引擎链接的测试（构建目录内可直接运行）──
 add_test(NAME session_json    COMMAND session_json_test)
 add_test(NAME enhance_crop    COMMAND enhance_crop_test)
+
+# ── 测试聚合目标（2026-12-08，CI 用）──
+# 一次构建全部 13 个测试可执行文件，避免 CI 里重复罗列 -t 参数。
+# 本地也可用：cmake --build build --target tests
+# 注：与 ctest 的分工——本目标只负责「编译」，ctest 负责「运行」。
+set(OCRQF_TEST_TARGETS
+    reading_order_test text_fix_test cli_utils_test http_util_test
+    json_extract_test tile_dedup_test refine_select_test block_dedup_test
+    ctc_decode_test refine_crop_test validate_config_test
+    session_json_test enhance_crop_test
+)
+add_custom_target(tests DEPENDS ${OCRQF_TEST_TARGETS})
