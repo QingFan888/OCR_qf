@@ -88,6 +88,19 @@ double polyIoU(const std::vector<std::pair<int, int>>& a,
     return interArea / uni;
 }
 
+// 跨块去重：按置信度降序做贪心 NMS，返回保留框的原索引。
+//
+// 复杂度：O(n·k)，n = 输入框数，k = 最终保留框数（k <= n）。
+// 内层每次 polyIoU 都要走 Sutherland–Hodgman 多边形裁剪，比 AABB 相交贵得多，
+// 所以常数项不小；但当前分块参数（det.tile_size 默认 736）下，
+// 一张普通截图切出的块数有限，检测框总数通常在 100 以内，k 更小，
+// 实测不是识别链路的瓶颈（瓶颈在 ORT 推理本身）。
+//
+// 何时需要换实现：若未来把分块切得更细（如 4096 图切 64 块以上），
+// 框数可能上千，此时 O(n·k) 会与推理耗时同量级。届时的优化顺序建议：
+//   1) 先用 AABB 外接矩形做粗筛（廉价、无裁剪），只对粗筛通过的框算真 IoU；
+//   2) 仍不够再上空间索引（R-tree / 均匀网格分桶），把候选集从 O(n) 降到局部。
+// 在框数没上千之前不要动这里——保持贪心 NMS 的语义最简单、也最不易出错。
 std::vector<size_t> dedupByIou(const std::vector<Poly>& polys, double iouThresh) {
     // 按置信度降序的下标序列
     std::vector<size_t> order(polys.size());
