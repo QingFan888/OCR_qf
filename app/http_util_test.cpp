@@ -1,7 +1,7 @@
 // app/http_util_test.cpp
 // HTTP 纯函数工具集测试（T2，2026-12-08）。
 // 覆盖 http/http_util.cpp 的全部可单测函数：
-//   · base64Decode       标准解码 / 非法字符跳过 / 空输入
+//   · base64Decode       标准解码 / 非法字符跳过 / 空输入 / S2 比例阈值
 //   · parseBody/jsonField  合法 JSON / 非法 JSON / 键位置语义
 //   · findHeaderLineStart  大小写不敏感 / 行首校验
 //   · contentLength       三态（合法 / 缺失 / 非法）/ 防溢出
@@ -65,6 +65,29 @@ void testBase64() {
     // 二进制往返：0x00 0x01 0xFF → "AAH/"
     check(hu::base64Decode("AAH/") == std::vector<unsigned char>{0x00, 0x01, 0xFF},
           "binary roundtrip");
+
+    // ── S2：非法字符比例阈值（>50% 判为构造输入，提前返回空）──
+    // 边界钉死：阈值是「非法占比 > 50%」，用整数式 (n-valid)*2 > n 判定。
+    // 合法输入里的 '=' 填充与换行会被 val() 判为非法，故阈值必须宽松，
+    // 否则会误杀 MIME 风格 base64。
+    check(!hu::base64LooksMalformed("SGVsbG8="), "S2: '=' padding is not malformed");
+    check(!hu::base64LooksMalformed("SGVsbG8=\n"), "S2: trailing newline is not malformed");
+    check(!hu::base64LooksMalformed("SGVsbG8=!"), "S2: 1/9 illegal (~11%) is not malformed");
+    // MIME 风格：每 76 字符带一个 \r\n（2 个非法字符），占比约 2.6%
+    check(!hu::base64LooksMalformed(std::string(76, 'A') + "\r\n" + std::string(76, 'B')),
+          "S2: MIME line breaks are not malformed");
+    // 恰好 50%：4 合法 + 4 非法 → (8-4)*2 > 8 为假 → 不算 malformed（边界含等号）
+    check(!hu::base64LooksMalformed("AAAA!!!!"), "S2: exactly 50% is not malformed");
+    // 略超 50%：4 合法 + 5 非法 → (9-4)*2 > 9 为真 → malformed
+    check(hu::base64LooksMalformed("AAAA!!!!!"), "S2: just over 50% is malformed");
+    check(hu::base64LooksMalformed("!!!!"), "S2: all illegal is malformed");
+    check(!hu::base64LooksMalformed(""), "S2: empty is not malformed");
+    // 构造输入：大量非法字符混少量合法字符 → 解码返回空（不再白烧 CPU）
+    check(hu::base64Decode(std::string(1000, '!') + "AAAA").empty(),
+          "S2: constructed input decodes to empty");
+    // 反向保障：合法 base64 即便掺入少量分隔符仍须正常解码
+    check(hu::base64Decode("SGVsbG8= ! ?") == std::vector<unsigned char>{'H','e','l','l','o'},
+          "S2: legal base64 with few separators still decodes");
 }
 
 // ── parseBody / jsonField ──

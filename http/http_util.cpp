@@ -11,7 +11,33 @@ namespace ocr_qf {
 namespace http {
 
 // ── base64 解码 ──
+// S2（2026-12-08）：非法字符比例阈值。
+// 旧实现对非法字符一律静默跳过，不报告任何错误：恶意构造的输入
+//（例如 16MB 请求体里塞满非法字符）会让调用方白烧一遍 CPU 解码，
+// 最终只得到空结果或残缺结果。现改为：非法字符占比超过阈值即提前
+// 返回空，让上层回 400「解码失败」，而不是继续解码。
+//
+// 阈值取 50%（宽松）的理由：合法的 base64 在 MIME 传输中会带换行
+//（\r\n，每 76 字符一个），且尾部有 '=' 填充；这些都被 val() 判为
+// 非法字符。若阈值太紧会误杀合法输入——现有测试就要求
+// "SGVsbG8=!"（单个 '!'）与 "SGVsbG8=\n" 仍须正常解码。
+// 50% 意味着「一半以上字符都不是 base64」，这只可能是构造输入。
+bool base64LooksMalformed(const std::string& in) {
+    if (in.empty()) return false;
+    auto isB64 = [](char c) -> bool {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '+' || c == '/';
+    };
+    size_t valid = 0;
+    for (char c : in) if (isB64(c)) ++valid;
+    // 非法数 * 2 > 总数  ⇔  非法占比 > 50%
+    return (in.size() - valid) * 2 > in.size();
+}
+
 std::vector<unsigned char> base64Decode(const std::string& in) {
+    // 提前拦截明显构造的输入（见 base64LooksMalformed 的阈值说明）
+    if (base64LooksMalformed(in)) return {};
+
     auto val = [](char c) -> int {
         if (c >= 'A' && c <= 'Z') return c - 'A';
         if (c >= 'a' && c <= 'z') return c - 'a' + 26;

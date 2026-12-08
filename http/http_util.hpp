@@ -38,6 +38,11 @@ constexpr size_t kMaxBodyBytes = 16ull * 1024 * 1024;
 // 注意：不做严格 base64 校验（本项目请求体由本程序生成，宽容处理即可）。
 std::vector<unsigned char> base64Decode(const std::string& in);
 
+// S2（2026-12-08）：判断输入是否「明显不是 base64」——非法字符占比 > 50%。
+// 供 base64Decode 提前拦截构造输入使用，也单独导出供测试钉住边界。
+// 判定式用整数运算 (n - valid) * 2 > n，避免浮点比较。
+bool base64LooksMalformed(const std::string& in);
+
 // ── JSON 请求体 ──
 // 旧的「子串查找」实现（json.find("\"" + key + "\"")）存在正确性缺陷：
 // 字段名互为子串时会误命中（"my_image_base64" 里的 "image_base64"）、
