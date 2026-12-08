@@ -11,7 +11,7 @@
 
 - [ ] **CI 已通过**：去 GitHub Actions 确认最新一次 run 是绿的。CI 挂了说明有编译或测试问题，**不要发布**。
 - [ ] 本地全量构建通过：零编译错误、零 `/W4` 警告。
-- [ ] `ctest` 13/13 通过。
+- [ ] `ctest` 全部通过（当前 14/14；数量随新增测试目标增长，以 `ctest` 实际输出为准）。
 - [ ] 工作区干净（`git status` 无未提交改动），`kAppVersion` 与要发布的版本号一致。
 
 ---
@@ -28,9 +28,9 @@ OCR_qf-vX.Y.Z-win64/
 ├── onnxruntime.dll               # 21MB
 ├── onnxruntime_providers_shared.dll
 ├── opencv_world455.dll           # 41MB
-├── msvcp140.dll                  # VC++ 运行时
-├── msvcp140_1.dll
-├── vcruntime140.dll
+├── msvcp140.dll                  # VC++ 运行时，**不在 build/ 里**，
+├── msvcp140_1.dll               # 从 VS Redist 拷：
+├── vcruntime140.dll              # <VS>/VC/Redist/MSVC/<ver>/x64/Microsoft.VC145.CRT/
 ├── vcruntime140_1.dll
 ├── assets/
 │   ├── msyh.ttc                  # 19MB，微软雅黑（GUI 默认字体）
@@ -44,8 +44,28 @@ OCR_qf-vX.Y.Z-win64/
 ├── README.md
 ├── QuickStart.md
 ├── CHANGELOG.md
+├── PACKAGING.md                  # 本文件（README 文档索引引用它，缺了是死链）
+├── docs/                         # **必带**，见下方说明
+│   ├── USAGE_GUIDE.md            # 主使用文档
+│   ├── ARCHITECTURE.md
+│   ├── API_REFERENCE.md
+│   ├── TESTING.md
+│   ├── decisions-engine-path.md
+│   └── engines/onnx/README.md    # docs 内相对链接指向它
 └── LICENSE
 ```
+
+> **`docs/` 必须随包**（约 160KB）：`README.md` 与 `QuickStart.md` 里十几处「详见 `docs/USAGE_GUIDE.md`」
+> 的深链都指向这个目录，不带就是一堆死链。
+>
+> **唯一需要改链接的地方**：仓库里 `docs/*.md` 有 4 处指向 `../engines/onnx/README.md`
+> （仓库内成立），但发布包**不发 `engines/`**（见 §3），照搬即死链。打包时把
+> `engines/onnx/README.md` 复制为 `docs/ONNX_ENGINE.md`，并把这 4 处的链接与显示文本
+> 改成 `ONNX_ENGINE.md` / `docs/ONNX_ENGINE.md`。`../QuickStart.md` 在包内天然成立，不用动。
+> 具体位置：`docs/ARCHITECTURE.md:6`、`docs/TESTING.md:130`、`docs/USAGE_GUIDE.md:5` 与 `:831`、
+> 以及 `README.md` 文档索引表里那一行。
+>
+> 打包后用 §6 的死链自查命令确认全部落地。
 
 **预估体积**：约 85MB（opencv 41M + onnxruntime 21M + 雅黑 19M + 模型 12M + 可执行 6M）。
 
@@ -66,6 +86,10 @@ OCR_qf-vX.Y.Z-win64/
 4. 其余键保持 example 默认值。
 
 校验：`grep -E "E:/|C:/|D:/" config.ini` 应**零命中**。
+
+`paths.onnx_model_dir=assets/models/PP-OCRv6_tiny` 保持 example 里的相对值即可——
+`session.cpp:77` / `ui_state.cpp:79` 会在真正使用时经 `cli::resolvePath(baseDir, ...)` 相对 exe 目录解析，
+存绝对路径反而是 v1.0.2 那类换机失效问题的来源。
 
 ---
 
@@ -102,7 +126,7 @@ SDK="C:/Program Files (x86)/Windows Kits/10"; VER="10.0.26100.0"
 export INCLUDE="$MSVC/include;$SDK/Include/$VER/ucrt;$SDK/Include/$VER/um;$SDK/Include/$VER/shared"
 export LIB="$MSVC/lib/x64;$SDK/Lib/$VER/ucrt/x64;$SDK/Lib/$VER/um/x64"
 
-MSYS2_ARG_CONV_EXCL="*" cmake --build . --target tests          # 13 个测试
+MSYS2_ARG_CONV_EXCL="*" cmake --build . --target tests          # 全部测试目标
 MSYS2_ARG_CONV_EXCL="*" ctest --output-on-failure               # 跑测试
 MSYS2_ARG_CONV_EXCL="*" cmake --build . --target OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_bench
 ```
@@ -131,6 +155,12 @@ MSYS2_ARG_CONV_EXCL="*" cmake --build . --target OCR_qf ocr_qf_cli ocr_qf_http o
 
 ## 6. 发布后自检
 
+- [ ] **死链自查**：包内所有 `.md` 的相对链接目标都能落地：
+      ```bash
+      cd OCR_qf-vX.Y.Z-win64
+      grep -ohE "\]\([^)#]+\.md[^)]*\)" README.md QuickStart.md docs/*.md | sed 's/.*](//;s/)$//' | sort -u
+      # 逐条确认对应文件存在（注意 docs/ 内部的 ../ 是相对该文件所在目录）
+      ```
 - [ ] 解压到**不含中文和空格**的路径，双击 `OCR_qf.exe` 能起来。
 - [ ] 识别一张图，确认 onnx 引擎工作（默认引擎应为 Onnx，不是 Tiny）。
 - [ ] 确认 exe 同目录**没有**生成 `OCR_qf_diagnose.log`（除非 `diag.enabled=1`）。
