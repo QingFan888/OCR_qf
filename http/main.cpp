@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cctype>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -61,9 +62,12 @@ namespace {
 // ── 服务配置 ──
 struct ServerConfig {
     int port = 8080;
-    std::string bind = "127.0.0.1";  // 默认只监听本机
+    std::string bind = "127.0.0.1";  // 默认只监听回环地址
     std::string configPath;          // --config
-    std::string token;               // 访问令牌（--token，优先级高于配置值）
+    std::string token;               // 访问令牌（见下方 tokenSource 的优先级链）
+    // 令牌来源描述，仅用于启动日志提示（不打印令牌本身）。
+    // S3（2026-12-08）：新增 --token-file 与环境变量两种不暴露令牌的传参途径。
+    std::string tokenSource;
 };
 
 // ── 并发上限（2026-12-08，P0-1）──
@@ -94,13 +98,21 @@ void printHelp() {
         "  --bind <ip>       监听地址（默认取 config.ini 的 external.http.bind，缺省 127.0.0.1，仅本机）\n"
         "  --token <t>       访问令牌（默认取 config.ini 的 external.http.token）\n"
         "                    非回环 bind（0.0.0.0 / 局域网 IP）时必须提供，否则拒绝启动\n"
+        "  --token-file <p>  从文件读令牌（内容去首尾空白）。令牌不出现在进程命令行里，\n"
+        "                    推荐用此方式代替 --token（Windows 进程列表可见完整命令行）\n"
         "  --config <path>   配置文件（默认 exe 目录/config.ini）\n"
         "  --help            显示帮助\n"
         "\n"
         "认证（非回环绑定时强制）:\n"
         "  除 GET /health 与 OPTIONS 预检外，所有请求须携带令牌，二者之一：\n"
         "    请求头  X-OCR-QF-Token: <token>\n"
-        "    查询串  ?token=<token>\n";
+        "    查询串  ?token=<token>\n"
+        "\n"
+        "令牌传参优先级（高 → 低）:\n"
+        "  1. --token-file <p>        从文件读（不暴露于命令行）\n"
+        "  2. 环境变量 OCR_QF_HTTP_TOKEN\n"
+        "  3. --token <t>             会出现在进程命令行中，仅临时调试用\n"
+        "  4. config.ini 的 external.http.token\n";
     ocr_qf::cli::print(h);
 }
 
@@ -294,6 +306,24 @@ int main(int argc, char** argv) {
             std::string v = need("--token");
             if (v.empty()) return 2;
             sc.token = v;
+            sc.tokenSource = "命令行 --token";
+        }
+        else if (a == "--token-file") {
+            // S3（2026-12-08）：从文件读令牌，避免令牌出现在进程命令行里。
+            // Windows 下 Process Explorer / GetProcessImageFileName 都能看到
+            // 完整命令行，--token 传参等于把令牌暴露给同机任何能列进程的用户。
+            std::string p = need("--token-file");
+            if (p.empty()) return 2;
+            std::string content;
+            if (!ocr_qf::cli::readFileText(p, content)) {
+                ocr_qf::cli::print("错误: 无法读取令牌文件 '" + p + "'\n");
+                return 2;
+            }
+            // 去掉首尾空白（含换行）：文件常由 echo/编辑器写入，带尾部 \n
+            size_t b = content.find_first_not_of(" \t\r\n");
+            size_t e = content.find_last_not_of(" \t\r\n");
+            sc.token = (b == std::string::npos) ? std::string() : content.substr(b, e - b + 1);
+            sc.tokenSource = "令牌文件 --token-file";
         }
         else if (a == "--config") {
             std::string v = need("--config");
@@ -317,8 +347,30 @@ int main(int argc, char** argv) {
     if (!bindFromCli && !g_cfg.external_http_bind.empty()) {
         sc.bind = g_cfg.external_http_bind;
     }
-    // 令牌同理：--token 优先于 config.ini 的 external.http.token
-    if (sc.token.empty()) sc.token = g_cfg.external_http_token;
+    // 令牌优先级链（S3，2026-12-08）：
+    //   --token-file > 环境变量 OCR_QF_HTTP_TOKEN > --token > config.ini
+    // 前三种都不会把令牌写进进程命令行，故优先于 --token 与配置文件。
+    // 注意：环境变量同样可被同机进程读取（OpenProcess + 读环境块），
+    // 但比命令行门槛高，且不会出现在进程列表工具的显眼位置。
+    if (sc.tokenSource.empty()) {
+        // 用 _dupenv_s 而非 getenv：后者在 MSVC /W4 下触发 C4996 弃用警告
+        //（本项目要求零警告）。_dupenv_s 分配的内存须由调用方 free，
+        // 用 RAII 包装确保任何路径（含后续抛异常）都不泄漏。
+        struct EnvFree { void operator()(char* p) const { std::free(p); } };
+        char* envBuf = nullptr;
+        size_t envLen = 0;
+        std::unique_ptr<char, EnvFree> envPtr(nullptr, EnvFree());
+        if (_dupenv_s(&envBuf, &envLen, "OCR_QF_HTTP_TOKEN") == 0 && envBuf) {
+            envPtr.reset(envBuf);
+            if (envBuf[0]) { sc.token = envBuf; sc.tokenSource = "环境变量 OCR_QF_HTTP_TOKEN"; }
+        }
+    }
+    if (sc.tokenSource.empty() && !g_cfg.external_http_token.empty()) {
+        sc.token = g_cfg.external_http_token;
+        sc.tokenSource = "配置文件 external.http.token";
+    }
+    // 仍为空说明只可能来自 --token（解析循环已置 tokenSource）
+    if (sc.tokenSource.empty() && !sc.token.empty()) sc.tokenSource = "命令行 --token";
 
     // ── 认证策略（2026-12-08，P0-1，fail-closed）──
     // 回环绑定：令牌可选（本机进程间调用，无网络暴露面）；
@@ -329,7 +381,11 @@ int main(int argc, char** argv) {
     if (requireToken && sc.token.empty()) {
         ocr_qf::cli::print(
             "错误: 绑定地址 " + sc.bind + " 非回环，必须配置访问令牌后启动。\n"
-            "      请设置 config.ini 的 external.http.token，或启动时加 --token <t>；\n"
+            "      四种传参方式（推荐前两种，不会暴露在进程命令行里）：\n"
+            "        1. --token-file <path>   从文件读令牌（文件内容去首尾空白）\n"
+            "        2. 环境变量 OCR_QF_HTTP_TOKEN\n"
+            "        3. config.ini 的 external.http.token\n"
+            "        4. --token <t>           会出现在进程命令行中，仅临时调试用\n"
             "      若只需本机访问，请把 external.http.bind 改回 127.0.0.1。\n");
         return 2;
     }
@@ -370,6 +426,9 @@ int main(int argc, char** argv) {
         + "  翻译后端: " + ocr_qf::backendName(g_cfg) + "\n");
     if (requireToken) {
         ocr_qf::cli::print("认证: 已启用（除 /health 与 OPTIONS 外，须带 X-OCR-QF-Token 头或 ?token= 参数）\n");
+        // 只打印来源，绝不打印令牌本身（S3）
+        if (!sc.tokenSource.empty())
+            ocr_qf::cli::print("令牌来源: " + sc.tokenSource + "\n");
     } else {
         ocr_qf::cli::print("认证: 未启用（仅回环绑定，本机可访问）\n");
     }
