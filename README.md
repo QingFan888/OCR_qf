@@ -315,6 +315,7 @@ OCR_qf/
 |---|---|
 | [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) | **主使用文档**：四种形态（GUI/CLI/HTTP/DLL）同等深度的完整使用指南 + 统一约定 + 构建部署 + 性能对比 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | **架构文档**：分层设计、GUI 模块拆分、数据流、线程模型、关键常量 |
+| [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) | **API 参考**：HTTP 路由 / DLL 纯 C ABI / CLI 参数的完整契约、错误码、响应 JSON 字段表 |
 | [`docs/TESTING.md`](docs/TESTING.md) | **测试文档**：单元测试清单、构建与运行方式、覆盖范围 |
 | [`docs/decisions-engine-path.md`](docs/decisions-engine-path.md) | 决策记录：引擎路径存「原始相对值」，仅在真正使用时解析 |
 | [`engines/onnx/README.md`](engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、二次识别、性能、验证） |

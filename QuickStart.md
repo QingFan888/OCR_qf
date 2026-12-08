@@ -101,5 +101,6 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 [`docs/USAGE
 |---|---|
 | [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) | **主使用文档**：四形态同等深度 + 架构 + 错误码 + 构建部署 + 性能 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 架构文档：分层 / 模块 / 数据流 / 线程模型 / 关键常量 |
+| [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) | API 参考：HTTP 路由 / DLL C ABI / CLI 参数完整契约 |
 | [`docs/TESTING.md`](docs/TESTING.md) | 测试文档：单元测试清单与运行方式 |
 | [`README.md`](README.md) | 项目总览与文档索引 |

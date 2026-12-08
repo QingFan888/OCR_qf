@@ -3,7 +3,7 @@
 > 本文档列出 OCR_qf 的全部**单元测试与验证工具**：覆盖范围、构建与运行方式、判定标准。
 > 面向：开发者修改代码后做回归验证。
 >
-> 相关文档：[`ARCHITECTURE.md`](ARCHITECTURE.md)（模块与数据流）、[`USAGE_GUIDE.md`](USAGE_GUIDE.md)（使用指南）。
+> 相关文档：[`ARCHITECTURE.md`](ARCHITECTURE.md)（模块与数据流）、[`API_REFERENCE.md`](API_REFERENCE.md)（接口契约）、[`USAGE_GUIDE.md`](USAGE_GUIDE.md)（使用指南）。
 
 ---
 

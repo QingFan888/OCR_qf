@@ -794,6 +794,7 @@ OCR_qf/
 | [`../QuickStart.md`](../QuickStart.md) | 快速上手：5 分钟跑通四种形态 |
 | 本文 `USAGE_GUIDE.md` | 四种形态完整使用指南（GUI/CLI/HTTP/DLL 同等深度 + 统一约定 + 构建部署 + 性能） |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 架构文档：分层设计、GUI 模块拆分、数据流、线程模型、关键常量 |
+| [`API_REFERENCE.md`](API_REFERENCE.md) | **API 参考**：HTTP 路由 / DLL 纯 C ABI / CLI 参数的完整契约、错误码、响应 JSON 字段表 |
 | [`TESTING.md`](TESTING.md) | 测试文档：单元测试清单、构建与运行方式、覆盖范围 |
 | [`decisions-engine-path.md`](decisions-engine-path.md) | 决策记录：引擎路径存「原始相对值」，仅在真正使用时解析 |
 | [`engines/onnx/README.md`](../engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、二次识别、性能、验证） |

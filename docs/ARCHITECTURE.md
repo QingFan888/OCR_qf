@@ -3,7 +3,7 @@
 > 本文档描述 OCR_qf 的**分层架构、模块划分、数据流与线程模型**，以及各层的关键常量与设计决策。
 > 面向：需要理解代码结构、新增功能或排查问题的开发者。
 >
-> 相关文档：[`USAGE_GUIDE.md`](USAGE_GUIDE.md)（使用指南）、[`TESTING.md`](TESTING.md)（测试）、[`engines/onnx/README.md`](../engines/onnx/README.md)（onnx 引擎细节）。
+> 相关文档：[`USAGE_GUIDE.md`](USAGE_GUIDE.md)（使用指南）、[`API_REFERENCE.md`](API_REFERENCE.md)（HTTP / DLL / CLI 接口契约）、[`TESTING.md`](TESTING.md)（测试）、[`engines/onnx/README.md`](../engines/onnx/README.md)（onnx 引擎细节）。
 
 ---
 
