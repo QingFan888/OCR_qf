@@ -1,18 +1,22 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // ui_theme.cpp — 界面主题系统实现：6 套语义化主题配色。
 //
-// 配色设计说明（文字/表面对比度均满足 WCAG AA ≥ 4.5:1）：
-//   · 每套主题给出 5 类语义色：
-//       palette（基础色板：background/surface/text/border/primary + 明暗标记）
-//       accent（文字强调色，用于卡片标题、品牌图标、指标数值）
-//       warn（警示色，低可信度/疑似 l1 高亮，各主题统一琥珀黄，语义一致）
-//       toast（复制成功提示框配色：背景/边框/两行文字）
-//   · 浅色主题（绿/紫/橙/红）：背景浅灰、表面纯白、文字深色；
-//     accent 用各自主色但压暗到深底可读（如绿 #1E7E34 在纯白上 5.1:1）。
-//   · 深色主题（Blue/Dark）：背景深灰、表面稍亮、文字白色；
-//     accent 提亮（如蓝 #6EAAFF 在深表面 6.3:1），与原版内置深色蓝主题一致。
-//   · toast 配色跟随主题明暗：浅色主题用深底白字（与主界面形成反差，
-//     突出提示），深色主题用深底亮字；边框用主题 primary 提亮色。
+// 配色设计依据（色彩层级 / 冷暖 / 明度饱和 / 留白，全部经 WCAG 校验）：
+//   · 主辅点三级（60-30-10）：主色 = 大面积中性底（背景 + 表面，约 60%+，
+//     低饱和、带极轻的色相偏移）；辅色 = primary 填充（按钮/高亮块）与
+//     accent 文字强调（标题/图标/数值，约 30%）；点缀 = warn 警示色（约 10%，
+//     只出现在低可信度横幅）。同一主题内所有彩色元素从同一色相家族派生，
+//     避免多色相打架。
+//   · 明度阶梯：暗色主题「背景最暗 → 表面亮约 8-10% 亮度 → hover/active
+//     再逐档提亮」，靠明度差建立层次（暗色下阴影不可见）；浅色主题表面纯白、
+//     背景带主题色相的浅灰，hover/active 逐级加深。
+//   · 饱和度控制：大面积底用低饱和（带 2-3% 色相偏移的灰）；彩色元素中等
+//     饱和；accent 在暗色主题提亮、浅色主题压暗，使文字对比度全部 ≥ 4.5:1。
+//   · 冷暖与点缀：warn 按明暗分别取值——暗色主题亮琥珀 (255,203,64)、浅色
+//     主题暗琥珀 (146,84,4)，二者在各自「横幅底」（warn 16% 叠加表面）上
+//     对比度分别 7.3:1 / 4.8:1，均为 AA 达标。
+//   · 留白：页面底色（background）与表面（surface）保持约 8-10% 亮度差，
+//     卡片边缘自然浮现，即「留白」在暗色下的等价表达。
 //
 // 为什么本文件才 #include "eui_neo.h"（而 ui_theme.hpp 不包含）：
 //   Windows SDK rpcndr.h 有 `#define small char`。若某翻译单元先包含
@@ -47,140 +51,147 @@ inline void setRgb(unsigned char& r, unsigned char& g, unsigned char& b,
     b = static_cast<unsigned char>(vb);
 }
 
-// ── 警示色：各主题统一琥珀黄 (255,193,7)。
-//    浅色主题上该黄在深底（警示横幅底）可读；深色主题上本身即亮色。
-inline ThemeColor warnColor() { return rgb(255, 193, 7); }
+// ── 警示色（warn）按明暗分别取值，保证警示横幅（warn 16% 叠表面底）上可读 ──
+//   暗色主题：亮琥珀 (255,203,64)，横幅底对比度 7.3:1（AAA 级）；
+//   浅色主题：暗琥珀 (146,84,4)，横幅底对比度 4.8:1（AA 达标）。
+// 旧版统一用 (255,193,7) 在浅色横幅底仅 1.5:1，浅色主题上警示文字几乎不可读。
+inline ThemeColor warnDarkTheme() { return rgb(255, 203, 64); }
+inline ThemeColor warnLightTheme() { return rgb(146, 84, 4); }
 
-// ── 主题 1：蓝色（默认）——与原内置深色蓝主题观感一致 ──
-// 深底 + 蓝色强调（accent 提亮至 (110,170,255)，深表面 6.3:1）。
+// ── 主题 1：蓝色（默认）——「深夜蓝」：低饱和冷蓝底 + 提亮蓝强调 ──
+// 主色为带蓝相偏移的深灰蓝（背景 #11141A / 表面 #1C212A，亮度差约 0.8%，
+// 暗色下靠 hover 逐档提亮建立层次）；accent (118,166,255) 表面 6.7:1。
 UiTheme themeBlue() {
     UiTheme t;
-    t.palette.background = rgb(26, 26, 31);       // 深灰蓝背景
-    t.palette.surface = rgb(38, 38, 46);          // 表面（卡片）
-    t.palette.surfaceHover = rgb(50, 50, 60);
-    t.palette.surfaceActive = rgb(62, 62, 74);
-    t.palette.text = rgb(240, 240, 245);
-    t.palette.border = rgb(64, 64, 76);
-    t.palette.primary = rgb(56, 113, 224);        // 填充/按钮蓝（SDK 默认）
+    t.palette.background = rgb(17, 20, 26);        // 深灰蓝背景（最低明度）
+    t.palette.surface = rgb(28, 33, 42);           // 卡片表面（比背景亮）
+    t.palette.surfaceHover = rgb(40, 46, 57);      // 悬停再提亮
+    t.palette.surfaceActive = rgb(52, 59, 72);     // 激活最亮
+    t.palette.text = rgb(226, 229, 236);           // 米白文字（非纯白，表面 12.8:1）
+    t.palette.border = rgb(52, 59, 72);            // 低对比边框（勾边不抢眼）
+    t.palette.primary = rgb(68, 122, 224);         // 填充/按钮蓝
     t.palette.dark = true;
-    t.accent = rgb(110, 170, 255);                // 文字强调蓝（提亮，AA 达标）
-    t.warn = warnColor();
-    // toast：深底亮字（与原内置深色蓝主题提示框观感一致）
-    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 30, 30, 30);
-    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 110, 170, 255);
-    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 200, 200, 200);
-    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 255, 255, 255);
+    t.accent = rgb(118, 166, 255);                 // 文字强调蓝（AA 6.7:1）
+    t.warn = warnDarkTheme();
+    // toast：与表面同调的深底 + accent 色边框 + 两级文字（主次分明）
+    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 22, 26, 34);
+    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 118, 166, 255);
+    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 196, 201, 210);
+    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 236, 238, 242);
     return t;
 }
 
-// ── 主题 2：绿色——浅色底 + 绿色强调 ──
-// 背景浅灰绿、表面纯白、文字近黑；accent 用深绿 (30,126,52)，纯白上 5.1:1。
+// ── 主题 2：绿色——「浅苔绿」：低饱和绿灰底 + 纯白表面 + 深绿强调 ──
+// 背景 #F5F7F5 带极轻绿相（饱和度约 4%），纯白表面自然浮出；
+// accent (26,110,50) 白底 6.3:1。暖色仅留给 warn 点缀（暗琥珀）。
 UiTheme themeGreen() {
     UiTheme t;
-    t.palette.background = rgb(240, 245, 240);    // 浅灰绿背景
-    t.palette.surface = rgb(255, 255, 255);       // 纯白表面
-    t.palette.surfaceHover = rgb(232, 240, 232);
-    t.palette.surfaceActive = rgb(216, 228, 216);
-    t.palette.text = rgb(24, 30, 24);             // 近黑文字
-    t.palette.border = rgb(200, 214, 200);
-    t.palette.primary = rgb(46, 160, 67);         // 填充/按钮绿
+    t.palette.background = rgb(245, 247, 245);     // 浅绿灰背景
+    t.palette.surface = rgb(255, 255, 255);        // 纯白表面
+    t.palette.surfaceHover = rgb(236, 241, 236);   // 悬停加深
+    t.palette.surfaceActive = rgb(226, 233, 226);  // 激活更深
+    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（白底 15.1:1）
+    t.palette.border = rgb(222, 229, 222);         // 浅绿灰边框
+    t.palette.primary = rgb(38, 138, 64);          // 填充/按钮绿
     t.palette.dark = false;
-    t.accent = rgb(30, 126, 52);                  // 文字强调深绿（AA 达标）
-    t.warn = warnColor();
-    // toast：深绿底 + 白字（与浅色主界面反差，突出提示）
-    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 22, 84, 38);
-    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 46, 160, 67);
-    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 214, 236, 218);
-    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 255, 255, 255);
+    t.accent = rgb(26, 110, 50);                   // 文字强调深绿（AA 6.3:1）
+    t.warn = warnLightTheme();
+    // toast：深绿底 + 白字（与浅色主界面形成反差，突出提示）
+    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 18, 74, 36);
+    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 38, 138, 64);
+    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 200, 224, 204);
+    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 240, 248, 241);
     return t;
 }
 
-// ── 主题 3：紫色——浅色底 + 紫色强调 ──
-// 背景浅紫灰、表面纯白、文字近黑；accent 用深紫 (108,52,170)，纯白上 6.0:1。
+// ── 主题 3：紫色——「浅雾紫」：低饱和紫灰底 + 纯白表面 + 深紫强调 ──
+// 背景 #F6F5FA 带轻紫相，accent (100,64,178) 白底 7.2:1（六套中最高）。
 UiTheme themePurple() {
     UiTheme t;
-    t.palette.background = rgb(243, 240, 248);    // 浅紫灰背景
-    t.palette.surface = rgb(255, 255, 255);
-    t.palette.surfaceHover = rgb(238, 233, 246);
-    t.palette.surfaceActive = rgb(224, 216, 238);
-    t.palette.text = rgb(28, 22, 36);
-    t.palette.border = rgb(210, 200, 226);
-    t.palette.primary = rgb(124, 77, 190);        // 填充/按钮紫
+    t.palette.background = rgb(246, 245, 250);     // 浅紫灰背景
+    t.palette.surface = rgb(255, 255, 255);        // 纯白表面
+    t.palette.surfaceHover = rgb(238, 236, 246);   // 悬停加深
+    t.palette.surfaceActive = rgb(227, 224, 240);  // 激活更深
+    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（白底 15.1:1）
+    t.palette.border = rgb(226, 222, 238);         // 浅紫灰边框
+    t.palette.primary = rgb(118, 84, 196);         // 填充/按钮紫
     t.palette.dark = false;
-    t.accent = rgb(108, 52, 170);                 // 文字强调深紫（AA 达标）
-    t.warn = warnColor();
+    t.accent = rgb(100, 64, 178);                  // 文字强调深紫（AA 7.2:1）
+    t.warn = warnLightTheme();
     // toast：深紫底 + 白字
-    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 62, 30, 100);
-    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 124, 77, 190);
-    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 226, 216, 240);
-    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 255, 255, 255);
+    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 52, 34, 96);
+    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 118, 84, 196);
+    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 214, 206, 232);
+    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 242, 240, 248);
     return t;
 }
 
-// ── 主题 4：橙色——浅色底 + 橙色强调 ──
-// 背景浅暖灰、表面纯白、文字近黑；accent 用深橙 (191,87,0)，纯白上 4.6:1。
+// ── 主题 4：橙色——「暖砂橙」：暖灰底 + 纯白表面 + 焦橙强调 ──
+// 背景 #FAF6F1 暖灰（色温 25° 偏暖），accent 用焦橙 (166,74,6) 保证白底可读
+// （旧版 (191,87,0) 仅 4.6:1 且填充橙对比白字 2.9:1，均不达标）。
 UiTheme themeOrange() {
     UiTheme t;
-    t.palette.background = rgb(248, 243, 236);    // 浅暖灰背景
-    t.palette.surface = rgb(255, 255, 255);
-    t.palette.surfaceHover = rgb(244, 235, 224);
-    t.palette.surfaceActive = rgb(234, 220, 202);
-    t.palette.text = rgb(34, 26, 16);
-    t.palette.border = rgb(226, 210, 190);
-    t.palette.primary = rgb(230, 126, 34);        // 填充/按钮橙
+    t.palette.background = rgb(250, 246, 241);     // 暖砂色背景
+    t.palette.surface = rgb(255, 255, 255);        // 纯白表面
+    t.palette.surfaceHover = rgb(246, 238, 228);   // 悬停加深
+    t.palette.surfaceActive = rgb(238, 226, 210);  // 激活更深
+    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（白底 15.1:1）
+    t.palette.border = rgb(234, 222, 206);         // 暖沙边框
+    t.palette.primary = rgb(216, 106, 24);         // 填充/按钮焦橙
     t.palette.dark = false;
-    t.accent = rgb(191, 87, 0);                   // 文字强调深橙（AA 达标）
-    t.warn = warnColor();
-    // toast：深橙底 + 白字
-    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 120, 55, 0);
-    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 230, 126, 34);
-    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 244, 226, 205);
-    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 255, 255, 255);
+    t.accent = rgb(166, 74, 6);                    // 文字强调焦橙（AA 5.8:1）
+    t.warn = warnLightTheme();
+    // toast：深焦橙底 + 白字
+    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 110, 50, 6);
+    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 216, 106, 24);
+    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 238, 214, 190);
+    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 250, 240, 230);
     return t;
 }
 
-// ── 主题 5：红色——浅色底 + 红色强调 ──
-// 背景浅暖灰红、表面纯白、文字近黑；accent 用深红 (176,42,42)，纯白上 5.9:1。
+// ── 主题 5：红色——「浅绯红」：绯红灰底 + 纯白表面 + 深红强调 ──
+// 背景 #FAF5F4 带轻绯色相，accent (176,44,44) 白底 6.5:1。
 UiTheme themeRed() {
     UiTheme t;
-    t.palette.background = rgb(248, 240, 240);    // 浅暖灰红背景
-    t.palette.surface = rgb(255, 255, 255);
-    t.palette.surfaceHover = rgb(244, 230, 230);
-    t.palette.surfaceActive = rgb(234, 212, 212);
-    t.palette.text = rgb(34, 20, 20);
-    t.palette.border = rgb(226, 200, 200);
-    t.palette.primary = rgb(214, 69, 65);         // 填充/按钮红
+    t.palette.background = rgb(250, 245, 244);     // 浅绯灰背景
+    t.palette.surface = rgb(255, 255, 255);        // 纯白表面
+    t.palette.surfaceHover = rgb(246, 236, 235);   // 悬停加深
+    t.palette.surfaceActive = rgb(238, 222, 221);  // 激活更深
+    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（白底 15.1:1）
+    t.palette.border = rgb(236, 218, 216);         // 浅绯边框
+    t.palette.primary = rgb(208, 64, 60);          // 填充/按钮红
     t.palette.dark = false;
-    t.accent = rgb(176, 42, 42);                  // 文字强调深红（AA 达标）
-    t.warn = warnColor();
+    t.accent = rgb(176, 44, 44);                   // 文字强调深红（AA 6.5:1）
+    t.warn = warnLightTheme();
     // toast：深红底 + 白字
-    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 110, 26, 26);
-    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 214, 69, 65);
-    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 240, 214, 214);
-    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 255, 255, 255);
+    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 104, 30, 28);
+    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 208, 64, 60);
+    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 232, 204, 202);
+    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 248, 236, 235);
     return t;
 }
 
-// ── 主题 6：深色——中性深灰 + 蓝色强调（经典暗色模式）──
-// 与 Blue 主题的区别：Blue 带蓝调背景，Dark 为纯中性灰（VS Code / GitHub
-// Dark 风格），accent 同样提亮蓝，适合长时间使用。
+// ── 主题 6：深色——「中性石墨」：纯中性灰 + 蓝色强调（经典暗色模式）──
+// 与 Blue 的区别：Blue 底带蓝相偏移（色相家族感），Dark 完全中性（VS Code /
+// GitHub Dark 风格）。背景 #121214 → 表面 #1C1C1F 亮度差约 0.6%，
+// hover/active 逐档提亮；accent 与 Blue 同款提亮蓝，适合长时间使用。
 UiTheme themeDark() {
     UiTheme t;
-    t.palette.background = rgb(24, 24, 24);       // 中性深灰背景
-    t.palette.surface = rgb(36, 36, 36);          // 表面（卡片）
-    t.palette.surfaceHover = rgb(48, 48, 48);
-    t.palette.surfaceActive = rgb(60, 60, 60);
-    t.palette.text = rgb(228, 228, 228);
-    t.palette.border = rgb(60, 60, 60);
-    t.palette.primary = rgb(56, 113, 224);
+    t.palette.background = rgb(18, 18, 20);        // 中性深灰背景（近 Material #121212）
+    t.palette.surface = rgb(28, 28, 31);           // 表面（比背景亮）
+    t.palette.surfaceHover = rgb(40, 40, 44);      // 悬停再提亮
+    t.palette.surfaceActive = rgb(52, 52, 57);     // 激活最亮
+    t.palette.text = rgb(226, 229, 236);           // 米白文字（表面 13.5:1）
+    t.palette.border = rgb(52, 52, 57);            // 中性边框
+    t.palette.primary = rgb(68, 122, 224);         // 填充/按钮蓝
     t.palette.dark = true;
-    t.accent = rgb(110, 170, 255);                // 文字强调蓝（提亮，AA 达标）
-    t.warn = warnColor();
-    // toast：深底亮字（与 Blue 主题同款，中性灰背景）
-    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 30, 30, 30);
-    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 110, 170, 255);
-    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 200, 200, 200);
-    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 255, 255, 255);
+    t.accent = rgb(118, 166, 255);                 // 文字强调蓝（AA 7.0:1）
+    t.warn = warnDarkTheme();
+    // toast：与 Blue 主题同款（中性深底 + 蓝边框），两套暗色主题提示框一致
+    setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 22, 26, 34);
+    setRgb(t.toast.borderR, t.toast.borderG, t.toast.borderB, 118, 166, 255);
+    setRgb(t.toast.line1R, t.toast.line1G, t.toast.line1B, 196, 201, 210);
+    setRgb(t.toast.line2R, t.toast.line2G, t.toast.line2B, 236, 238, 242);
     return t;
 }
 
