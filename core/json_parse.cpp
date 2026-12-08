@@ -4,8 +4,12 @@
 // 实现要点：
 //   - 单趟扫描，游标 i 只前进，不做回溯（对象/数组整体跳过时也是顺序消费）；
 //   - 字符串解析集中在 parseString()，转义与 \uXXXX → UTF-8 在此统一处理；
-//   - 数字/字面量按「贪婪取合法字符集」处理，不做严格数值校验
-//     （本项目字段值为 engine/backend/语种等标识符，数值合法性由业务层判断）；
+//   - 字面量分支校验 JSON 语法：true/false/null 只接受精确匹配，数字按
+//     RFC 8259 number 语法校验（可选负号、整数部分、可选小数、可选指数，
+//     拒绝前导零、尾随小数点、NaN/Inf 等）；其余（如裸标识符）判非法。
+//     校验只覆盖「语法合法」，数值大小/范围仍由业务层判断——例如
+//     {"port": 99999999999999999999} 语法合法但业务 atoi 会溢出，
+//     这类防护在各自消费点（C2/C5）处理；
 //   - 深度上限 kMaxDepth 防御畸形输入导致的深递归（本项目请求体极浅，
 //     8 层足够，超限直接判语法错误而不是栈溢出）。
 #include "json_parse.hpp"
@@ -39,6 +43,44 @@ int hex4(const std::string& s, size_t i) {
         v = (v << 4) | d;
     }
     return v;
+}
+
+// 字面量 / 数字语法校验（C3，2026-12-08）。
+// 只校验「语法合法」，不校验数值大小/范围——范围防护在消费点处理。
+// 语法（RFC 8259）：
+//   · true / false / null：精确匹配；
+//   · number：[-]? 整数部分（0 或 [1-9][0-9]*，禁止前导零）
+//             [ '.' [0-9]+ ]（有 '.' 必须带至少一位数字）
+//             [ ('e'|'E') ['+'|'-'] [0-9]+ ]（有指数必须带数字）。
+// 其余（裸标识符、NaN、Inf、尾随小数点如 "1." 等）判非法。
+bool isValidLiteral(const std::string& v) {
+    if (v == "true" || v == "false" || v == "null") return true;
+    if (v.empty()) return false;
+    size_t i = 0;
+    if (v[0] == '-') ++i;
+    if (i >= v.size()) return false;
+    // 整数部分
+    if (v[i] == '0') {
+        ++i;
+    } else if (v[i] >= '1' && v[i] <= '9') {
+        while (i < v.size() && v[i] >= '0' && v[i] <= '9') ++i;
+    } else {
+        return false;  // 负号后无数字、或以非法字符开头
+    }
+    // 小数部分：有 '.' 必须带至少一位数字
+    if (i < v.size() && v[i] == '.') {
+        ++i;
+        if (i >= v.size() || v[i] < '0' || v[i] > '9') return false;
+        while (i < v.size() && v[i] >= '0' && v[i] <= '9') ++i;
+    }
+    // 指数部分：有 e/E 必须带（可选符号 +）至少一位数字
+    if (i < v.size() && (v[i] == 'e' || v[i] == 'E')) {
+        ++i;
+        if (i < v.size() && (v[i] == '+' || v[i] == '-')) ++i;
+        if (i >= v.size() || v[i] < '0' || v[i] > '9') return false;
+        while (i < v.size() && v[i] >= '0' && v[i] <= '9') ++i;
+    }
+    return i == v.size();
 }
 
 // 码点 → UTF-8（不含代理对合并； lone surrogate 按原码点输出，
@@ -209,7 +251,7 @@ private:
             }
             return false;  // 未闭合
         }
-        // 字面量 / 数字：贪婪消费到下一个结构分隔符或空白。
+        // 字面量 / 数字：贪婪消费到下一个结构分隔符或空白，再做语法校验。
         const size_t start = i_;
         while (i_ < s_.size()) {
             const char d = s_[i_];
@@ -218,7 +260,7 @@ private:
         }
         if (i_ == start) return false;
         out = s_.substr(start, i_ - start);
-        return true;
+        return isValidLiteral(out);
     }
 
     const std::string& s_;

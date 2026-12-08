@@ -117,6 +117,31 @@ void testParseBody() {
     auto inStr = hu::parseBody("{\"a\":\"text\\\":\\\"hack\"}");
     check(inStr.ok, "escaped quotes in value accepted");
     check(hu::jsonField(inStr, "text").empty(), "key-like text inside value ignored");
+    // ── 字面量/数字语法校验（C3，2026-12-08）──
+    // 合法：整数、负数、小数、指数、科学计数、true/false/null
+    auto litOk = hu::parseBody("{\"a\":1,\"b\":-2,\"c\":1.5,\"d\":1e3,\"e\":-1.2E-4,"
+                               "\"f\":true,\"g\":false,\"h\":null}");
+    check(litOk.ok, "valid literals accepted");
+    check(hu::jsonField(litOk, "a") == "1", "integer raw");
+    check(hu::jsonField(litOk, "b") == "-2", "negative number raw");
+    check(hu::jsonField(litOk, "c") == "1.5", "fraction raw");
+    check(hu::jsonField(litOk, "e") == "-1.2E-4", "scientific raw");
+    check(hu::jsonField(litOk, "f") == "true", "true literal");
+    check(hu::jsonField(litOk, "g") == "false", "false literal");
+    check(hu::jsonField(litOk, "h").empty(), "null -> empty via findValue");
+    // 非法：前导零、尾随小数点、NaN/Inf、裸标识符、负号后无数字
+    check(!hu::parseBody("{\"a\":01}").ok, "leading zero rejected");
+    check(!hu::parseBody("{\"a\":1.}").ok, "trailing dot rejected");
+    check(!hu::parseBody("{\"a\":.5}").ok, "leading dot rejected");
+    check(!hu::parseBody("{\"a\":1e}").ok, "exponent without digits rejected");
+    check(!hu::parseBody("{\"a\":NaN}").ok, "NaN rejected");
+    check(!hu::parseBody("{\"a\":Inf}").ok, "Inf rejected");
+    check(!hu::parseBody("{\"a\":abc}").ok, "bare identifier rejected");
+    check(!hu::parseBody("{\"a\":-}").ok, "lone minus rejected");
+    check(!hu::parseBody("{\"a\":--1}").ok, "double minus rejected");
+    // 语法合法但数值巨大（C3 只防语法，范围由消费点处理）：仍应通过
+    auto big = hu::parseBody("{\"port\":99999999999999999999}");
+    check(big.ok, "syntactically valid huge number accepted (range is consumer's job)");
 }
 
 // ── findHeaderLineStart ──
