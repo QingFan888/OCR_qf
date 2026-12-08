@@ -395,6 +395,54 @@ int main() {
               "case15m: valid ui values round-trip stable");
     }
 
+    // ── 用例 16：external.http.port 格式校验（2026-12-08，C2）──
+    // 非法（非数字/越界/前导零/空）→ validateConfig 回落默认 8080；
+    // 合法值原样通过；saveConfig 兜底；loadConfig 全链路。
+    {
+        check(validHttpPort("8080"), "case16a: valid 8080");
+        check(validHttpPort("1"), "case16b: valid lower bound 1");
+        check(validHttpPort("65535"), "case16c: valid upper bound 65535");
+        check(!validHttpPort("0"), "case16d: 0 rejected (below min)");
+        check(!validHttpPort("65536"), "case16e: 65536 rejected (above max)");
+        check(!validHttpPort("99999"), "case16f: 99999 rejected");
+        check(!validHttpPort("abc"), "case16g: non-numeric rejected");
+        check(!validHttpPort(""), "case16h: empty rejected");
+        check(!validHttpPort("08080"), "case16i: leading zero rejected");
+        check(!validHttpPort("-1"), "case16j: negative rejected");
+        check(!validHttpPort("8080 "), "case16k: trailing space rejected");
+        check(!validHttpPort("80 80"), "case16l: embedded space rejected");
+
+        // loadConfig：非法端口在 load 后被钳制为默认
+        writeIni(iniPath, "external.http.port=abc\n");
+        AppConfig c;
+        bool ok = loadConfig(iniPath, c);
+        check(ok, "case16m: loadConfig succeeds with bad port");
+        check(c.external_http_port == "8080", "case16n: bad port -> default 8080 on load");
+
+        writeIni(iniPath, "external.http.port=99999\n");
+        AppConfig c2;
+        bool ok2 = loadConfig(iniPath, c2);
+        check(ok2 && c2.external_http_port == "8080",
+              "case16o: out-of-range port -> default 8080 on load");
+
+        // 合法值 round-trip
+        writeIni(iniPath, "external.http.port=9090\n");
+        AppConfig c3;
+        bool ok3 = loadConfig(iniPath, c3);
+        check(ok3 && c3.external_http_port == "9090",
+              "case16p: valid port round-trip stable");
+
+        // saveConfig 兜底：代码写入非法端口 → 落盘默认
+        AppConfig bad;
+        bad.external_http_port = "not-a-port";
+        bool ok4 = saveConfig(iniPath, bad);
+        check(ok4, "case16q: saveConfig succeeds with bad port");
+        AppConfig back;
+        bool ok5 = loadConfig(iniPath, back);
+        check(ok5 && back.external_http_port == "8080",
+              "case16r: saved bad port clamped to default on disk");
+    }
+
     std::remove(iniPath.c_str());
     std::printf("\n=== %d failure(s) ===\n", g_fail);
     return g_fail == 0 ? 0 : 1;

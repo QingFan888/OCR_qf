@@ -186,6 +186,19 @@ float  clampFontSize(float v);                    // 钳 10~40
 float  clampToastDuration(float v);               // 0=不弹；正数钳 0~10
 float  clampToastFontSize(float v);               // 钳 8~48
 
+// ── external.http.port 格式校验（2026-12-08，C2）──
+// 该字段存为字符串（UI 输入框绑定），HTTP 服务用 atoi 解析：
+// 用户写 external.http.port=abc 时 atoi 返回 0，静默回落默认 8080。
+// 本函数校验「合法数字且 1~65535」，非法时调用方回落默认并提示；
+// validateConfig 在 load/save 双入口自动调用（与 clamp* 同一兜底模式）。
+inline constexpr int kHttpPortMin = 1;            // external.http.port 下限
+inline constexpr int kHttpPortMax = 65535;        // external.http.port 上限
+inline constexpr int kHttpPortDefault = 8080;     // 缺省端口（config.example.ini 同值）
+
+// 校验端口字符串：返回 true 表示合法（1~65535 的纯数字）；
+// false 表示非法（空/非数字/越界），调用方应回落 kHttpPortDefault。
+bool validHttpPort(const std::string& portStr);
+
 // 整体校验：把 cfg 的全部数值字段收敛到合法域（原地修改）。
 // GUI/CLI/HTTP/DLL 共用；loadConfig / saveConfig 内部已自动调用，
 // 仅在需要显式校验（如测试、外部注入配置）时直接调用。

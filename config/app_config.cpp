@@ -132,6 +132,21 @@ float clampToastFontSize(float v) {
     return std::max(kClampToastFsMin, std::min(kClampToastFsMax, v));
 }
 
+// ── external.http.port 格式校验（2026-12-08，C2）──
+bool validHttpPort(const std::string& portStr) {
+    // 规则：纯数字（无前导零/空白/符号）、1~65535。
+    // 与 core/url_utils.hpp 的 parseUrlPort 同源：越界/前导零/非数字判非法。
+    if (portStr.empty()) return false;
+    if (portStr.size() > 1 && portStr[0] == '0') return false;  // 前导零
+    long v = 0;
+    for (char c : portStr) {
+        if (c < '0' || c > '9') return false;  // 非数字（含负号/空格/字母）
+        v = v * 10 + (c - '0');
+        if (v > kHttpPortMax) return false;    // 提前防溢出
+    }
+    return v >= kHttpPortMin && v <= kHttpPortMax;
+}
+
 void validateConfig(AppConfig& cfg) {
     // 数值字段（其余字段无合法域概念，不做处理）：
     cfg.det_tile_size        = clampTileSize(cfg.det_tile_size);
@@ -150,6 +165,10 @@ void validateConfig(AppConfig& cfg) {
     else                                         cfg.toast_font_size_line1 = 11.0f;
     if (std::isfinite(cfg.toast_font_size))      cfg.toast_font_size = clampToastFontSize(cfg.toast_font_size);
     else                                         cfg.toast_font_size = 12.0f;
+    // external.http.port（2026-12-08，C2）：字符串字段，非法（非数字/越界）
+    // 回落默认 8080。该字段存为字符串供 UI 输入框绑定，但落盘/消费前
+    // 必须保证合法——否则 HTTP 服务 atoi 后静默回落，用户无感知。
+    if (!validHttpPort(cfg.external_http_port)) cfg.external_http_port = std::to_string(kHttpPortDefault);
 }
 
 // 从 key=value 文本文件加载配置

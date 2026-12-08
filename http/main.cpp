@@ -341,8 +341,18 @@ int main(int argc, char** argv) {
     // ── 服务地址：config.ini 的 external.http.port/bind 作为默认值，
     // 命令行 --port / --bind 优先级更高（仅当显式传参时才覆盖）。──
     if (!portFromCli) {
-        const int p = atoi(g_cfg.external_http_port.c_str());
-        if (p > 0 && p <= 65535) sc.port = p;
+        // C2（2026-12-08）：配置端口非法时显式提示并回落默认 8080，
+        // 不再静默吞掉（旧实现 atoi("abc")==0 → 无提示回落，用户无感知）。
+        // validateConfig 已保证 loadConfig 后该字段合法，此处双保险。
+        if (ocr_qf::validHttpPort(g_cfg.external_http_port)) {
+            sc.port = atoi(g_cfg.external_http_port.c_str());
+        } else {
+            ocr_qf::cli::print(
+                "警告: external.http.port 配置非法（'" + g_cfg.external_http_port +
+                "'），已回落默认端口 " + std::to_string(ocr_qf::kHttpPortDefault) + "。\n"
+                "      请检查 config.ini 该键：需为 1~65535 的纯数字。\n");
+            sc.port = ocr_qf::kHttpPortDefault;
+        }
     }
     if (!bindFromCli && !g_cfg.external_http_bind.empty()) {
         sc.bind = g_cfg.external_http_bind;
