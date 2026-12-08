@@ -7,6 +7,8 @@
 //           且 blocks 的 confidence 按 %.4f 格式化。
 //   用例 4：blocksToJson——多块逗号分隔、box 数组格式、文本转义。
 //   用例 5：toTranslateJson——纯翻译结果字段。
+//   用例 6：名称表与枚举的契约——kEngineNames/kBackendNames 项数须等于对应
+//           枚举项数（防 HTTP/CLI 校验循环上界再次失配，2026-12-08 的 onnx bug）。
 // 注意：SessionResult 是纯数据结构，序列化无副作用，可直接构造断言。
 #include "core/session.hpp"
 
@@ -24,6 +26,16 @@ static void checkHas(const std::string& s, const std::string& sub, const char* w
     if (!ok) {
         printf("       missing: %s\n", sub.c_str());
         printf("       in: %s\n", s.c_str());
+        ++g_fail;
+    }
+}
+// 精确字符串相等断言（用例 6 的名称表契约需要，避免 find 的子串误判）
+static void checkEqStr(const std::string& got, const std::string& want, const char* what) {
+    bool ok = (got == want);
+    printf("[%s] %s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) {
+        printf("       got:  %s\n", got.c_str());
+        printf("       want: %s\n", want.c_str());
         ++g_fail;
     }
 }
@@ -139,6 +151,37 @@ int main() {
         checkHas(j, "\"source_lang\":\"en\"", "case5e: source_lang");
         checkHas(j, "\"target_lang\":\"zh\"", "case5f: target_lang");
         checkHas(j, "\"translate_ms\":33", "case5g: translate_ms");
+    }
+
+    // ── 用例 6：名称表与枚举的契约（2026-12-08）──
+    // 根因：HTTP 侧的引擎校验曾写死 k < 3，而 kEngineNames 有 4 项，
+    // 导致 "onnx" 匹配不上、被误报「未知引擎」400（CLI 用 k < 4 才正常）。
+    // 这里把「名字表项数 == 枚举值个数」钉成断言：今后增删引擎/后端时，
+    // 本用例会立刻失败，提醒同步校验循环的上界（现用 sizeof 推导，已自适应）。
+    {
+        constexpr int kEngineCount = static_cast<int>(
+            sizeof(ocr_qf::kEngineNames) / sizeof(ocr_qf::kEngineNames[0]));
+        constexpr int kBackendCount = static_cast<int>(
+            sizeof(ocr_qf::kBackendNames) / sizeof(ocr_qf::kBackendNames[0]));
+        // 枚举项数：末尾值 + 1（enum 从 0 连续编号）
+        constexpr int kEngineEnumCount = static_cast<int>(ocr_qf::EngineType::Onnx) + 1;
+        constexpr int kBackendEnumCount = static_cast<int>(ocr_qf::TranslateBackend::LlamaCpp) + 1;
+
+        check(kEngineCount == kEngineEnumCount,
+              "case6a: 引擎名字表项数 == EngineType 枚举项数");
+        check(kBackendCount == kBackendEnumCount,
+              "case6b: 后端名字表项数 == TranslateBackend 枚举项数");
+        checkEqStr(std::string(ocr_qf::kEngineNames[3]), std::string("onnx"),
+                "case6c: 索引 3 是 onnx（旧实现 k<3 会漏掉它）");
+        checkEqStr(std::string(ocr_qf::kBackendNames[3]), std::string("llamacpp"),
+                "case6d: 索引 3 是 llamacpp");
+        // 名字表内容本身（供 HTTP/CLI 校验循环与文档共同依赖）
+        checkEqStr(std::string(ocr_qf::kEngineNames[0]), std::string("tiny"), "case6e: [0]=tiny");
+        checkEqStr(std::string(ocr_qf::kEngineNames[1]), std::string("paddle"), "case6f: [1]=paddle");
+        checkEqStr(std::string(ocr_qf::kEngineNames[2]), std::string("ai"), "case6g: [2]=ai");
+        checkEqStr(std::string(ocr_qf::kBackendNames[0]), std::string("mymemory"), "case6h: [0]=mymemory");
+        checkEqStr(std::string(ocr_qf::kBackendNames[1]), std::string("onlineapi"), "case6i: [1]=onlineapi");
+        checkEqStr(std::string(ocr_qf::kBackendNames[2]), std::string("localhttp"), "case6j: [2]=localhttp");
     }
 
     printf("=== %s (%d failures) ===\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail);

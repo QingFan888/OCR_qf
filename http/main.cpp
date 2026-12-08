@@ -133,8 +133,12 @@ std::string doOcr(const hu::ParsedBody& body, bool withTranslate) {
 
     std::string eng = hu::jsonField(body, "engine");
     if (!eng.empty()) {
+        // 循环上界必须与 kEngineNames 的项数一致（当前 4 项：tiny/paddle/ai/onnx）。
+        // 旧实现写死 k < 3，导致 "onnx" 永远匹配不上、被误报为「未知引擎」400，
+        // 与 CLI 侧（cli/main.cpp 用 k < 4）行为不一致（2026-12-08 修复）。
         bool ok = false;
-        for (int k = 0; k < 3; ++k)
+        constexpr int kEngineCount = static_cast<int>(sizeof(ocr_qf::kEngineNames) / sizeof(ocr_qf::kEngineNames[0]));
+        for (int k = 0; k < kEngineCount; ++k)
             if (eng == ocr_qf::kEngineNames[k]) { cfg.engine = static_cast<ocr_qf::EngineType>(k); ok = true; }
         if (!ok) return hu::jsonError("未知引擎 '" + eng + "'", 400);
     }
@@ -173,8 +177,10 @@ std::string doTranslate(const hu::ParsedBody& body) {
     ocr_qf::AppConfig cfg = g_cfg;
     std::string bk = hu::jsonField(body, "backend");
     if (!bk.empty()) {
+        // 同上：用 sizeof 推导项数，避免将来增删后端时上界再次失配。
         bool ok = false;
-        for (int k = 0; k < 4; ++k)
+        constexpr int kBackendCount = static_cast<int>(sizeof(ocr_qf::kBackendNames) / sizeof(ocr_qf::kBackendNames[0]));
+        for (int k = 0; k < kBackendCount; ++k)
             if (bk == ocr_qf::kBackendNames[k]) { cfg.translate_backend = static_cast<ocr_qf::TranslateBackend>(k); ok = true; }
         if (!ok) return hu::jsonError("未知翻译后端 '" + bk + "'", 400);
     }

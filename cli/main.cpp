@@ -106,8 +106,11 @@ bool parseArgs(int argc, char** argv, Options& opt) {
         else if (a == "--engine") {
             std::string v = needValue("--engine");
             if (v.empty()) return false;
+            // 上界由 kEngineNames 推导，避免增删枚举时硬编码上界失配
+            //（HTTP 侧曾因写死 k < 3 漏掉 onnx，2026-12-08 修复）。
             bool ok = false;
-            for (int k = 0; k < 4; ++k)
+            constexpr int kEngineCount = static_cast<int>(sizeof(ocr_qf::kEngineNames) / sizeof(ocr_qf::kEngineNames[0]));
+            for (int k = 0; k < kEngineCount; ++k)
                 if (v == ocr_qf::kEngineNames[k]) { opt.engineIdx = k; ok = true; }
             if (!ok) { ocr_qf::cli::print("错误: 未知引擎 '" + v + "'\n"); return false; }
         }
@@ -115,7 +118,8 @@ bool parseArgs(int argc, char** argv, Options& opt) {
             std::string v = needValue("--backend");
             if (v.empty()) return false;
             bool ok = false;
-            for (int k = 0; k < 4; ++k)
+            constexpr int kBackendCount = static_cast<int>(sizeof(ocr_qf::kBackendNames) / sizeof(ocr_qf::kBackendNames[0]));
+            for (int k = 0; k < kBackendCount; ++k)
                 if (v == ocr_qf::kBackendNames[k]) { opt.backendIdx = k; ok = true; }
             if (!ok) { ocr_qf::cli::print("错误: 未知翻译后端 '" + v + "'\n"); return false; }
         }
