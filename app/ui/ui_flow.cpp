@@ -478,7 +478,7 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                         std::chrono::steady_clock::now() - tStop0).count();
                 }
                 g_engine = ocr_qf::createOcrEngine(rcfg);
-                const auto tStart = std::chrono::steady_clock::now();
+                const auto tEngineStart = std::chrono::steady_clock::now();
                 if (!g_engine->start(rcfg)) {
                     status = "错误：OCR 引擎启动失败 (" + g_engine->name() + ")";
                     g_engine.reset();
@@ -487,7 +487,7 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                     return;
                 }
                 engineStartMs = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - tStart).count();
+                    std::chrono::steady_clock::now() - tEngineStart).count();
                 g_engineIdx = idx;
                 g_engineModel = modelPath;
                 g_enginePython = pythonPath;

@@ -91,18 +91,30 @@ int main() {
         c.rec_refine_threshold = 5.0;       // 越上界 → 0.99
         c.rec_intra_threads = -7;           // 负值 → 0（自动）
         c.rec_graph_opt = 3;                // 非法 → 0
+        c.font_size = 1000.0f;             // UI 越界（C1）→ 40
+        c.toast_duration_sec = 999.0f;     // UI 越界（C1）→ 10
+        c.toast_font_size_line1 = -5.0f;   // UI 越界（C1）→ 8
+        c.toast_font_size = 100.0f;        // UI 越界（C1）→ 48
         validateConfig(c);
         check(c.det_tile_size == kClampTileMax, "case5: tile clamped by validateConfig");
         check(c.rec_refine_threshold == kClampRefineThrMax, "case5b: threshold clamped");
         check(c.rec_intra_threads == 0, "case5c: threads fallback 0");
         check(c.rec_graph_opt == 0, "case5d: graph_opt fallback 0");
+        check(c.font_size == kClampFontSizeMax, "case5g: font_size clamped to 40 (C1)");
+        check(c.toast_duration_sec == kClampToastDurMax, "case5h: toast_dur clamped to 10 (C1)");
+        check(c.toast_font_size_line1 == kClampToastFsMin, "case5i: toast_fs1 clamped to 8 (C1)");
+        check(c.toast_font_size == kClampToastFsMax, "case5j: toast_fs clamped to 48 (C1)");
         // 幂等：再跑一遍结果不变
         AppConfig c2 = c;
         validateConfig(c2);
         check(c2.det_tile_size == c.det_tile_size &&
               c2.rec_refine_threshold == c.rec_refine_threshold &&
               c2.rec_intra_threads == c.rec_intra_threads &&
-              c2.rec_graph_opt == c.rec_graph_opt,
+              c2.rec_graph_opt == c.rec_graph_opt &&
+              c2.font_size == c.font_size &&
+              c2.toast_duration_sec == c.toast_duration_sec &&
+              c2.toast_font_size_line1 == c.toast_font_size_line1 &&
+              c2.toast_font_size == c.toast_font_size,
               "case5e: validateConfig idempotent");
         // 合法值不受影响
         AppConfig ok;
@@ -110,9 +122,15 @@ int main() {
         ok.rec_refine_threshold = 0.6;
         ok.rec_intra_threads = 4;
         ok.rec_graph_opt = 1;
+        ok.font_size = 16.0f;
+        ok.toast_duration_sec = 2.5f;
+        ok.toast_font_size_line1 = 11.0f;
+        ok.toast_font_size = 12.0f;
         validateConfig(ok);
         check(ok.det_tile_size == 512 && ok.rec_refine_threshold == 0.6 &&
-              ok.rec_intra_threads == 4 && ok.rec_graph_opt == 1,
+              ok.rec_intra_threads == 4 && ok.rec_graph_opt == 1 &&
+              ok.font_size == 16.0f && ok.toast_duration_sec == 2.5f &&
+              ok.toast_font_size_line1 == 11.0f && ok.toast_font_size == 12.0f,
               "case5f: valid values untouched");
     }
 
@@ -288,6 +306,93 @@ int main() {
         loadConfig(iniPath, back3);
         check(back3.allow_invalid_cert == true,
               "case13d: explicit 1 -> true (user opted in)");
+    }
+
+    // ── 用例 14：UI 字号/时长单字段钳制（2026-12-08，C1）──
+    // 与设置页 slider .range() 一致：font 10~40 / toast_dur 0~10（0=不弹）/ toast_fs 8~48
+    {
+        // font_size：10~40
+        check(clampFontSize(13.0f) == 13.0f, "case14: font in-range unchanged");
+        check(clampFontSize(10.0f) == kClampFontSizeMin, "case14b: font 10 is lower bound");
+        check(clampFontSize(40.0f) == kClampFontSizeMax, "case14c: font 40 is upper bound");
+        check(clampFontSize(9.9f) == kClampFontSizeMin, "case14d: font 9.9 clamps to 10");
+        check(clampFontSize(1000.0f) == kClampFontSizeMax, "case14e: font 1000 clamps to 40");
+        check(clampFontSize(-3.0f) == kClampFontSizeMin, "case14f: font negative clamps to 10");
+        // toast_duration：0 保留语义；负值→0；正数钳 0~10
+        check(clampToastDuration(0.0f) == 0.0f, "case14g: dur 0 stays 0 (no toast)");
+        check(clampToastDuration(-2.0f) == 0.0f, "case14h: dur negative -> 0");
+        check(clampToastDuration(3.0f) == 3.0f, "case14i: dur in-range unchanged");
+        check(clampToastDuration(10.0f) == kClampToastDurMax, "case14j: dur 10 is upper bound");
+        check(clampToastDuration(999.0f) == kClampToastDurMax, "case14k: dur 999 clamps to 10");
+        // toast 字号：8~48（两行共用同一钳制）
+        check(clampToastFontSize(11.0f) == 11.0f, "case14l: toast_fs in-range unchanged");
+        check(clampToastFontSize(8.0f) == kClampToastFsMin, "case14m: toast_fs 8 is lower bound");
+        check(clampToastFontSize(48.0f) == kClampToastFsMax, "case14n: toast_fs 48 is upper bound");
+        check(clampToastFontSize(7.0f) == kClampToastFsMin, "case14o: toast_fs 7 clamps to 8");
+        check(clampToastFontSize(100.0f) == kClampToastFsMax, "case14p: toast_fs 100 clamps to 48");
+        check(clampToastFontSize(-1.0f) == kClampToastFsMin, "case14q: toast_fs negative clamps to 8");
+    }
+
+    // ── 用例 15：UI 字号/时长 loadConfig/saveConfig 全链路（C1）──
+    // 手改 config.ini 的越界值在 load 后被钳制；代码写入的非法值在 save 后被兜底。
+    {
+        writeIni(iniPath,
+            "ui.font_size=1000\n"           // 越上界 → 40
+            "ui.toast_duration_sec=-3\n"    // 负值 → 0（不弹）
+            "ui.toast_font_size_line1=100\n"// 越上界 → 48
+            "ui.toast_font_size=0.5\n"      // 越下界 → 8
+        );
+        AppConfig c;
+        bool ok = loadConfig(iniPath, c);
+        check(ok, "case15: loadConfig succeeds with ui overflow");
+        check(c.font_size == kClampFontSizeMax, "case15b: font clamped on load");
+        check(c.toast_duration_sec == 0.0f, "case15c: dur negative -> 0 on load");
+        check(c.toast_font_size_line1 == kClampToastFsMax, "case15d: toast_fs1 clamped on load");
+        check(c.toast_font_size == kClampToastFsMin, "case15e: toast_fs clamped on load");
+
+        // save 兜底：代码越界写入 → 落盘合法
+        AppConfig bad;
+        bad.font_size = 999.0f;
+        bad.toast_duration_sec = 50.0f;
+        bad.toast_font_size_line1 = 2.0f;
+        bad.toast_font_size = -10.0f;
+        bool ok2 = saveConfig(iniPath, bad);
+        check(ok2, "case15f: saveConfig succeeds with ui overflow");
+        AppConfig back;
+        bool ok3 = loadConfig(iniPath, back);
+        check(ok3 && back.font_size == kClampFontSizeMax &&
+              back.toast_duration_sec == kClampToastDurMax &&
+              back.toast_font_size_line1 == kClampToastFsMin &&
+              back.toast_font_size == kClampToastFsMin,
+              "case15g: saved ui values clamped on disk");
+
+        // 非法文本回落（stof 抛异常路径）：保持默认，再经 validateConfig
+        writeIni(iniPath,
+            "ui.font_size=abc\n"
+            "ui.toast_duration_sec=nan\n"       // stof("nan") 返回 NaN → isfinite 拦截 → 默认 3
+            "ui.toast_font_size_line1=xyz\n"
+            "ui.toast_font_size=\n"
+        );
+        AppConfig c2;
+        bool ok4 = loadConfig(iniPath, c2);
+        check(ok4, "case15h: loadConfig succeeds with bad ui text");
+        check(c2.font_size == 13.0f, "case15i: bad font text -> default 13");
+        check(c2.toast_duration_sec == 3.0f, "case15j: nan dur -> default 3");
+        check(c2.toast_font_size_line1 == 11.0f, "case15k: bad fs1 text -> default 11");
+        check(c2.toast_font_size == 12.0f, "case15l: empty fs text -> default 12");
+
+        // round-trip：合法 UI 值稳定
+        writeIni(iniPath,
+            "ui.font_size=16\n"
+            "ui.toast_duration_sec=2.5\n"
+            "ui.toast_font_size_line1=11\n"
+            "ui.toast_font_size=12\n"
+        );
+        AppConfig c3;
+        bool ok5 = loadConfig(iniPath, c3);
+        check(ok5 && c3.font_size == 16.0f && c3.toast_duration_sec == 2.5f &&
+              c3.toast_font_size_line1 == 11.0f && c3.toast_font_size == 12.0f,
+              "case15m: valid ui values round-trip stable");
     }
 
     std::remove(iniPath.c_str());

@@ -37,7 +37,7 @@ ExternalStatus detectExternal() {
     return s;
 }
 
-void renderExternalPage(eui::Ui& ui, const RenderState& rs, AppState& live,
+void renderExternalPage(eui::Ui& ui, [[maybe_unused]] const RenderState& rs, AppState& live,
                         const widgets::Style& style, float inW) {
     widgets::hint(ui, "hint_external",
         "三种外部集成的开启/关闭。开关写入 config.ini，统一入口 OCR_qf.exe 与 DLL 会读取并遵守；"

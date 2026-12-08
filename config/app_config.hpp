@@ -26,15 +26,19 @@ struct AppConfig {
     // 识别成功提示弹窗总开关（仅「识别后自动复制」开启且为 OCR 源时才有意义）：
     // 开启保持原有自动弹出逻辑；关闭则不再弹出提示框。默认开启。
     bool toast_enabled = true;
-    // 识别成功提示弹窗：持续时长（秒，最小单位 0.5 秒），0 表示不弹
+    // 识别成功提示弹窗：持续时长（秒，最小单位 0.5 秒），0 表示不弹。
+    // 合法域 0~10 秒（clampToastDuration 钳制，手改 config.ini 越界值会被收敛）。
     float toast_duration_sec = 3.0f;
-    // 识别成功提示弹窗：第一行（"已复制到剪贴板 时间"）字号
+    // 识别成功提示弹窗：第一行（"已复制到剪贴板 时间"）字号。
+    // 合法域 8~48 px（clampToastFontSize 钳制）。
     float toast_font_size_line1 = 11.0f;
-    // 识别成功提示弹窗：第二行（识别文本）字号
+    // 识别成功提示弹窗：第二行（识别文本）字号。
+    // 合法域 8~48 px（clampToastFontSize 钳制）。
     float toast_font_size = 12.0f;
     std::string source_lang = "auto";
     std::string target_lang = "zh-CN";
-    // 结果文本字号（逻辑像素），可在「设置」页用滑块调整，自动保存到 config.ini
+    // 结果文本字号（逻辑像素），可在「设置」页用滑块调整，自动保存到 config.ini。
+    // 合法域 10~40 px（clampFontSize 钳制，手改 config.ini 越界值会被收敛）。
     float font_size = 13.0f;
     // 界面主题（语义化主题系统，见 app/ui/ui_theme.*）：
     // "Blue" / "Green" / "Purple" / "Orange" / "Red" / "Dark"。
@@ -159,11 +163,28 @@ inline constexpr double kClampRefineThrMax = 0.99; // rec.refine_threshold 上�
 inline constexpr int    kClampThreadsMin  = 1;   // rec.intra_threads 下限（>0 时）
 inline constexpr int    kClampThreadsMax  = 256; // rec.intra_threads 上限
 
+// ── UI 字号/时长钳制常量（2026-12-08，C1）──
+// 与「设置」页 slider 的 .range() 一一对应（ui_settings_page.cpp）：
+//   · font_size：slider 10~40（界面基准字号，全界面文本）
+//   · toast_duration_sec：slider 0~10（0=不弹窗，保留语义）
+//   · toast_font_size_line1 / toast_font_size：slider 8~48（弹窗两行字号）
+// 手改 config.ini 的越界值（如 font_size=1000）在 validateConfig 被钳制，
+// 避免 UI 布局溢出/字号异常。非法文本（stof 抛异常）的回落值见 loadConfig。
+inline constexpr float kClampFontSizeMin      = 10.0f;  // ui.font_size 下限
+inline constexpr float kClampFontSizeMax      = 40.0f;  // ui.font_size 上限
+inline constexpr float kClampToastDurMin      = 0.0f;   // ui.toast_duration_sec 下限（0=不弹）
+inline constexpr float kClampToastDurMax      = 10.0f;  // ui.toast_duration_sec 上限
+inline constexpr float kClampToastFsMin       = 8.0f;   // 弹窗字号下限
+inline constexpr float kClampToastFsMax       = 48.0f;  // 弹窗字号上限
+
 // 单个字段的钳制（供 GUI onChange 直接调用，与 loadConfig 共用实现）
 int    clampTileSize(int v);                       // 0=关闭；正数钳 64~4096
 double clampRefineThreshold(double v);            // 钳 0.1~0.99
 int    clampIntraThreads(int v);                  // 0=自动；正数钳 1~256
 int    clampGraphOpt(int v);                      // 仅 0/1，其余回落 0
+float  clampFontSize(float v);                    // 钳 10~40
+float  clampToastDuration(float v);               // 0=不弹；正数钳 0~10
+float  clampToastFontSize(float v);               // 钳 8~48
 
 // 整体校验：把 cfg 的全部数值字段收敛到合法域（原地修改）。
 // GUI/CLI/HTTP/DLL 共用；loadConfig / saveConfig 内部已自动调用，

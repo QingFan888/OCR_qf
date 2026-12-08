@@ -160,7 +160,10 @@ void runSelfTest() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
             if (!target) { diag::log("SELFTEST: overlay NOT found (timeout)"); return; }
-            diag::log("SELFTEST: overlay found hwnd=" + std::to_string((int)target));
+            // HWND 是指针（64 位下 8 字节），转 int 会截断（C4311/C4302）。
+            // 日志用途：转 uintptr_t 再 to_string，无截断且 /W4 干净。
+            diag::log("SELFTEST: overlay found hwnd=" +
+                      std::to_string(reinterpret_cast<uintptr_t>(target)));
             Sleep(400);
             int x = GetSystemMetrics(SM_CXSCREEN) / 2;
             int y = GetSystemMetrics(SM_CYSCREEN) / 2;

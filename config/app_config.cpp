@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>        // std::isfinite：validateConfig 的 NaN 防护（C1）
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
@@ -114,12 +115,41 @@ int clampGraphOpt(int v) {
     return (v == 1) ? 1 : 0;
 }
 
+float clampFontSize(float v) {
+    // 界面基准字号：钳 10~40（与设置页 slider .range(10,40) 一致）。
+    // 越界值（如手改 config.ini 写 1000）会导致全界面字号异常，必须收敛。
+    return std::max(kClampFontSizeMin, std::min(kClampFontSizeMax, v));
+}
+
+float clampToastDuration(float v) {
+    // 提示弹窗时长：0=不弹（保留语义）；负值回落 0；正数钳 0~10 秒。
+    if (v <= 0.0f) return 0.0f;
+    return std::min(kClampToastDurMax, v);
+}
+
+float clampToastFontSize(float v) {
+    // 提示弹窗字号：钳 8~48（与设置页 slider .range(8,48) 一致）。
+    return std::max(kClampToastFsMin, std::min(kClampToastFsMax, v));
+}
+
 void validateConfig(AppConfig& cfg) {
     // 数值字段（其余字段无合法域概念，不做处理）：
     cfg.det_tile_size        = clampTileSize(cfg.det_tile_size);
     cfg.rec_refine_threshold = clampRefineThreshold(cfg.rec_refine_threshold);
     cfg.rec_intra_threads    = clampIntraThreads(cfg.rec_intra_threads);
     cfg.rec_graph_opt        = clampGraphOpt(cfg.rec_graph_opt);
+    // UI 字号/时长（2026-12-08，C1）：手改 config.ini 的越界值在此被钳制。
+    // NaN 防护：std::min/max 对 NaN 的行为不确定（比较均为 false），
+    // 先做一次区间判断，非有限值一律回落默认（13/3/11/12），与
+    // loadConfig 的「stof 失败保持默认」语义一致。
+    if (std::isfinite(cfg.font_size))            cfg.font_size = clampFontSize(cfg.font_size);
+    else                                         cfg.font_size = 13.0f;
+    if (std::isfinite(cfg.toast_duration_sec))   cfg.toast_duration_sec = clampToastDuration(cfg.toast_duration_sec);
+    else                                         cfg.toast_duration_sec = 3.0f;
+    if (std::isfinite(cfg.toast_font_size_line1)) cfg.toast_font_size_line1 = clampToastFontSize(cfg.toast_font_size_line1);
+    else                                         cfg.toast_font_size_line1 = 11.0f;
+    if (std::isfinite(cfg.toast_font_size))      cfg.toast_font_size = clampToastFontSize(cfg.toast_font_size);
+    else                                         cfg.toast_font_size = 12.0f;
 }
 
 // 从 key=value 文本文件加载配置
@@ -158,6 +188,8 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             // 行为与升级前一致；显式写 0 才关闭。
             cfg.toast_enabled = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "ui.font_size") {
+            // 界面基准字号。非法文本（stof 抛异常）保持默认 13；
+            // 越界值（含 NaN）由末尾 validateConfig 钳制（C1）。
             try { cfg.font_size = std::stof(val); } catch (...) {}
         } else if (key == "ui.theme") {
             // 界面主题名称。非法值保持默认（Blue），不中断配置加载。
@@ -167,10 +199,16 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
         } else if (key == "ui.tray_on_close") {
             cfg.tray_on_close = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "ui.toast_duration_sec") {
+            // 提示弹窗时长（秒）。非法文本保持默认 3；越界/NaN 由
+            // validateConfig 钳制（0=不弹保留；正数钳 0~10，C1）。
             try { cfg.toast_duration_sec = std::stof(val); } catch (...) {}
         } else if (key == "ui.toast_font_size_line1") {
+            // 弹窗第一行字号。非法文本保持默认 11；越界/NaN 由
+            // validateConfig 钳制到 8~48（C1）。
             try { cfg.toast_font_size_line1 = std::stof(val); } catch (...) {}
         } else if (key == "ui.toast_font_size") {
+            // 弹窗第二行字号。非法文本保持默认 12；越界/NaN 由
+            // validateConfig 钳制到 8~48（C1）。
             try { cfg.toast_font_size = std::stof(val); } catch (...) {}
         } else if (key == "paths.venv_python") {
             cfg.venv_python = val;

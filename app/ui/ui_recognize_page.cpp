@@ -177,7 +177,7 @@ void renderResultActions(eui::Ui& ui, float inW, AppState& live,
 }
 
 // 原文内容区（三分支）：空占位 / 分段着色（问题块段警示黄）/ 整体正常色。
-void renderOriginalContent(eui::Ui& ui, float inW, const RenderState& rs,
+void renderOriginalContent(eui::Ui& ui, [[maybe_unused]] float inW, const RenderState& rs,
                            const OrigWarnInfo& info, const core::Color& thWarn,
                            const widgets::Style& style) {
     const float fs13 = widgets::scaledFont(style.fs, 13.0f);

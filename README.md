@@ -286,11 +286,11 @@ OCR_qf/
 | `ui.auto_copy` | 识别后自动复制结果到剪贴板（`1` = 开） |
 | `ui.theme` | 界面主题：`Blue` / `Green` / `Purple` / `Orange` / `Red` / `Dark`（设置页「界面」卡可切换，即时生效；旧配置无此键时默认 `Blue`） |
 | `ui.toast_enabled` | 识别成功提示弹窗总开关（`1` = 开，默认；`0` = 关闭后不再弹出。仅在 `ui.auto_copy=1` 且为 OCR 源时生效；旧配置无此键时默认开启） |
-| `ui.font_size` | 结果文本字号 |
+| `ui.font_size` | 结果文本字号（范围 10~40，超范围自动钳制） |
 | `ui.tray_on_close` | 关闭时最小化到系统托盘（`1` = 开；`0` = 点「X」直接退出，下次启动生效） |
-| `ui.toast_duration_sec` | 识别成功提示弹窗持续秒数（`0` = 不弹） |
-| `ui.toast_font_size` | 提示弹窗识别文本字号 |
-| `ui.toast_font_size_line1` | 提示弹窗第一行（"已复制到剪贴板"）字号 |
+| `ui.toast_duration_sec` | 识别成功提示弹窗持续秒数（`0` = 不弹；范围 0~10，超范围自动钳制） |
+| `ui.toast_font_size` | 提示弹窗识别文本字号（范围 8~48，超范围自动钳制） |
+| `ui.toast_font_size_line1` | 提示弹窗第一行（"已复制到剪贴板"）字号（范围 8~48，超范围自动钳制） |
 | `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 推荐；范围 64~4096，仅 onnx 引擎生效 |
 | `rec.refine` | onnx 低置信度二次识别开关（`1` = 开；默认 `0`），仅 onnx 引擎生效 |
 | `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别（范围 0.1~0.99，默认 `0.75`） |
