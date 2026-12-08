@@ -66,19 +66,25 @@ UrlParts parseUrl(const std::string& url) {
 // 默认 false=严格校验（P0-SEC1：旧代码无条件忽略证书错误，
 // 中间人可伪造证书截获 Authorization 头里的 api_key）。
 // 企业代理/自签证书场景由配置 security.allow_invalid_cert=1 显式开启。
+//
+// errCode（可选 out 参数）：失败时带出 GetLastError() 的 ERROR_WINHTTP_* 码。
+// 动机（2026-12-08 评估）：本函数失败只回空串，调用方只能给「请求失败或超时」
+// 这种笼统文案，DNS 失败 / TLS 证书被拒 / 连接重置 / 超时无法区分。
+// 用 out 参数而非改返回类型，是为了不打扰既有 3 处调用点的控制流。
 std::string httpRequest(const std::string& url, const std::string& method,
                         const std::string& body, const std::string& headers,
-                        int timeoutMs = 20000, bool allowInvalidCert = false) {
+                        int timeoutMs = 20000, bool allowInvalidCert = false,
+                        DWORD* errCode = nullptr) {
     UrlParts u = parseUrl(url);
     HINTERNET hOpen = WinHttpOpen(L"OCR_qf/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hOpen) return "";
+    if (!hOpen) { if (errCode) *errCode = GetLastError(); return ""; }
     HINTERNET hConn = WinHttpConnect(hOpen, u.host.c_str(), u.port, 0);
-    if (!hConn) { WinHttpCloseHandle(hOpen); return ""; }
+    if (!hConn) { if (errCode) *errCode = GetLastError(); WinHttpCloseHandle(hOpen); return ""; }
     HINTERNET hReq = WinHttpOpenRequest(hConn, utf8ToWide(method).c_str(),
                     u.path.c_str(), nullptr, WINHTTP_NO_REFERER,
                     WINHTTP_DEFAULT_ACCEPT_TYPES, u.https ? WINHTTP_FLAG_SECURE : 0);
-    if (!hReq) { WinHttpCloseHandle(hConn); WinHttpCloseHandle(hOpen); return ""; }
+    if (!hReq) { if (errCode) *errCode = GetLastError(); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hOpen); return ""; }
 
     WinHttpSetTimeouts(hReq, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
     // 仅当用户显式允许且目标是 HTTPS 时才放宽证书校验；
@@ -96,10 +102,12 @@ std::string httpRequest(const std::string& url, const std::string& method,
     if (!WinHttpSendRequest(hReq, hdrv, headers.empty() ? 0 : static_cast<DWORD>(wh.size()),
                             body.empty() ? nullptr : const_cast<char*>(body.data()),
                             bodyLen, bodyLen, 0)) {
+        if (errCode) *errCode = GetLastError();
         WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hOpen);
         return "";
     }
     if (!WinHttpReceiveResponse(hReq, nullptr)) {
+        if (errCode) *errCode = GetLastError();
         WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hOpen);
         return "";
     }
@@ -134,8 +142,12 @@ TranslateResult openAiChat(const std::string& url, const std::string& apiKey,
         + "}],\"temperature\":0}";
     std::string headers = "Content-Type: application/json\r\n";
     if (!apiKey.empty()) headers += "Authorization: Bearer " + apiKey + "\r\n";
-    std::string resp = httpRequest(url, "POST", body, headers, 60000, allowInvalidCert);
-    if (resp.empty()) { r.error = "HTTP 请求失败或超时"; return r; }
+    DWORD errCode = 0;
+    std::string resp = httpRequest(url, "POST", body, headers, 60000, allowInvalidCert, &errCode);
+    if (resp.empty()) {
+        r.error = "HTTP 请求失败或超时（WinHTTP 错误码 " + std::to_string(errCode) + "）";
+        return r;
+    }
     std::string content = jsonExtractString(resp, "content");
     if (content.empty()) { r.error = "响应中未找到 content"; return r; }
     r.ok = true;
@@ -165,8 +177,14 @@ TranslateResult MyMemoryTranslator::translate(const std::string& text,
         std::string url = "https://api.mymemory.translated.net/get?q=" + urlEncode(ch)
                         + "&langpair=" + urlEncode(srcPart) + "|" + urlEncode(tgt);
         // P0-SEC1：默认严格校验证书；仅用户显式配置时放宽
-        std::string resp = httpRequest(url, "GET", "", "", 20000, cfg_.allow_invalid_cert);
-        if (resp.empty()) { r.error = "MyMemory 请求失败（网络错误或超时）"; return r; }
+        DWORD errCode = 0;
+        std::string resp = httpRequest(url, "GET", "", "", 20000,
+                                       cfg_.allow_invalid_cert, &errCode);
+        if (resp.empty()) {
+            r.error = "MyMemory 请求失败（网络错误或超时，WinHTTP 错误码 "
+                    + std::to_string(errCode) + "）";
+            return r;
+        }
         int status = jsonExtractNumber(resp, "responseStatus");
         if (status == 429) {
             // 免费接口按 IP 每日限流，耗尽后需等待重置（外部限制，非代码问题）

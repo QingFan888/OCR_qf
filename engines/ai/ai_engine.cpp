@@ -20,6 +20,17 @@ namespace {
 
 struct Url { std::wstring host, path; INTERNET_PORT port; bool https; };
 
+// WinHTTP 失败诊断：把 GetLastError() 的 ERROR_WINHTTP_* 码附到错误消息里。
+// 动机（2026-12-08 评估）：旧实现只回「HTTP 请求失败」，DNS 解析失败、
+// TLS 证书被拒、连接被重置、超时在用户看来完全一样，无法自助排错。
+// 错误码是 WinHTTP 官方语义（winhttp.h 的 ERROR_WINHTTP_* 段），
+// 用户拿它一比就能定位，比笼统文案有用得多。
+// 注：不改控制流，只在错误消息尾部追加，故对既有行为零影响。
+std::string winHttpErr(const char* stage) {
+    return std::string(stage) + "（WinHTTP 错误码 "
+         + std::to_string(GetLastError()) + "）";
+}
+
 // 端口解析收敛到 core/url_utils（C5，2026-12-08）：旧实现 atoi 后直接
 // static_cast<INTERNET_PORT>（unsigned short），端口越界时静默截断
 // （如 99999 → 34463 连到错误地址）。urlPort 严格校验 1~65535，
@@ -57,15 +68,15 @@ OcrResult AIEngine::recognize(const std::vector<unsigned char>& pngBytes) {
     Url u = parseUrl(cfg_.ai_api_url);
     HINTERNET hOpen = WinHttpOpen(L"OCR_qf/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hOpen) { r.error = "WinHttpOpen 失败"; return r; }
+    if (!hOpen) { r.error = winHttpErr("WinHttpOpen 失败"); return r; }
     HINTERNET hConn = WinHttpConnect(hOpen, u.host.c_str(), u.port, 0);
-    if (!hConn) { WinHttpCloseHandle(hOpen); r.error = "WinHttpConnect 失败"; return r; }
+    if (!hConn) { WinHttpCloseHandle(hOpen); r.error = winHttpErr("WinHttpConnect 失败"); return r; }
     HINTERNET hReq = WinHttpOpenRequest(hConn, L"POST", u.path.c_str(), nullptr,
                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                     u.https ? WINHTTP_FLAG_SECURE : 0);
     if (!hReq) {
         WinHttpCloseHandle(hConn); WinHttpCloseHandle(hOpen);
-        r.error = "WinHttpOpenRequest 失败"; return r;
+        r.error = winHttpErr("WinHttpOpenRequest 失败"); return r;
     }
     WinHttpSetTimeouts(hReq, 60000, 60000, 60000, 60000);
     // P0-SEC1：默认严格校验 TLS 证书（请求携带 Bearer api_key，
@@ -86,7 +97,7 @@ OcrResult AIEngine::recognize(const std::vector<unsigned char>& pngBytes) {
                     const_cast<char*>(body.data()), bodyLen, bodyLen, 0);
     if (!sent || !WinHttpReceiveResponse(hReq, nullptr)) {
         WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hOpen);
-        r.error = "HTTP 请求失败"; return r;
+        r.error = winHttpErr("HTTP 请求失败"); return r;
     }
     std::string resp;
     char buf[8192]; DWORD n = 0;
