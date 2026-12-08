@@ -27,6 +27,18 @@ void dlog(const std::string& m) {
     if (dbg()) { fprintf(stderr, "[dbg] %s\n", m.c_str()); fflush(stderr); }  // 终端仅调试时
 }
 
+// HWND 的调试用字符串形式（2026-12-08）。
+// 旧写法 std::to_string((int)hwnd) 在 x64 下触发 C4311/C4302：HWND 是 64 位
+// 指针宽度的句柄，强转 int 会截断高位——日志里看着像个数字，实际丢信息，
+// 跨进程/跨会话比对句柄时会对不上。改用 uintptr_t 经 %llx 输出完整值。
+// 仅用于日志打印，绝不参与句柄运算或回传。
+std::string hwndStr(HWND h) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "0x%llx",
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));
+    return buf;
+}
+
 // ── 一次截图会话的共享状态 ──
 std::vector<unsigned char> g_screenBmp;  // 24 位 DIB 裸像素（自上而下），供裁剪与暗化
 int g_screenW = 0;
@@ -563,14 +575,14 @@ std::vector<unsigned char> captureScreenRegion() {
     int vxs = GetSystemMetrics(SM_XVIRTUALSCREEN), vys = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int vsw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vsh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     dlog("overlay shown, SetForegroundWindow(first)=" + std::to_string(fg)
-         + " overlay=" + std::to_string((int)g_overlay) + " cls=" + clsOv
+         + " overlay=" + hwndStr(g_overlay) + " cls=" + clsOv
          + " topmost=" + std::to_string((ovStyle & WS_EX_TOPMOST) ? 1 : 0)
          + " GetWindowRect=(" + std::to_string(ovR.left) + "," + std::to_string(ovR.top)
          + "," + std::to_string(ovR.right) + "," + std::to_string(ovR.bottom) + ")"
          + " virtualScreen=(" + std::to_string(vxs) + "," + std::to_string(vys)
          + "," + std::to_string(vsw) + "," + std::to_string(vsh) + ")"
-         + " WindowFromPoint(center)=" + std::to_string((int)hit) + " cls=" + clsHit
-         + " GetForegroundWindow=" + std::to_string((int)fgWin) + " cls=" + clsFg
+         + " WindowFromPoint(center)=" + hwndStr(hit) + " cls=" + clsHit
+         + " GetForegroundWindow=" + hwndStr(fgWin) + " cls=" + clsFg
          + (hit == g_overlay ? " [hit==overlay ✓]" : " [hit!=overlay ✗ 物理点击不会到达覆盖窗]"));
 
     // 5) 专属阻塞消息循环：GetMessage 等待消息，直到用户完成选择。
@@ -588,7 +600,7 @@ std::vector<unsigned char> captureScreenRegion() {
     MSG m;
     int loopIters = 0;
     while (!g_overlayDone && GetMessage(&m, nullptr, 0, 0)) {
-        if (dbg() && loopIters++ < 20) dlog("msg=" + std::to_string((int)m.message) + " hwnd=" + std::to_string((int)m.hwnd));
+        if (dbg() && loopIters++ < 20) dlog("msg=" + std::to_string((int)m.message) + " hwnd=" + hwndStr(m.hwnd));
         TranslateMessage(&m);
         DispatchMessage(&m);
         if (timeoutSec > 0 && (GetTickCount() - startTick) >= (DWORD)(timeoutSec * 1000)) {

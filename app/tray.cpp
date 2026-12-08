@@ -170,8 +170,10 @@ int eui_tray_init(const char* icon_path) {
     nii.uFlags = NIF_TIP | NIF_ICON | NIF_MESSAGE;
     nii.uCallbackMessage = kTrayCallback;
     nii.hIcon = g_tray.icon;
-    wcsncpy(nii.szTip, kTooltip, 127);
-    nii.szTip[127] = L'\0';
+    // szTip 是 WIN128（128 个 wchar_t，含结尾 NUL），故最大可写 127 字符。
+    // 用 wcsncpy_s 取代 wcsncpy：后者在 MSVC /W4 下触发 C4996（视为不安全）。
+    // _countof 让长度跟随结构体定义，避免 128/127 两处硬编码失配。
+    wcsncpy_s(nii.szTip, _countof(nii.szTip), kTooltip, _TRUNCATE);
 
     g_tray.active = Shell_NotifyIconW(NIM_ADD, &nii);
     return g_tray.active ? 1 : 0;
