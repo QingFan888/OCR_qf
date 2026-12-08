@@ -113,14 +113,36 @@ eui_neo_configure_app(OCR_qf)
 # SDK 的 eui_neo_copy_assets 只拷贝 SDK 自带 assets；本应用默认字体已切换为
 # 微软雅黑（原「优设标题黑」艺术字体观感突兀，弃用），需把系统字体随构建
 # 一并拷到 exe 旁 assets/，保证打包/换机后可用。字体来源 C:/Windows/Fonts/msyh.ttc。
+#
+# 同时拷入应用自有图标（2026-12-08）：
+#   icon.png —— 窗口图标（SDK stbi_load → GLFW）与托盘 PNG 回退源
+#   icon.ico —— 托盘 IMAGE_ICON 首选源，同时也是资源管理器图标的唯一来源
+# 必须在 SDK 的 eui_neo_copy_assets 之后执行（本 POST_BUILD 晚于 SDK 注入的
+# 拷贝步骤），否则会被 SDK assets 里的同名旧图标覆盖 —— 这正是此前
+# 「换了图但界面仍是默认图标」的直接原因。
 add_custom_command(TARGET OCR_qf POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory
         "$<TARGET_FILE_DIR:OCR_qf>/assets"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/msyh.ttc"
         "$<TARGET_FILE_DIR:OCR_qf>/assets/msyh.ttc"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/icon.png"
+        "$<TARGET_FILE_DIR:OCR_qf>/assets/icon.png"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/icon.ico"
+        "$<TARGET_FILE_DIR:OCR_qf>/assets/icon.ico"
     VERBATIM
 )
+
+# ── exe 内嵌图标资源（资源管理器 / 任务栏固定项）──
+# 资源管理器不读 assets/*.png，只读 exe 的 .rsrc 段里的图标资源。缺了它，
+# 即便窗口标题栏正常，文件管理器里仍显示默认程序图标。
+# icon.rc 用 MakeIntResource 引用 ID 1，路径由下面两条 include 目录决定。
+if(MSVC AND OCRQF_GUI_ENABLED)
+    target_sources(OCR_qf PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app/icon.rc")
+    target_include_directories(OCR_qf PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons")
+endif()
 
 # WinHTTP（翻译后端）、shell32（CommandLineToArgvW）、GDI+（截图剪贴板 + 托盘图标）、OpenCV world（OnnxEngine）
 target_link_libraries(OCR_qf PRIVATE winhttp shell32 gdiplus ${OCRQF_OPENCV_LIB})

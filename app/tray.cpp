@@ -81,24 +81,111 @@ std::wstring resolveIconPathW(const std::string& path) {
     return dir + L"\\" + toWide(p);
 }
 
+// ── 图标加载诊断日志 ──
+// 图标不显示时，靠返回值反推太慢（GDI+/GLFW 的失败都是静默的）。这里把
+// 「解析到的绝对路径 → 文件是否存在 → 各加载分支返回值」逐条落盘，
+// 便于定位是路径错、格式不支持，还是 HICON 创建失败。
+// 由 OCRQF_TRAY_DEBUG 环境变量控制，发布版默认不写文件。
+void logTray(const std::wstring& msg) {
+    static bool envChecked = false;
+    static bool enabled = false;
+    if (!envChecked) {
+        envChecked = true;
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, "OCRQF_TRAY_DEBUG") == 0 && buf != nullptr) {
+            enabled = (buf[0] == '1');
+            free(buf);
+        }
+    }
+    if (!enabled) {
+        return;
+    }
+    wchar_t exePath[MAX_PATH];
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring dir(exePath);
+    const auto slash = dir.find_last_of(L'\\');
+    if (slash != std::wstring::npos) dir = dir.substr(0, slash);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, (dir + L"\\tray_debug.log").c_str(), L"a, ccs=UTF-8") == 0 && f) {
+        fwprintf(f, L"%ls\n", msg.c_str());
+        fclose(f);
+    }
+}
+
 HICON LoadTrayIcon(const std::string& path) {
+    logTray(L"=== LoadTrayIcon 开始，入参 path='" +
+            toWide(path.empty() ? std::string("<空>") : path) + L"' ===");
     const std::wstring wpath = resolveIconPathW(path);
+
+    // 文件存在性 + 大小（区分「路径错」与「格式不支持」）
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fd{};
+        if (GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &fd)) {
+            wchar_t buf[128];
+            swprintf(buf, 128, L"文件存在：%ls，大小 %I64d 字节", wpath.c_str(),
+                     (static_cast<LONGLONG>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow);
+            logTray(buf);
+        } else {
+            wchar_t buf[160];
+            swprintf(buf, 160, L"文件不存在：%ls（Win32Error=%lu）", wpath.c_str(),
+                     GetLastError());
+            logTray(buf);
+        }
+    }
+
     // 尝试加载 .ico 格式（IMAGE_ICON 原生支持）
     HICON icon = reinterpret_cast<HICON>(
         LoadImageW(nullptr, wpath.c_str(), IMAGE_ICON, 0, 0,
                    LR_LOADFROMFILE | LR_DEFAULTSIZE));
+    if (icon) {
+        // 记录 HICON 实际位图尺寸：.ico 里最大子图决定了系统缩放后的清晰度。
+        // 只看「加载成功」不足以判断是否用对了图 —— 旧的默认图标同样能加载成功，
+        // 尺寸特征（如含 256 子图）才是区分依据。
+        ICONINFO ii{};
+        if (GetIconInfo(icon, &ii) && ii.hbmColor) {
+            BITMAP bm{};
+            if (GetObjectW(ii.hbmColor, sizeof(bm), &bm) &&
+                bm.bmBitsPixel == 32) {
+                wchar_t buf[128];
+                swprintf(buf, 128, L"IMAGE_ICON(.ico) 成功，HICON 位图 %dx%d，%d 位/像素",
+                         bm.bmWidth, bm.bmHeight, bm.bmBitsPixel);
+                logTray(buf);
+            } else {
+                logTray(L"IMAGE_ICON(.ico) 成功，但位图非 32 位（可能缺 alpha）");
+            }
+            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        } else {
+            logTray(L"IMAGE_ICON(.ico) 成功，但 GetIconInfo 无法取位图信息");
+        }
+    } else {
+        wchar_t buf[96];
+        swprintf(buf, 96, L"IMAGE_ICON 失败（Win32Error=%lu），转 GDI+ PNG 路径", GetLastError());
+        logTray(buf);
+    }
     if (!icon) {
         // .ico 加载失败，尝试用 GDI+ 加载 PNG 并转 HICON
         // GDI+ 原生支持 PNG，且能正确处理 alpha 通道
         Gdiplus::GdiplusStartupInput gdiplusStartupInput;
         ULONG_PTR gdiplusToken;
-        Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
-        
+        const Gdiplus::Status st = Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+        {
+            wchar_t buf[64];
+            swprintf(buf, 64, L"GdiplusStartup status=%d", static_cast<int>(st));
+            logTray(buf);
+        }
+
         Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromFile(wpath.c_str());
         if (bmp != nullptr) {
             // 获取位图尺寸
             INT width = bmp->GetWidth();
             INT height = bmp->GetHeight();
+            {
+                wchar_t buf[96];
+                swprintf(buf, 96, L"GDI+ 位图加载成功：%d x %d", width, height);
+                logTray(buf);
+            }
             
             // 创建 32 位 DIB（带 alpha）
             HDC hdcScreen = GetDC(nullptr);
@@ -139,10 +226,22 @@ HICON LoadTrayIcon(const std::string& path) {
                 ii.hbmMask = hbmMask;
                 icon = CreateIconIndirect(&ii);
                 // CreateIconIndirect 拥有 hbmColor 和 hbmMask，不要手动删除
+                if (icon) {
+                    logTray(L"CreateIconIndirect 成功，HICON 有效");
+                } else {
+                    wchar_t buf[96];
+                    swprintf(buf, 96, L"CreateIconIndirect 失败（Win32Error=%lu）", GetLastError());
+                    logTray(buf);
+                }
+            } else {
+                logTray(L"CreateDIBSection 失败（Win32Error=" +
+                        std::to_wstring(GetLastError()) + L"）");
             }
             DeleteDC(hdcMem);
             ReleaseDC(nullptr, hdcScreen);
             delete bmp;
+        } else {
+            logTray(L"GDI+ Bitmap::FromFile 返回 nullptr");
         }
         Gdiplus::GdiplusShutdown(gdiplusToken);
     }
@@ -151,6 +250,10 @@ HICON LoadTrayIcon(const std::string& path) {
         // IDI_APPLICATION 本质是 MAKEINTRESOURCE(0x7F00)（LPSTR），与 LoadIconW 的
         // LPCWSTR 不匹配；改用 MAKEINTRESOURCEW 生成宽字符整型资源。
         icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(0x7F00));
+        logTray(std::wstring(L"!! 全部失败，已回退系统默认图标，HICON=") +
+                (icon ? L"有效" : L"nullptr"));
+    } else {
+        logTray(L"=== LoadTrayIcon 结束，返回自定义图标 ===");
     }
     return icon;
 }
@@ -237,6 +340,12 @@ int eui_tray_init(const char* icon_path) {
     wcsncpy_s(nii.szTip, _countof(nii.szTip), kTooltip, _TRUNCATE);
 
     g_tray.active = Shell_NotifyIconW(NIM_ADD, &nii);
+    if (g_tray.active) {
+        logTray(L"Shell_NotifyIconW(NIM_ADD) 成功，托盘图标已注册");
+    } else {
+        logTray(L"!! Shell_NotifyIconW(NIM_ADD) 失败（Win32Error=" +
+                std::to_wstring(GetLastError()) + L"）");
+    }
     return g_tray.active ? 1 : 0;
 }
 
