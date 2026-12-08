@@ -635,21 +635,24 @@ ocr_qf_cli.exe --image shot.png --no-translate
 ## 5. 外部入口开关（`config.ini`）
 
 GUI 的「外部入口」页维护三个开关，对应 `config.ini` 的三个键。
-**但截至 v1.0.4，只有 DLL 的开关真正参与运行时判定**：
+三个开关**均已生效**，但生效层次不同——CLI / HTTP 在 **launcher 转发层**拦截，
+DLL 在 **初始化时**拦截：
 
-| 配置键 | 字段 | 默认 | 实际消费点 | 状态 |
+| 配置键 | 字段 | 默认 | 实际消费点 | 生效方式 |
 |---|---|---|---|---|
-| `external.cli.enabled` | `external_cli` | `1` | 仅 GUI 界面展示 | **未生效**——CLI 不检查此开关 |
-| `external.http.enabled` | `external_http` | `1` | 仅 GUI 界面展示 | **未生效**——`http/main.cpp` 不检查此开关 |
-| `external.dll.enabled` | `external_dll` | `1` | `dll/ocr_qf_dll.cpp` 的 `ocr_qf_init()` | **已生效**——为 `0` 时拒绝初始化，返回 `OQR_ERR_PARAM` |
+| `external.cli.enabled` | `external_cli` | `1` | `app/launcher.cpp:159`（`--cli` 分支） | **已生效**——为假时弹错误框并返回退出码 `2`，不转发给 `ocr_qf_cli.exe` |
+| `external.http.enabled` | `external_http` | `1` | `app/launcher.cpp:166`（`--http` 分支） | **已生效**——为假时弹错误框并返回退出码 `2`，不转发给 `ocr_qf_http.exe` |
+| `external.dll.enabled` | `external_dll` | `1` | `dll/ocr_qf_dll.cpp:120` 的 `ocr_qf_init()` | **已生效**——为 `0` 时拒绝初始化，返回 `OQR_ERR_PARAM` |
 
-取值解析接受 `1` / `true` / `True` / `yes` 为真，其余为假。
+取值解析接受 `1` / `true` / `True` / `yes` 为真，其余为假（launcher 与 GUI 共用
+`config/app_config.cpp` 的 `readIniBoolEarly`，缺省/键缺失一律视为开启以兼容旧配置）。
 
-> **这意味着**：把 `external.http.enabled=0` 写进 `config.ini` **并不能关闭 HTTP 服务**，
-> `ocr_qf_http.exe` 仍会照常启动监听。若要停用 HTTP 入口，须不启动该进程，
-> 或把 `external.http.bind` 指向不可达地址。
-> 这是一个已知的实现缺口（开关语义未贯通到 HTTP / CLI 外壳），
-> 记录在此以免调用方误以为配置已生效。
+> **生效范围的前提**：CLI / HTTP 两个开关由 `OCR_qf.exe`（launcher）在转发前检查，
+> 读取的是 **launcher 同目录的 `config.ini`**。
+> 因此**直接调用 `ocr_qf_cli.exe` / `ocr_qf_http.exe` 会绕过该开关**——
+> 这两个外壳进程自身不再检查开关，它们被设计为只经 launcher 启动。
+> 若需要强制停用，应确保用户只通过 `OCR_qf.exe --cli` / `--http` 入口访问；
+> 对 HTTP 而言，另可把 `external.http.bind` 指向不可达地址作为补充手段。
 
 真正对 HTTP 服务起作用的是同节的这几个键：
 

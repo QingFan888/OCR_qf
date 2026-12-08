@@ -64,7 +64,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 > **路径不污染原则**（见 `docs/decisions-engine-path.md`）：`cfg` 保留**原始相对值**；仅在真正需要绝对路径处（引擎可用性检测、`doWork` 启动引擎）用 `resolvedEnginePaths()` 临时解析。`saveConfig` 永远写相对值，config.ini 不被绝对路径污染，目录搬迁后仍可用。
 
-> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、`ui.font_size` 10~40、`ui.toast_duration_sec` 0~10、`ui.toast_font_size*` 8~48，NaN 回落默认），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（98 断言）。
+> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、`ui.font_size` 10~40、`ui.toast_duration_sec` 0~10、`ui.toast_font_size*` 8~48，NaN 回落默认），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（116 断言）。
 >
 > **配置不入库**（2026-12-08，P2-SEC3）：`config.ini` 含 API key 敏感字段，已从 git 跟踪移除（`.gitignore` 忽略 `/config.ini`），仓库只保留 `config.example.ini` 模板；历史提交从未包含非空 key，无泄露记录。
 
@@ -277,17 +277,17 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 | `ocr_qf_bench` | EXE | `core` + `engines` | 分段性能基准 |
 | `reading_order_test` | EXE | `core/types.cpp` | 阅读顺序排序（19 断言） |
 | `text_fix_test` | EXE | `core/text_fix.cpp` | l/1 检测（11 断言） |
-| `tile_dedup_test` | EXE | `det_tile.cpp` | 分块规划/IoU/去重（22 断言） |
-| `refine_select_test` | EXE | `core/refine_select.hpp` | 二次识别候选选择/合并（16 断言） |
-| `block_dedup_test` | EXE | `core/block_dedup.hpp` | 文本级重复框去重（29 断言） |
-| `validate_config_test` | EXE | `config/app_config.cpp` | 配置钳制（98 断言，含 C1 UI 字号/时长） |
-| `ctc_decode_test` | EXE | `core/ctc_decode.hpp` | CTC 解码（blank/重复合并/置信度均值，15 断言） |
-| `refine_crop_test` | EXE | `core/refine_crop.hpp` | refine 放大裁剪矩形几何（12 断言） |
-| `enhance_crop_test` | EXE | `engines/onnx/enhance_crop.hpp` | 低置信块增强预处理（9 断言，依赖 OpenCV） |
+| `tile_dedup_test` | EXE | `det_tile.cpp` | 分块规划/IoU/去重（21 断言） |
+| `refine_select_test` | EXE | `core/refine_select.hpp` | 二次识别候选选择/合并（15 断言） |
+| `block_dedup_test` | EXE | `core/block_dedup.hpp` | 文本级重复框去重（28 断言） |
+| `validate_config_test` | EXE | `config/app_config.cpp` | 配置钳制（116 断言，含 C1 UI 字号/时长、C2 端口校验） |
+| `ctc_decode_test` | EXE | `core/ctc_decode.hpp` | CTC 解码（blank/重复合并/置信度均值/连续重复字符，18 断言） |
+| `refine_crop_test` | EXE | `core/refine_crop.hpp` | refine 放大裁剪矩形几何（11 断言） |
+| `enhance_crop_test` | EXE | `engines/onnx/enhance_crop.hpp` | 低置信块增强预处理（8 断言，依赖 OpenCV） |
 | `cli_utils_test` | EXE | `core/cli_utils.cpp` | JSON 转义/路径解析（20 断言，P2-6） |
-| `http_util_test` | EXE | `http/http_util.cpp` | HTTP 纯函数工具集（87 断言，T2：base64/头解析/令牌/请求解析/CORS） |
+| `http_util_test` | EXE | `http/http_util.cpp` | HTTP 纯函数工具集（115 断言，T2：base64/头解析/令牌/请求解析/CORS + S2 base64 阈值 + C3 JSON 字面量校验） |
 | `json_extract_test` | EXE | `core/json_extract.cpp` | 引擎 JSON 字段提取（52 断言，M1 收敛 + box 外接矩形修复） |
-| `session_json_test` | EXE | `core/session.cpp` | JSON 序列化字段与 has_confidence 语义（31 断言，P2-6） |
+| `session_json_test` | EXE | `core/session.cpp` | JSON 序列化字段与 has_confidence 语义 + 引擎名表一致性（44 断言，P2-6/D1） |
 | `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑（2 场景） |
 | `capture_test` / `capture_phys_test` | EXE | `app/` | 截图管线独立测试 |
 | `make_lowcontrast_img` | EXE | `tools/make_lowcontrast_img.cpp` | 低对比度测试图生成（`rec.enhance` 端到端验证用） |
