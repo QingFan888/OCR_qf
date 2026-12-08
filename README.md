@@ -343,3 +343,4 @@ OCR_qf/
 | [`docs/TESTING.md`](docs/TESTING.md) | **测试文档**：单元测试清单、`ctest` 构建与运行方式、CI 覆盖范围与已知缺口 |
 | [`docs/decisions-engine-path.md`](docs/decisions-engine-path.md) | 决策记录：引擎路径存「原始相对值」，仅在真正使用时解析 |
 | [`engines/onnx/README.md`](engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、二次识别、性能、验证） |
+| [`PACKAGING.md`](PACKAGING.md) | **发布打包清单**（面向开发者）：包结构、config 生成规则、必须剔除的文件、构建命令与发布自检 |
