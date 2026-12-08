@@ -58,11 +58,10 @@ AppConfig loadRuntimeConfig(const std::string& baseDir, const std::string& confi
         cfg.venv_python = "runtime/python/Scripts/python.exe";
     }
 
-    // 内置轻量运行时优先；外部 venv 回退（与 GUI / CLI 一致）
-    const std::string bundledPython = baseDir + "runtime/python/Scripts/python.exe";
-    cfg.venv_python = cli::fileExists(bundledPython)
-        ? bundledPython : "E:/Functional/ppocr_venv/Scripts/python.exe";
-    cfg.venv_python = cli::resolvePath(baseDir, cfg.venv_python);
+    // 内置轻量运行时优先，config 里配置的 venv_python 作为兼容回退
+    //（旧代码硬编码回退 "E:/Functional/ppocr_venv/..." 机器专属路径，换机即失效，
+    //  2026-12-08 改为共用 cli::resolveVenvPython，与 GUI 行为一致）。
+    cfg.venv_python = cli::resolveVenvPython(baseDir, cfg.venv_python);
     cfg.tiny_worker = cli::resolvePath(baseDir, cfg.tiny_worker);
     cfg.tiny_model_dir = cli::resolvePath(baseDir, cfg.tiny_model_dir);
     cfg.paddle_exe = cli::resolvePath(baseDir, cfg.paddle_exe);

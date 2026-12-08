@@ -4,6 +4,12 @@
 #include <string>
 #include <map>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <mutex>
+#include <thread>
 
 namespace ocr_qf {
 
@@ -298,6 +304,165 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "external.http.bind=" << safe.external_http_bind << "\n";
 
     return true;
+}
+
+// ════════════════════ 配置写盘防抖（2026-12-08，P1-I4）════════════════════
+// 滑块拖动/连续输入时，每次 onChange 同步写 config.ini 会产生密集磁盘 IO。
+// 本实现把「请求」与「落盘」解耦：requestConfigSave 只记录最新请求并设置
+// 静默期截止时间（300ms），后台 worker 在静默期结束或 flush 时一次性落盘。
+// 语义保证：
+//   · 最后一次请求必落盘（静默期到/flushConfigSave 强制落盘）；
+//   · 落盘前经 validateConfig 兜底（与 saveConfig 同一校验）；
+//   · 单 worker 线程（进程级），线程安全由 mutex + condition_variable 保证。
+//
+// 状态机（worker 视角）：
+//   idle ──request──> 等待静默期（deadline = now + 300ms）
+//        ──新 request──> 重置 deadline（连续输入期间持续累积）
+//        ──deadline 到 / flush──> 取走最新 cfg 落盘，pending_ 复位
+//   flush()：置 flushNow_ 唤醒 worker 立即落盘，然后等待 doneSeq_ 追上。
+namespace {
+
+// 后台防抖 worker：静默期 300ms，最后一次请求必落盘。
+class ConfigSaveDebouncer {
+public:
+    // 记录最新配置 + 路径，设置静默期截止时间（新请求重置截止时间）。
+    // 历史踩坑：request() 在持锁期间调用 cv_.notify_one() 会造成
+    // 「notify → worker 立即醒来抢同一把锁 → 主线程还没释放锁 →
+    // worker 空转等待」的竞态，在短生命周期进程里表现为启动即挂起。
+    // 正确顺序：持锁更新状态 → 释放锁 → 再 notify。
+    void request(const std::string& path, const AppConfig& cfg) {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            path_ = path;
+            cfg_ = cfg;
+            pending_ = true;
+            ++requestSeq_;   // 递增请求序列（flush 等待以此为准）
+            deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+        }
+        cv_.notify_one();
+        ensureWorker();
+    }
+
+    // 立即落盘所有挂起请求（幂等；进程退出/重启前调用兜底）。
+    // 等待目标：doneSeq_ 追上发起 flush 时刻的 requestSeq_ 快照。
+    // 历史踩坑 1：谓词若比较「实时的」requestSeq_，flush 落盘后主线程
+    //   再发新 request 会使谓词再次变假 → 假死循环。必须快照。
+    // 历史踩坑 2：worker 在锁内置 doneSeq_ 后、锁外 saveConfig 完成前
+    //   notify，flush 被唤醒时磁盘上还没有文件 → loadConfig 读不到。
+    //   因此 doneSeq_ 的推进（含 notify）必须放在 saveConfig **之后**，
+    //   保证「flush 返回 = 数据已落盘」。
+    void flush() {
+        uint64_t targetSeq;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!pending_) return;
+            flushNow_ = true;
+            targetSeq = requestSeq_;   // 快照：只等这次 flush 覆盖到的最新请求
+        }
+        cv_.notify_one();
+        ensureWorker();
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_.wait(lk, [this, targetSeq] { return doneSeq_ >= targetSeq; });
+    }
+
+private:
+    void ensureWorker() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (running_) return;
+        running_ = true;
+        std::thread([this] { workerLoop(); }).detach();
+    }
+
+    void workerLoop() {
+        for (;;) {
+            std::string path;
+            AppConfig cfg;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                // ① 等到「有挂起请求」或「flush 信号」。
+                cv_.wait(lk, [this] { return pending_ || flushNow_; });
+                // ② 静默期：等待到 deadline（期间新 request 会重置 deadline）。
+                //    谓词只反映「状态变化」（deadline 被重置 / flush 到来），
+                //    时间到期由 wait_until 返回 false 表达，二者分开处理，
+                //    避免谓词恒真导致的忙等（历史踩坑：flushRequested_ 参与
+                //    谓词导致 deadline 被无限重置）。
+                while (true) {
+                    if (flushNow_) break;                 // flush 立即落盘
+                    if (std::chrono::steady_clock::now() >= deadline_) break;  // 静默期到
+                    cv_.wait_until(lk, deadline_);        // 被唤醒（新请求重置了 deadline 或虚假唤醒）
+                }
+                if (!pending_ && !flushNow_) continue;    // 无请求（理论不发生）
+                // ③ 取走最新请求，复位 pending（新请求可立即进入下一轮）。
+                path = path_;
+                cfg = cfg_;
+                pending_ = false;
+                flushNow_ = false;
+            }
+            // ④ 锁外落盘。saveConfig 可能抛异常（磁盘满/权限）：必须
+            //    兜住，否则异常逃出线程边界 → worker 死亡 → doneSeq_ 永不
+            //    推进 → flush() 死锁。落盘失败只影响本次写盘，worker 常驻。
+            try {
+                saveConfig(path, cfg);   // saveConfig 内部含 validateConfig 兜底
+            } catch (...) {
+                // 静默吞掉：GUI 场景下落盘失败不弹窗（避免打断用户），
+                // 下一次 requestConfigSave 会再次尝试。
+            }
+            // ⑤ 落盘完成后再推进 doneSeq_ 并 notify（持锁）。
+            //    顺序保证：flush 返回时数据一定已在磁盘上。
+            //    doneSeq_ 直接对齐到当前最新 requestSeq_（而非 +1）：
+            //    静默期内连续 N 次 request 会被合并为一次落盘，若只 +1
+            //    则永远追不上 requestSeq_(=N) → flush 谓词恒假 → 死锁。
+            //    合并落盘写入的就是最新 cfg，语义上已完成全部 N 次请求。
+            //    持锁 notify 保证与「flush 进入 wait」的锁交接有序，
+            //    避免锁外 notify 丢失导致永久挂起。
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                doneSeq_ = requestSeq_;
+                cv_.notify_all();
+            }
+        }
+    }
+
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    bool running_ = false;        // worker 线程是否在跑（常驻，不退出）
+    bool pending_ = false;        // 是否有挂起请求
+    bool flushNow_ = false;       // flush() 信号：立即落盘
+    std::chrono::steady_clock::time_point deadline_;   // 静默期截止时间
+    uint64_t requestSeq_ = 0;     // 请求序列号（每次 request 递增）
+    uint64_t doneSeq_ = 0;        // 完成序列号（worker 落盘后递增）
+    std::string path_;
+    AppConfig cfg_;
+};
+
+ConfigSaveDebouncer& debouncer() {
+    static ConfigSaveDebouncer d;
+    return d;
+}
+
+} // namespace
+
+void requestConfigSave(const std::string& path, const AppConfig& cfg) {
+    debouncer().request(path, cfg);
+}
+
+void flushConfigSave() {
+    debouncer().flush();
+}
+
+// ── 早期布尔开关读取（P1-C2 抽取，见 app_config.hpp 声明处说明）──
+bool readIniBoolEarly(const std::string& path, const std::string& key) {
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        const auto p = line.find('=');
+        if (p == std::string::npos) continue;
+        std::string k = trim(line.substr(0, p));
+        if (k != key) continue;
+        const std::string v = trim(line.substr(p + 1));
+        return !(v == "0" || v == "false" || v == "False" || v == "no");
+    }
+    return true;  // 未找到该键或文件不存在 → 默认开启（兼容旧配置）
 }
 
 } // namespace ocr_qf

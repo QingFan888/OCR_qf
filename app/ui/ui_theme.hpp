@@ -67,7 +67,7 @@ struct ToastColors {
 // 一套完整主题：基础色板 + 文字强调色 + 警示色 + toast 配色。
 struct UiTheme {
     UiPalette palette;     // 基础色板（背景/表面/文字/边框/primary/明暗标记）
-    ThemeColor accent;     // 文字强调色（卡片标题/品牌图标/指标数值）
+    ThemeColor accent;     // 文字强调色（ⓘ 提示浮层/忙碌状态行等交互态；2026-12-08 视觉收敛后不再用于卡片标题/指标数值）
     ThemeColor warn;       // 警示色（低可信度/疑似 l1 高亮）
     ToastColors toast;     // toast 提示框配色
 };
@@ -82,5 +82,10 @@ bool uiThemeNameFromStr(const std::string& s, UiThemeName& out);
 // 全部主题名称（UI 分段控件按此顺序生成标签）。
 // 返回下标即 UiThemeName 枚举值。
 const char* const* uiThemeNames(int& count);
+
+// 主题中文显示名（UI 分段控件标签，2026-12-08 P2：与界面其余中文标签一致）。
+// 下标同样即 UiThemeName 枚举值，与 uiThemeNames（配置键名）一一对应：
+// 配置键用英文（Blue/Green/...），界面显示用中文（蓝色/绿色/...）。
+const char* const* uiThemeDisplayNames(int& count);
 
 } // namespace app

@@ -5,6 +5,7 @@
 
 #include "app/ui/ui_state.hpp"
 #include "app/ui/ui_names.hpp"
+#include "core/cli_utils.hpp"   // resolveVenvPython（GUI/CLI 共用 Python 解释器解析）
 
 #include <fstream>
 
@@ -90,14 +91,6 @@ bool engineAvailable(const ocr_qf::AppConfig& cfg, ocr_qf::EngineType t) {
     return false;
 }
 
-int countAvailableEngines(const ocr_qf::AppConfig& cfg) {
-    int n = 0;
-    for (int i = 0; i < 4; ++i) {
-        if (engineAvailable(cfg, static_cast<ocr_qf::EngineType>(i))) ++n;
-    }
-    return n;
-}
-
 void loadConfig(AppState& st) {
     const std::string base = exeDir();
     ocr_qf::AppConfig cfg;
@@ -111,11 +104,10 @@ void loadConfig(AppState& st) {
         cfg.venv_python = "runtime/python/Scripts/python.exe";
     }
 
-    // 内置轻量运行时优先，外部 3GB venv 作为兼容回退。
-    const std::string bundledPython = base + "runtime/python/Scripts/python.exe";
-    cfg.venv_python = exists(bundledPython)
-        ? bundledPython
-        : "E:/Functional/ppocr_venv/Scripts/python.exe";
+    // 内置轻量运行时优先，config 里配置的 venv_python 作为兼容回退
+    //（旧代码硬编码回退 "E:/Functional/ppocr_venv/..." 机器专属路径，换机即失效，
+    //  2026-12-08 改为共用 cli::resolveVenvPython，与 CLI/DLL 行为一致）。
+    cfg.venv_python = ocr_qf::cli::resolveVenvPython(base, cfg.venv_python);
 
     // 引擎路径字段（tiny_worker / tiny_model_dir / paddle_exe / paddle_model_dir /
     // onnx_model_dir / onnx_runtime）保持 config.ini 里的**原始（相对）值**存入 cfg：

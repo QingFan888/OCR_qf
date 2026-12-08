@@ -3,6 +3,13 @@
 
 namespace ocr_qf {
 
+// 应用版本号（2026-12-08，P2：单一来源）。
+// 侧边栏水印、关于页等所有展示版本号的地方必须引用本常量，
+// 禁止再手写字符串——旧代码 main.cpp 水印硬编码 "v1.0.3"，
+// 与 CHANGELOG 发布版本无单一来源，易漂移。
+// 发版时只改这里（并同步 CHANGELOG.md 标题）。
+inline constexpr const char* kAppVersion = "v1.0.3";
+
 enum class EngineType { Tiny, Paddle, AI, Onnx };
 enum class AiProvider { OpenAiCompatible, Doubao, Kimi, Zhipu, Ollama };
 enum class TranslateBackend { MyMemory, OnlineApi, LocalHttp, LlamaCpp };
@@ -37,6 +44,10 @@ struct AppConfig {
     // 关闭时最小化到系统托盘（而非退出）。开启后点窗口「X」缩进托盘，
     // 仅托盘右键「退出」才真正退出；关闭则点「X」直接退出。默认开启。
     bool tray_on_close = true;
+    // Python 解释器路径（tiny 引擎专用）。空值时 loadRuntimeConfig/loadConfig
+    // 会回退到出厂相对路径 runtime/python/Scripts/python.exe（内置轻量运行时，
+    // 由 tools/build_runtime.py 生成）；内置运行时不存在时使用本字段值
+    //（相对路径按 exe 目录解析）。2026-12-08 起不再硬编码机器专属绝对路径回退。
     std::string venv_python, tiny_worker, tiny_model_dir;
     std::string paddle_exe, paddle_model_dir;
     // OnnxEngine（原生 C++ ORT）：模型目录与 onnxruntime.dll 路径
@@ -89,6 +100,26 @@ struct AppConfig {
 AppConfig defaultConfig();
 bool loadConfig(const std::string& path, AppConfig& cfg);
 bool saveConfig(const std::string& path, const AppConfig& cfg);
+
+// ── 早期布尔开关读取（2026-12-08，P1-C2 抽取）──
+// 供「配置加载完成前」就需要读取 config.ini 的场景使用：
+//   · GUI 的 dslAppConfig()（早于 compose 里的 loadConfig）读 ui.tray_on_close；
+//   · launcher 的 externalEnabled() 读 external.*.enabled。
+// 语义：值 0/false/False/no → false；其余非空值或键缺失 → true（默认开启，
+// 兼容旧配置）。与 AppConfig 的 bool 字段解析规则一致。
+bool readIniBoolEarly(const std::string& path, const std::string& key);
+
+// ── 配置写盘防抖（2026-12-08，P1-I4）──
+// 滑块拖动/连续输入时每次 onChange 都同步写 config.ini 会产生密集磁盘 IO。
+// requestConfigSave(path, cfg) 只记录「最新配置 + 路径」并唤醒后台 worker，
+// worker 等待 300ms 静默期（期间无新请求）后一次性落盘——拖动全程只写一次。
+// 语义保证：
+//   · 最后一次请求必落盘（worker 在退出前/进程结束前 flush）；
+//   · 与 saveConfig 共用 validateConfig 校验，落盘文件永远合法；
+//   · saveConfig 仍保留供 restartApp 等需要「立即落盘」的路径使用。
+void requestConfigSave(const std::string& path, const AppConfig& cfg);
+// 立即落盘所有挂起的防抖请求（幂等；进程退出/重启前调用兜底）。
+void flushConfigSave();
 
 // ── 配置校验（步骤 G：钳制/回落规则集中化，单一事实来源）──
 // loadConfig 与 saveConfig 都会先对 cfg 执行一遍校验：

@@ -69,25 +69,11 @@ tokensFromPalette(const app::UiPalette& p) {
 
 // ── 托盘开关：dslAppConfig() 在窗口/托盘初始化前被 SDK 读取（早于 compose 里的 loadConfig），
 //    因此这里直接从 config.ini 读取 ui.tray_on_close，决定启动时是否启用系统托盘。
+//    解析逻辑与 launcher 的 externalEnabled 共用 config/app_config.cpp 的
+//    readIniBoolEarly（2026-12-08，P1-C2 抽取，消除两份手写 ini 解析）。
 //    缺省/键缺失 → 默认开启（点「X」缩进托盘，托盘右键「退出」才退出）。
 bool readTrayOnClose() {
-    std::ifstream f(exeDir() + "config.ini");
-    std::string line;
-    while (std::getline(f, line)) {
-        const auto p = line.find('=');
-        if (p == std::string::npos) continue;
-        std::string k = line.substr(0, p);
-        auto trim = [](std::string s) {
-            const auto b = s.find_first_not_of(" \t\r\n");
-            if (b == std::string::npos) return std::string();
-            const auto e = s.find_last_not_of(" \t\r\n");
-            return s.substr(b, e - b + 1);
-        };
-        if (trim(k) != "ui.tray_on_close") continue;
-        std::string v = trim(line.substr(p + 1));
-        return !(v == "0" || v == "false" || v == "False" || v == "no");
-    }
-    return true;  // 未找到该键或文件不存在 → 默认开启
+    return ocr_qf::readIniBoolEarly(exeDir() + "config.ini", "ui.tray_on_close");
 }
 
 // ── 单实例：用命名互斥体保证 OCR_qf.exe 全局唯一。
@@ -206,6 +192,12 @@ const DslAppConfig& dslAppConfig() {
     // 原 640 时卡片内容只占约 560，底部出现大片留白、视觉重心偏下。
     // 缩到 560 让内容区填满窗口，整体重心上移并居中偏上。
     cfg.windowSize(900, 560);
+    // 最小客户区尺寸（2026-12-08，P1-L1）：防止窗口被拖到极小后布局崩坏——
+    // 侧边栏 64（窄屏）+ 主区 MAIN_PAD 10 + 内容限宽推导下，窗口过窄时
+    // 卡片 inW 可能变负、磁贴变负、导航按钮宽度变负。520×380 是能容纳
+    // 窄屏侧边栏（64）+ 卡片内容（含 16px 内缩）的最小合理值；
+    // 低于此值用户会看到不可用界面，故直接限制。
+    cfg.minWindowSize(520, 380);
     cfg.centerWindow();
     // 字体：默认文本字体用微软雅黑（SDK assets 可放 ttc 集合字体），图标用
     // Font Awesome；原「优设标题黑」艺术字体观感突兀，弃用（保留在 assets 供回退）。
@@ -358,12 +350,14 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
 
                     // ── 底部版本水印：fill 占满剩余空间把水印推到底部，
                     //    填充侧边栏下方留白，避免导航栏下半截空旷 ──
+                    // 版本号取 ocr_qf::kAppVersion（app_config.hpp 单一来源，
+                    // 2026-12-08 P2）：不再手写 "v1.0.3"，发版只改常量。
                     ui.stack("sidebar.foot")
                        .width(core::SizeValue::fill())
                        .height(core::SizeValue::fill())
                        .content([&] {
                         ui.text("sidebar.foot.ver")
-                           .text("v1.0.3")
+                           .text(ocr_qf::kAppVersion)
                            .fontSize(widgets::scaledFont(fs, 10.0f))
                            .color(components::theme::withOpacity(th.text, 0.38f))
                            .horizontalAlign(core::HorizontalAlign::Center)
@@ -393,10 +387,10 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 auto scroll = components::scrollView(ui, "main_scroll");
                 scroll.size(scrollW, scrollH).gap(14.0f).theme(th)
                     .content([&](eui::Ui& ui2, float contentW, float) {
-                    // 卡片内可用宽度：必须与 addCard 的 padding 一致（spacing.content=12），
-                    // 否则卡片内容会超出卡片边界（旧值用 spacing.large=20，导致内容比卡片
-                    // 宽 16px、贴边溢出——用户反馈「距离一点没有间隔」的根因）。
-                    const float inW = contentW - 2.0f * th.metrics.spacing.content;
+                    // 卡片内可用宽度：与 addCard 的 padding 共用 widgets::kCardInset
+                    // 单一来源（ui_widgets.hpp），二者永不脱节——旧代码两处各自写死
+                    // 数值（padding 12 / inW 扣 20），导致内容比卡片宽、贴边溢出。
+                    const float inW = contentW - 2.0f * widgets::kCardInset;
 
                     // ── 页面分派：识别 / 设置 / 外部入口 ──
                     if (rs.currentTab == 0) {
@@ -409,13 +403,30 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 });
                 scroll.build();
 
-                ui.text("status_line")
-                   .text(rs.status)
-                   .fontSize(widgets::scaledFont(fs, 13.0f))
-                   .color(components::theme::withOpacity(th.text, 0.85f))
-                   .overflow(core::overflow::Ellipsis)
-                   .align(core::Align::CENTER, core::Align::CENTER)
-                   .build();
+                // ── 状态行（忙碌反馈，2026-12-08）──
+                // 忙碌时：前置 FA spinner 图标（0xF110）+ 强调色，配合 doWork 的
+                // "处理中..." 文案给出明确进度提示；空闲时恢复中性灰纯文本。
+                // 注意：SDK TextBuilder 的 icon(codepoint) 会整体替换 text 且
+                // 切换字体为 "Icon"，icon(0) 不是安全空值——故忙/闲分开构建，
+                // 两种形态共用同一元素 ID "status_line"（retained-mode 按 ID 识别）。
+                if (rs.busy) {
+                    ui.text("status_line")
+                       .text(rs.status)
+                       .icon(0xF110)
+                       .fontSize(widgets::scaledFont(fs, 13.0f))
+                       .color(thAccent)
+                       .overflow(core::overflow::Ellipsis)
+                       .align(core::Align::CENTER, core::Align::CENTER)
+                       .build();
+                } else {
+                    ui.text("status_line")
+                       .text(rs.status)
+                       .fontSize(widgets::scaledFont(fs, 13.0f))
+                       .color(components::theme::withOpacity(th.text, 0.85f))
+                       .overflow(core::overflow::Ellipsis)
+                       .align(core::Align::CENTER, core::Align::CENTER)
+                       .build();
+                }
             });
         });
     });

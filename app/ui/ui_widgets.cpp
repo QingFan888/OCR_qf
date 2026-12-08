@@ -20,10 +20,10 @@ void addCard(eui::Ui& ui, const std::string& id, const char* title,
              const Style& style, float width, std::function<void()> body) {
     const auto& th = style.th;
     auto c = components::card(ui, id);
-    // 内边距用 content(12) 而非 large(20)：页面内容区较窄（限宽 760 扣除侧栏与
-    // 页面边距后约 500px），20px 内边距会挤占内容横向空间、文字贴边（用户反馈
-    // 「白色框内直接就是字体」）。12px 在呼吸感与空间利用之间取平衡。
-    c.width(width).padding(th.metrics.spacing.content).theme(th);
+    // 内边距统一走 kCardInset（ui_widgets.hpp 单一来源）：addCard 的 padding
+    // 与 main.cpp 的 inW 推导共用同一常量，杜绝两处数值不一致导致内容贴边。
+    // 16px 保证控件与卡片边框之间有明确呼吸间距（用户反馈 12px 仍显贴边）。
+    c.width(width).padding(kCardInset).theme(th);
     c.content([&] {
         // 卡片内容容器是 Stack（子节点叠放）：标题与主体必须放进
         // 同一个 Column 才会纵向排列，否则两者会重叠在同一行。

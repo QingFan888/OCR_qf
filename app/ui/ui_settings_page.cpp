@@ -32,18 +32,29 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
         // requestUpdate，下一帧 compose 按新主题重绘）。只改颜色，
         // 不触碰布局与交互。
         {
+            // 标签行显示中文主题名（uiThemeDisplayNames，与分段控件一致）；
+            // 非法值回落 Blue 的显示名。
+            UiThemeName curTheme = UiThemeName::Blue;
+            if (!uiThemeNameFromStr(rs.cfg.ui_theme, curTheme))
+                curTheme = UiThemeName::Blue;
+            int dispCount = 0;
+            const char* const* dispNames = uiThemeDisplayNames(dispCount);
+            const int ti = static_cast<int>(curTheme);
+            const char* themeDisp = (ti >= 0 && ti < dispCount)
+                ? dispNames[ti] : "蓝色";
             char themeLabel[48];
-            std::snprintf(themeLabel, sizeof(themeLabel), "界面主题：%s",
-                          rs.cfg.ui_theme.c_str());
+            std::snprintf(themeLabel, sizeof(themeLabel), "界面主题：%s", themeDisp);
             ui.text("theme_label").text(themeLabel).fontSize(widgets::scaledFont(style.fs, 12.0f))
                .width(core::SizeValue::fill()).wrap(true)
                .color(components::theme::withOpacity(th.text, 0.72f))
                .horizontalAlign(core::HorizontalAlign::Left).build();
 
-            // 主题分段控件：标签取 uiThemeNames（顺序即 UiThemeName 枚举），
-            // 选中下标由 cfg.ui_theme 反查（非法值回落 Blue）。
+            // 主题分段控件：标签取 uiThemeDisplayNames（中文显示名，顺序即
+            // UiThemeName 枚举），选中下标由 cfg.ui_theme 反查（非法值回落 Blue）。
+            // 配置键（ui_theme = "Blue" 等）仍用 uiThemeNameToStr 的英文名，
+            // 显示与存储分离（2026-12-08 P2）。
             int nameCount = 0;
-            const char* const* names = uiThemeNames(nameCount);
+            const char* const* names = uiThemeDisplayNames(nameCount);
             int selIdx = 0;
             {
                 UiThemeName cur = UiThemeName::Blue;
@@ -79,9 +90,11 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 .step(1.0f)
                 .size(inW, 28.0f).theme(th);
         fsSlider.onChange([&live](float v) {
+            // 防抖落盘（2026-12-08，P1-I4）：拖动中只更新内存 + requestUpdate，
+            // 300ms 静默后由 config 层 worker 一次性写盘，避免密集磁盘 IO。
             std::lock_guard<std::mutex> lock(g_stateMtx);
             live.cfg.font_size = v;
-            ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
             app::requestUpdate();
         });
         fsSlider.build();
@@ -147,9 +160,10 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 .step(0.5f)
                 .size(inW, 28.0f).theme(th);
         toastDurSlider.onChange([&live](float v) {
+            // 防抖落盘（P1-I4）：拖动中只更新内存，300ms 静默后统一写盘。
             std::lock_guard<std::mutex> lock(g_stateMtx);
             live.cfg.toast_duration_sec = v;
-            ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
             app::requestUpdate();
         });
         toastDurSlider.build();
@@ -168,9 +182,10 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 .step(1.0f)
                 .size(inW, 28.0f).theme(th);
         toastFs1Slider.onChange([&live](float v) {
+            // 防抖落盘（P1-I4）：拖动中只更新内存，300ms 静默后统一写盘。
             std::lock_guard<std::mutex> lock(g_stateMtx);
             live.cfg.toast_font_size_line1 = v;
-            ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
             app::requestUpdate();
         });
         toastFs1Slider.build();
@@ -189,9 +204,10 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 .step(1.0f)
                 .size(inW, 28.0f).theme(th);
         toastFsSlider.onChange([&live](float v) {
+            // 防抖落盘（P1-I4）：拖动中只更新内存，300ms 静默后统一写盘。
             std::lock_guard<std::mutex> lock(g_stateMtx);
             live.cfg.toast_font_size = v;
-            ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
             app::requestUpdate();
         });
         toastFsSlider.build();
@@ -271,43 +287,18 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     "小字更准但耗时增加；仅 onnx 引擎生效。",
                     style, inW, tipZ);
 
-                // 块大小输入：int 语义，手动构造输入框（addInput 绑定的是 string&）。
+                // 块大小输入：int 语义，经 addClampedInput 统一构造
+                //（2026-12-08，P1-C1：原三段重复的手动输入框+clamp+try/catch
+                //  样板收口为 widgets::addClampedInput）。
                 // onChange 解析后经 ocr_qf::clampTileSize 钳制（64~4096，0=关闭）
                 // 再写 live.cfg；非法输入不写入。钳制规则与 loadConfig/saveConfig
                 // 共用同一实现（步骤 G：validateConfig 集中化），改范围只改一处。
-                // ⓘ 浮层必须包在列容器内（相对列原点定位），与 addInput 带 tip 的写法一致。
-                ui.column("set_det_tile_size.wrap").width(inW).gap(8.0f)
-                   .content([&] {
-                    ui.text("set_det_tile_size.label")
-                       .text("分块块大小（px）").fontSize(widgets::scaledFont(style.fs, 12.0f))
-                       .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
-                       .color(components::theme::withOpacity(th.text, 0.72f))
-                       .horizontalAlign(core::HorizontalAlign::Left).build();
-                    auto tileIn = components::input(ui, "set_det_tile_size");
-                    {
-                        char tileBuf[16];
-                        std::snprintf(tileBuf, sizeof(tileBuf), "%d", rs.cfg.det_tile_size);
-                        tileIn.size(inW, 34.0f).fontSize(widgets::scaledFont(style.fs, 13.0f))
-                              .value(tileBuf).placeholder("512").theme(th);
-                    }
-                    tileIn.onChange([&live](const std::string& v) {
-                        std::lock_guard<std::mutex> lock(g_stateMtx);
-                        try {
-                            // 钳制规则集中于 clampTileSize（0=关闭；正数钳 64~4096），
-                            // 与 loadConfig/saveConfig 的 validateConfig 同一实现。
-                            live.cfg.det_tile_size = ocr_qf::clampTileSize(std::stoi(v));
-                        } catch (...) {
-                            // 非法输入：不改动配置
-                        }
-                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                        app::requestUpdate();
-                    });
-                    tileIn.build();
-                    widgets::addInfo(ui, "set_det_tile_size",
-                            "推荐 512。范围 64~4096，超范围自动钳制；0 = 关闭分块。改动后下次识别生效。",
-                            16.0f, 16.0f, style, inW, tipZ);
-                   })
-                   .build();
+                widgets::addClampedInput<int>(ui, "set_det_tile_size",
+                    "分块块大小（px）", live.cfg.det_tile_size,
+                    [](const std::string& v) { return std::stoi(v); },
+                    [](int v) { return ocr_qf::clampTileSize(v); },
+                    style, inW, ctx, "512",
+                    "推荐 512。范围 64~4096，超范围自动钳制；0 = 关闭分块。改动后下次识别生效。");
 
                 // ── 二次识别（rec refine）──
                 // 低置信度块放大后重识别一次，取更可信结果替换；高置信块直通。
@@ -340,46 +331,17 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     "模糊/低对比度文字更准；需同时开启上方二次识别。耗时略增。",
                     style, inW, tipZ);
 
-                // 阈值输入：float 语义，手动构造（addInput 绑定 string&）。
+                // 阈值输入：float 语义，经 addClampedInput 统一构造（P1-C1）。
                 // onChange 解析后经 ocr_qf::clampRefineThreshold 钳制（0.1~0.99）
                 // 再写 live.cfg；非法输入不写入。钳制规则与 loadConfig/saveConfig
                 // 共用同一实现（步骤 G：validateConfig 集中化）。
-                // ⓘ 浮层包在列容器内（相对列原点定位），与 det_tile 写法一致。
-                ui.column("set_rec_threshold.wrap").width(inW).gap(8.0f)
-                   .content([&] {
-                    ui.text("set_rec_threshold.label")
-                       .text("二次识别置信度阈值").fontSize(widgets::scaledFont(style.fs, 12.0f))
-                       .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
-                       .color(components::theme::withOpacity(th.text, 0.72f))
-                       .horizontalAlign(core::HorizontalAlign::Left).build();
-                    auto thrIn = components::input(ui, "set_rec_threshold");
-                    {
-                        char thrBuf[16];
-                        std::snprintf(thrBuf, sizeof(thrBuf), "%.2f", rs.cfg.rec_refine_threshold);
-                        thrIn.size(inW, 34.0f).fontSize(widgets::scaledFont(style.fs, 13.0f))
-                              .value(thrBuf).placeholder("0.75").theme(th);
-                    }
-                    thrIn.onChange([&live](const std::string& v) {
-                        std::lock_guard<std::mutex> lock(g_stateMtx);
-                        try {
-                            // 钳制规则集中于 clampRefineThreshold（0.1~0.99，
-                            // 越界自动收敛，避免误设 0/1 失去意义），
-                            // 与 loadConfig/saveConfig 的 validateConfig 同一实现。
-                            live.cfg.rec_refine_threshold =
-                                ocr_qf::clampRefineThreshold(std::stod(v));
-                        } catch (...) {
-                            // 非法输入：不改动配置
-                        }
-                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                        app::requestUpdate();
-                    });
-                    thrIn.build();
-                    widgets::addInfo(ui, "set_rec_threshold",
-                            "置信度低于该值的块触发二次识别（放大重识别）。"
-                            "范围 0.1~0.99，默认 0.75；超范围自动钳制。改动后下次识别生效。",
-                            16.0f, 16.0f, style, inW, tipZ);
-                   })
-                   .build();
+                widgets::addClampedInput<double>(ui, "set_rec_threshold",
+                    "二次识别置信度阈值", live.cfg.rec_refine_threshold,
+                    [](const std::string& v) { return std::stod(v); },
+                    [](double v) { return ocr_qf::clampRefineThreshold(v); },
+                    style, inW, ctx, "0.75",
+                    "置信度低于该值的块触发二次识别（放大重识别）。"
+                    "范围 0.1~0.99，默认 0.75；超范围自动钳制。改动后下次识别生效。");
 
                 // ── ORT 会话选项（性能调优，仅 onnx 引擎生效）──
                 // 改配置需重启引擎（会话选项只在 CreateSession 时生效），
@@ -398,46 +360,18 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     "仅 onnx 引擎生效，需重启引擎。",
                     style, inW, tipZ);
 
-                // 2) intra-op 线程数输入：int 语义，手动构造（与 det_tile 同款交互）
-                //    0 = 不设置（ORT 默认=物理核数）；onChange 经 ocr_qf::clampIntraThreads
-                //    钳制（1~256），非法输入不写入。钳制规则与 loadConfig/saveConfig
-                //    共用同一实现（步骤 G：validateConfig 集中化）。
-                ui.column("set_intra_threads.wrap").width(inW).gap(8.0f)
-                   .content([&] {
-                    ui.text("set_intra_threads.label")
-                       .text("推理线程数（0=自动）").fontSize(widgets::scaledFont(style.fs, 12.0f))
-                       .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
-                       .color(components::theme::withOpacity(th.text, 0.72f))
-                       .horizontalAlign(core::HorizontalAlign::Left).build();
-                    auto thrIn2 = components::input(ui, "set_intra_threads");
-                    {
-                        char thrBuf[16];
-                        std::snprintf(thrBuf, sizeof(thrBuf), "%d", rs.cfg.rec_intra_threads);
-                        thrIn2.size(inW, 34.0f).fontSize(widgets::scaledFont(style.fs, 13.0f))
-                              .value(thrBuf).placeholder("0").theme(th);
-                    }
-                    thrIn2.onChange([&live](const std::string& v) {
-                        std::lock_guard<std::mutex> lock(g_stateMtx);
-                        try {
-                            // 钳制规则集中于 clampIntraThreads（0=自动；
-                            // 正数钳 1~256 防止超量线程争抢），
-                            // 与 loadConfig/saveConfig 的 validateConfig 同一实现。
-                            live.cfg.rec_intra_threads =
-                                ocr_qf::clampIntraThreads(std::stoi(v));
-                        } catch (...) {
-                            // 非法输入：不改动配置
-                        }
-                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                        app::requestUpdate();
-                    });
-                    thrIn2.build();
-                    widgets::addInfo(ui, "set_intra_threads",
-                            "ORT 单次推理的并行线程数。0 = 自动（物理核数）；"
-                            "物理核多时可设 4~8 避免超线程争抢。范围 1~256，"
-                            "需重启引擎生效（会话选项只在启动时应用）。",
-                            16.0f, 16.0f, style, inW, tipZ);
-                   })
-                   .build();
+                // 2) intra-op 线程数输入：int 语义，经 addClampedInput 统一构造
+                //    （P1-C1）。0 = 不设置（ORT 默认=物理核数）；onChange 经
+                //    ocr_qf::clampIntraThreads 钳制（1~256），非法输入不写入。
+                //    钳制规则与 loadConfig/saveConfig 共用同一实现（步骤 G）。
+                widgets::addClampedInput<int>(ui, "set_intra_threads",
+                    "推理线程数（0=自动）", live.cfg.rec_intra_threads,
+                    [](const std::string& v) { return std::stoi(v); },
+                    [](int v) { return ocr_qf::clampIntraThreads(v); },
+                    style, inW, ctx, "0",
+                    "ORT 单次推理的并行线程数。0 = 自动（物理核数）；"
+                    "物理核多时可设 4~8 避免超线程争抢。范围 1~256，"
+                    "需重启引擎生效（会话选项只在启动时应用）。");
             }
         });
     }
@@ -494,7 +428,10 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                       style);
         auto btnRestart = components::button(ui, "btn_restart");
         btnRestart.icon(0xF021).text("重启")          // 0xF021 = refresh/重启图标
-               .size(inW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, true);
+               .size(inW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, true)
+               // 忙碌时禁用（与 restartApp 内部的 g_busy 拒绝双保险）：
+               // 识别进行中不允许重启，避免引擎 reset 与 recognize 并发。
+               .disabled(rs.busy);
         btnRestart.onClick([&live]() {
             // restartApp 内部完成保存配置/关引擎/释放互斥体/启新进程/shutdown，
             // 调用后本进程即将退出，无需再 requestUpdate。

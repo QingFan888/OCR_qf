@@ -27,6 +27,14 @@ bool fileExists(const std::string& path);
 bool readFileBytes(const std::string& path, std::vector<unsigned char>& out);
 bool readFileText(const std::string& path, std::string& out);
 
+// ── Python 解释器解析（tiny 引擎专用，GUI/CLI/DLL 共用）──
+// 规则：内置轻量运行时（baseDir/runtime/python/Scripts/python.exe）存在则优先；
+// 否则按 config 中用户配置的 paths.venv_python 解析（resolvePath 相对 baseDir）。
+// 旧代码在内置运行时缺失时硬编码回退到机器专属绝对路径（如 E:/.../ppocr_venv），
+// 换机即失效；现改为尊重配置值，内置路径只是默认偏好（见 config/app_config.cpp
+// 的 AppConfig 字段注释与 tools/build_runtime.py 生成的内置运行时）。
+std::string resolveVenvPython(const std::string& baseDir, const std::string& configured);
+
 // ── 剪贴板读取（CLI 用；不依赖 EUI-NEO）──
 // 从系统剪贴板取图片（CF_DIB → 包成 BMP）或文字（CF_UNICODETEXT → UTF-8）。
 std::vector<unsigned char> clipboardBmp();

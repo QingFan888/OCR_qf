@@ -240,4 +240,12 @@ const char* const* uiThemeNames(int& count) {
     return kNames;
 }
 
+// 主题中文显示名（UI 分段控件标签，2026-12-08 P2）：
+// 与 uiThemeNames 一一对应（下标即枚举值），顺序不变。
+const char* const* uiThemeDisplayNames(int& count) {
+    static const char* const kDisplay[] = {"蓝色", "绿色", "紫色", "橙色", "红色", "深色"};
+    count = static_cast<int>(sizeof(kDisplay) / sizeof(kDisplay[0]));
+    return kDisplay;
+}
+
 } // namespace app

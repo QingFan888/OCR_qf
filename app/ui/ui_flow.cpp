@@ -657,6 +657,21 @@ void runFlow(AppState& st, int source) {
 // （加载模型数百 ms），旧进程尽快退出销毁窗口；两者短暂重叠仅造成几百 ms 的
 // 双窗口同屏，视觉可接受，且互斥体已释放无逻辑冲突。
 void restartApp(AppState& st) {
+    // ── 忙碌保护（2026-12-08，P0-I2）──
+    // 下方步骤 2 会 g_engine.reset()，与 doWork 的 recognize()/引擎重建并发
+    // 会导致崩溃。旧注释假设「重启时 worker 必已空闲」但无任何检查；
+    // 设置页「重启」按钮与托盘「重启」都不经过 g_busy 去重，忙时点击
+    // 会直接进入重启流程。这里显式拒绝并提示，等待当前识别完成后再试。
+    if (g_busy.load(std::memory_order_relaxed)) {
+        {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            st.status = "识别进行中，请等待完成后再重启";
+        }
+        app::requestUpdate();
+        diag::log("restartApp: rejected (busy)");
+        return;
+    }
+
     diag::log("restartApp: begin");
 
     // 1. 保存配置（与设置页 onChange 相同路径：exeDir()/config.ini）。
@@ -666,11 +681,16 @@ void restartApp(AppState& st) {
         std::lock_guard<std::mutex> lock(g_stateMtx);
         cfgSnapshot = st.cfg;
     }
+    // 防抖队列兜底（P1-I4）：滑块/输入框拖动后 300ms 内点重启，防抖 worker
+    // 可能尚未落盘；flushConfigSave 先强制写盘，再走本处 saveConfig，
+    // 保证新进程读到的 config.ini 与当前内存一致。
+    ocr_qf::flushConfigSave();
     ocr_qf::saveConfig(exeDir() + "config.ini", cfgSnapshot);
     diag::log("restartApp: config saved");
 
-    // 2. 关闭常驻引擎（若存在）。g_engine 由 doWork 单 worker 线程读写，
-    //    重启时 worker 必已空闲（busy=false），此处安全 reset。
+    // 2. 关闭常驻引擎（若存在）。g_engine 由 doWork 单 worker 线程读写；
+    //    函数开头已检查 g_busy 为 false（识别完成），worker 此刻不在
+    //    recognize()/引擎重建路径上，此处 reset 安全。
     if (g_engine) {
         g_engine->stop();
         g_engine.reset();

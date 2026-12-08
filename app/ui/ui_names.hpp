@@ -10,6 +10,5 @@ namespace app {
 inline constexpr const char* kEngineNames[] = {"tiny", "paddle", "ai", "onnx"};
 inline constexpr const char* kBackendNames[] = {"mymemory", "onlineapi", "localhttp", "llamacpp"};
 inline constexpr const char* kSourceNames[] = {"截图", "剪贴板图", "剪贴板文字"};
-inline constexpr const char* kAiProviderNames[] = {"OpenAiCompatible", "Doubao", "Kimi", "Zhipu", "Ollama"};
 
 } // namespace app

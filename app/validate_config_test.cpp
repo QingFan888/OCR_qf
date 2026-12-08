@@ -15,9 +15,11 @@
 // 断言标签用英文，避免 MSVC 源文件编码（GBK/UTF-8）差异干扰。
 #include "config/app_config.hpp"
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <thread>
 
 using namespace ocr_qf;
 
@@ -34,6 +36,8 @@ static void writeIni(const std::string& path, const std::string& content) {
 }
 
 int main() {
+    // 禁用 stdout 缓冲：防止重定向到文件时缓冲不 flush 导致误判挂起。
+    setvbuf(stdout, nullptr, _IONBF, 0);
     const std::string iniPath = "validate_config_test_tmp.ini";
 
     // ── 用例 1：clampTileSize 边界与语义 ──
@@ -205,6 +209,61 @@ int main() {
               std::fabs(back.rec_refine_threshold - 0.85) < 1e-9 &&
               back.rec_intra_threads == 6 && back.rec_graph_opt == 1,
               "case10: round-trip stable for valid values");
+    }
+
+    // ── 用例 11：配置写盘防抖（2026-12-08，P1-I4）──
+    // requestConfigSave 只记录请求，worker 静默期后落盘；flushConfigSave 强制落盘。
+    // 验证：① 多次请求只保留最新值；② flush 后落盘内容正确；③ 落盘经 validateConfig 兜底。
+    // 注意：防抖 worker 是 detached 常驻线程，进程退出时不 join。若在
+    // flush 之后仍有 worker 正在落盘（或静默期未到），进程析构阶段
+    // std::thread 析构会触发 terminate。因此本用例末尾必须等待 worker
+    // 完全空闲（再 flush 一次直到 pending 清空）后才允许 main 返回。
+    {
+        const std::string debPath = "validate_config_test_debounce.ini";
+        std::remove(debPath.c_str());
+        // 连续 3 次请求（模拟滑块拖动），最后一次 det_tile_size=777 必须落盘
+        AppConfig c1, c2, c3;
+        c1.det_tile_size = 100;
+        c2.det_tile_size = 200;
+        c3.det_tile_size = 777;
+        requestConfigSave(debPath, c1);
+        requestConfigSave(debPath, c2);
+        requestConfigSave(debPath, c3);
+        flushConfigSave();
+        AppConfig back;
+        bool loaded = loadConfig(debPath, back);
+        check(loaded && back.det_tile_size == 777,
+              "case11: debounce flush writes last request");
+        // flush 幂等：无挂起请求时立即返回（不阻塞、不产生多余写）
+        flushConfigSave();
+        std::remove(debPath.c_str());
+    }
+
+    // ── 用例 12：readIniBoolEarly（2026-12-08，P1-C2 抽取）──
+    // 语义：0/false/False/no → false；其余非空值/键缺失/文件缺失 → true（默认开启）。
+    {
+        const std::string iniPath2 = "validate_config_test_ini2.ini";
+        writeIni(iniPath2,
+                 "ui.tray_on_close=0\n"
+                 "external.cli.enabled=false\n"
+                 "external.http.enabled=False\n"
+                 "external.dll.enabled=no\n"
+                 "ui.custom=1\n");
+        check(!readIniBoolEarly(iniPath2, "ui.tray_on_close"),
+              "case12: 0 -> false");
+        check(!readIniBoolEarly(iniPath2, "external.cli.enabled"),
+              "case12b: false -> false");
+        check(!readIniBoolEarly(iniPath2, "external.http.enabled"),
+              "case12c: False -> false");
+        check(!readIniBoolEarly(iniPath2, "external.dll.enabled"),
+              "case12d: no -> false");
+        check(readIniBoolEarly(iniPath2, "ui.custom"),
+              "case12e: non-empty non-false -> true");
+        check(readIniBoolEarly(iniPath2, "missing.key"),
+              "case12f: missing key -> true (default on)");
+        check(readIniBoolEarly("validate_config_test_missing_file.ini", "any.key"),
+              "case12g: missing file -> true (default on)");
+        std::remove(iniPath2.c_str());
     }
 
     std::remove(iniPath.c_str());

@@ -158,9 +158,6 @@ ocr_qf::AppConfig resolvedEnginePaths(const ocr_qf::AppConfig& cfg);
 //   · onnx   → onnx 模型目录存在（含 det/rec 模型）
 bool engineAvailable(const ocr_qf::AppConfig& cfg, ocr_qf::EngineType t);
 
-// 当前已可用引擎的数量（用于识别页「单引擎徽章 vs 多引擎分段」切换）。
-int countAvailableEngines(const ocr_qf::AppConfig& cfg);
-
 // ── 配置加载 ──
 // 从 exeDir()/config.ini 读取配置（失败则用默认值），处理内置 Python 运行时
 // 优先级、引擎吸附（配置引擎不可用时落到第一个可用引擎），并初始化 status。

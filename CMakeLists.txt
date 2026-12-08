@@ -41,6 +41,7 @@ add_executable(OCR_qf
     core/ocr_engine.cpp
     core/translator.cpp
     core/text_fix.cpp
+    core/cli_utils.cpp     # resolveVenvPython（GUI 与 CLI/DLL 共用 Python 解释器解析）
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
     engines/ai/ai_engine.cpp

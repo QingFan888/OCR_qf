@@ -11,8 +11,10 @@
 #include <windows.h>
 #include <shellapi.h>
 
-#include <fstream>
 #include <string>
+
+// config/app_config.hpp：readIniBoolEarly（P1-C2 抽取的早期 ini 布尔读取）
+#include "config/app_config.hpp"
 
 // SDK 的 app_main.cpp 提供 eui_app_run()，但 SDK 头文件未声明，此处显式声明。
 // 定义 EUI_APP_RUNNER_LIBRARY 后 SDK 不生成 main()，由本文件提供。
@@ -39,26 +41,10 @@ std::string moduleDirA() {
 }
 
 // 读取 config.ini 中的 external.<name>.enabled 开关（缺省/缺失一律视为开启，兼容旧配置）。
+// 解析逻辑与 GUI 的 readTrayOnClose 共用 config/app_config.cpp 的
+// readIniBoolEarly（2026-12-08，P1-C2 抽取，消除两份手写 ini 解析）。
 bool externalEnabled(const char* key) {
-    std::ifstream f(moduleDirA() + "config.ini");
-    std::string line;
-    while (std::getline(f, line)) {
-        const auto p = line.find('=');
-        if (p == std::string::npos) continue;
-        std::string k = line.substr(0, p);
-        std::string v = line.substr(p + 1);
-        // 去首尾空白
-        auto trim = [](std::string s) {
-            const auto b = s.find_first_not_of(" \t\r\n");
-            if (b == std::string::npos) return std::string();
-            const auto e = s.find_last_not_of(" \t\r\n");
-            return s.substr(b, e - b + 1);
-        };
-        if (trim(k) != key) continue;
-        v = trim(v);
-        return !(v == "0" || v == "false" || v == "False" || v == "no");
-    }
-    return true;  // 未找到该键或文件不存在 → 默认开启
+    return ocr_qf::readIniBoolEarly(moduleDirA() + "config.ini", key);
 }
 
 // 命令行参数转义：含空格/引号/空串时用双引号包裹，内部反斜杠与引号按 Windows 规则转义。

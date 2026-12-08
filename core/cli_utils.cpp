@@ -144,5 +144,16 @@ void printJson(const std::string& json) {
     print(json + "\n");
 }
 
+std::string resolveVenvPython(const std::string& baseDir, const std::string& configured) {
+    // 1. 内置轻量运行时优先（build_runtime.py 生成；主 zip 仅自带 onnx 时可能缺失）。
+    const std::string bundled = baseDir + "runtime/python/Scripts/python.exe";
+    if (fileExists(bundled)) return bundled;
+    // 2. 尊重 config 里用户配置的 paths.venv_python（相对路径按 exe 目录解析）。
+    //    不再硬编码回退机器专属绝对路径——旧值 "E:/Functional/ppocr_venv/..." 换机即失效。
+    //    配置为空时返回空串，tiny 引擎 start 会自然失败（CreateProcess 找不到解释器），
+    //    错误信息明确指向「需要配置 Python 解释器」，好过静默用错路径。
+    return resolvePath(baseDir, configured);
+}
+
 } // namespace cli
 } // namespace ocr_qf

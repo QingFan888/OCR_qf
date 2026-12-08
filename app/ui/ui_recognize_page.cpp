@@ -338,21 +338,28 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
         // 三个按钮各自直接触发对应输入源流程（runFlow）。
         // 输入按钮统一用中性色（surface，theme(th,false)），
         // 与下方蓝色（primary）复制按钮形成视觉对比。
+        // ── 忙碌禁用（2026-12-08）──
+        // 识别进行中（rs.busy）时三个按钮禁用：识别耗时可达数秒（tiny 冷启动、
+        // 大图），期间禁用按钮给出明确视觉反馈，同时杜绝重复触发入口。
+        // runFlow 内部 g_busy.exchange 去重逻辑保留，作双保险。
         auto btnShot = components::button(ui, "btn_shot");
         btnShot.icon(0xF061).text("截图")
-               .size(inW, 48.0f).fontSize(widgets::scaledFont(style.fs, 16.0f)).theme(th, false);
+               .size(inW, 48.0f).fontSize(widgets::scaledFont(style.fs, 16.0f)).theme(th, false)
+               .disabled(rs.busy);
         btnShot.onClick([&live]() { runFlow(live, 0); });
         btnShot.build();
 
         auto btnPasteImg = components::button(ui, "btn_paste_img");
         btnPasteImg.icon(0xF03E).text("粘贴")
-               .size(inW, 48.0f).fontSize(widgets::scaledFont(style.fs, 16.0f)).theme(th, false);
+               .size(inW, 48.0f).fontSize(widgets::scaledFont(style.fs, 16.0f)).theme(th, false)
+               .disabled(rs.busy);
         btnPasteImg.onClick([&live]() { runFlow(live, 1); });
         btnPasteImg.build();
 
         auto btnPasteText = components::button(ui, "btn_paste_text");
         btnPasteText.icon(0xF0F6).text("粘贴")
-               .size(inW, 48.0f).fontSize(widgets::scaledFont(style.fs, 16.0f)).theme(th, false);
+               .size(inW, 48.0f).fontSize(widgets::scaledFont(style.fs, 16.0f)).theme(th, false)
+               .disabled(rs.busy);
         btnPasteText.onClick([&live]() { runFlow(live, 2); });
         btnPasteText.build();
 
@@ -394,11 +401,12 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
     widgets::addCard(ui, "card_metrics", "性能指标", style, inW, [&]() {
         const float gap = 10.0f;
         const float third = (inW - 2.0f * gap) / 3.0f;
-        // valueColorOverride：非空则用它渲染数值（如低可信度用警示黄），
-        // 否则按 emphasize 决定（强调=白字，普通=蓝强调字）。
+        // 指标数值统一中性文字色（700 加粗已足够醒目）：强调色只保留给
+        // 分段选中/主按钮等交互态（Umi-OCR 原则）。emphasize 仅决定磁贴
+        // 底色（total 用 primary 蓝底突出）。（2026-12-08 P2：移除从未传值的
+        // valueColorOverride 参数与恒等三元残留，视觉收敛后的清理。）
         auto tile = [&](const std::string& id, const char* label,
-                        const std::string& value, bool emphasize,
-                        const core::Color* valueColorOverride = nullptr) {
+                        const std::string& value, bool emphasize) {
             auto t = ui.stack(id)
                 .width(third).height(52.0f);
             t.content([&] {
@@ -415,15 +423,10 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
                        .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
                        .color(components::theme::withOpacity(th.text, 0.72f))
                        .horizontalAlign(core::HorizontalAlign::Center).build();
-                    const core::Color valColor = valueColorOverride
-                        ? *valueColorOverride
-                        : (emphasize ? th.text : th.text);
-                    // 指标数值统一中性文字色（700 加粗已足够醒目）：强调色
-                    // 只保留给分段选中/主按钮等交互态（Umi-OCR 原则）。
                     ui.text(id + ".value")
                        .text(value).fontSize(widgets::scaledFont(style.fs, 15.0f)).fontWeight(700)
                        .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
-                       .color(valColor)
+                       .color(th.text)
                        .horizontalAlign(core::HorizontalAlign::Center).build();
                 });
             });

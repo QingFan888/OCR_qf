@@ -52,10 +52,27 @@ void renderExternalPage(eui::Ui& ui, const RenderState& rs, AppState& live,
     int tipZ = 2000;
 
     // 外部入口输入框：与设置页 addInput 相同，但额外 requestUpdate
-    // 让「当前地址」状态行立即刷新
+    // 让「当前地址」状态行立即刷新；落盘走防抖（2026-12-08，P1-I4）——
+    // 逐键 input 只更新内存 + requestUpdate，300ms 静默后由 config 层
+    // worker 一次性写盘，避免连续输入时密集磁盘 IO。
     auto extInput = [&](const char* id, const char* label, std::string& field, const char* tip) {
-        widgets::SetCtx ctxRefresh{&live, tipZ, true};
-        widgets::addInput(ui, id, label, field, style, inW, ctxRefresh, tip);
+        const auto& th = style.th;
+        ui.text(std::string(id) + ".label").text(label)
+           .fontSize(widgets::scaledFont(style.fs, 12.0f))
+           .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
+           .color(components::theme::withOpacity(th.text, 0.72f))
+           .horizontalAlign(core::HorizontalAlign::Left).build();
+        auto in = components::input(ui, id);
+        in.size(inW, 34.0f).fontSize(widgets::scaledFont(style.fs, 13.0f))
+          .value(field).placeholder(label).theme(th);
+        in.onChange([&field, &live](const std::string& v) {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            field = v;
+            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
+            app::requestUpdate();   // 立即刷新「当前地址」状态行
+        });
+        in.build();
+        if (tip && tip[0]) widgets::addInfo(ui, id, tip, 16.0f, 16.0f, style, inW, tipZ);
     };
 
     auto extCard = [&](const char* id, const char* title,
