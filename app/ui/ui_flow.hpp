@@ -42,4 +42,14 @@ void doWork(AppState& st, std::vector<unsigned char> shot);
 // 幂等（重复调用只启动一次）。首次 compose 时调用。
 void startRefreshThread();
 
+// ── 应用重启 ──
+// 安全重启：保存配置 → 关闭常驻引擎 → 释放单实例互斥体 → 启动新进程 →
+// 退出当前进程。供设置页「重启」按钮与托盘菜单「重启」项调用。
+// st：当前 AppState（用于 saveConfig 落盘最新配置）。
+// 必须在 UI 线程调用（内部会 app::shutdown()）。
+void restartApp(AppState& st);
+
+// 单实例互斥体释放（定义在 main.cpp，供 restartApp 调用）。
+void releaseInstanceMutex();
+
 } // namespace app

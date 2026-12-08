@@ -5,6 +5,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "app/ui/ui_settings_page.hpp"
+#include "app/ui/ui_flow.hpp"     // restartApp（设置页「重启」按钮）
 #include "config/app_config.hpp"
 
 #include <algorithm>
@@ -412,6 +413,27 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                                   style, inW, ctx);
                 break;
         }
+    });
+
+    // ── 卡片：应用（重启）──
+    // 「重启」用于让需要重启后生效的设置重新加载（如 rec.intra_threads /
+    // rec.graph_opt / det.tile_size 等会话级选项，只在引擎 CreateSession 时读取）。
+    // 重启流程：保存配置 → 关引擎 → 释放单实例互斥体 → 启新进程 → 退本进程
+    // （见 ui_flow.cpp restartApp）。与托盘菜单「重启」同一入口。
+    widgets::addCard(ui, "card_app", "应用", style, inW, [&]() {
+        widgets::hint(ui, "hint_restart",
+                      "部分设置（如推理线程数、图优化等级、分块块大小）需重启后生效。"
+                      "点击「重启」将保存当前配置并重新启动应用。",
+                      style);
+        auto btnRestart = components::button(ui, "btn_restart");
+        btnRestart.icon(0xF021).text("重启")          // 0xF021 = refresh/重启图标
+               .size(inW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, true);
+        btnRestart.onClick([&live]() {
+            // restartApp 内部完成保存配置/关引擎/释放互斥体/启新进程/shutdown，
+            // 调用后本进程即将退出，无需再 requestUpdate。
+            restartApp(live);
+        });
+        btnRestart.build();
     });
 }
 

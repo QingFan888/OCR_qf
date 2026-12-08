@@ -25,11 +25,13 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <string>
+#include <atomic>
 
 namespace {
 
 constexpr wchar_t kWindowClass[] = L"EUI_OCRQF_TrayWnd";
 constexpr int IDC_TRAY_SHOW = 1;
+constexpr int IDC_TRAY_RESTART = 3;   // 菜单 ID：重启（2 留给历史 Exit，不再使用）
 constexpr int IDC_TRAY_EXIT = 2;
 constexpr UINT kTrayId = 1;
 // 托盘鼠标事件回调消息（NIF_MESSAGE 模式）。
@@ -46,6 +48,13 @@ struct TrayState {
 };
 
 TrayState g_tray;
+
+// ── 重启请求标志 ──
+// SDK 主循环（app_runner，预编译在 eui_neo.lib）只消费 Show/Exit 两个托盘标志，
+// 没有「重启」消费点。故重启请求走独立 atomic 标志：托盘窗口过程置位，
+// 应用层（compose，UI 线程）通过 eui_tray_consume_restart_requested() 消费
+// 并调用 restartApp()。atomic 保证跨线程（托盘消息窗口线程 → UI 线程）安全。
+std::atomic<bool> g_restartRequested{false};
 
 // ── 工具：UTF-8 → UTF-16。
 // SDK 以 WIN32_LEAN_AND_MEAN 模式引入 windows.h，MultiByteToWideCharW 在此环境下
@@ -104,6 +113,7 @@ LRESULT TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                                              pt.x, pt.y, 0, hwnd, nullptr);
             switch (item) {
             case IDC_TRAY_SHOW: g_tray.showRequested = true; break;
+            case IDC_TRAY_RESTART: g_restartRequested.store(true); break;
             case IDC_TRAY_EXIT: g_tray.exitRequested = true; break;
             default: break;
             }
@@ -146,7 +156,9 @@ int eui_tray_init(const char* icon_path) {
 
     g_tray.icon = LoadTrayIcon(icon_path ? icon_path : "");
     g_tray.menu = CreatePopupMenu();
+    // 菜单顺序：显示 → 重启 → 退出（用户要求）。
     AppendMenuW(g_tray.menu, MF_STRING, IDC_TRAY_SHOW, L"显示");
+    AppendMenuW(g_tray.menu, MF_STRING, IDC_TRAY_RESTART, L"重启");
     AppendMenuW(g_tray.menu, MF_STRING, IDC_TRAY_EXIT, L"退出");
 
     NOTIFYICONDATAW nii{};
@@ -198,6 +210,24 @@ int eui_tray_consume_exit_requested(void) {
         return 1;
     }
     return 0;
+}
+
+// ── 重启请求消费（自定义扩展，非 SDK 桥接）──
+// 托盘菜单点「重启」时置位 g_restartRequested；应用层在 compose（UI 线程）
+// 轮询本函数，命中则调 restartApp()。消费即复位，保证只触发一次。
+int eui_tray_consume_restart_requested(void) {
+    bool expected = true;
+    if (g_restartRequested.compare_exchange_strong(expected, false)) {
+        return 1;
+    }
+    return 0;
+}
+
+// 只读窥探（不复位）：供刷新线程判断是否需要 requestUpdate 驱动一帧，
+// 让 compose（UI 线程）去消费真正的重启请求。窥探与消费分离，避免
+// 刷新线程误吞标志导致 compose 永远看不到。
+int eui_tray_peek_restart_requested(void) {
+    return g_restartRequested.load() ? 1 : 0;
 }
 
 void eui_tray_shutdown(void) {

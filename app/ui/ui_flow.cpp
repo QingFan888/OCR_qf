@@ -20,6 +20,11 @@
 
 namespace app {
 
+// ── 托盘重启请求桥接（C，定义在 app/tray.cpp）──
+// peek：刷新线程只读窥探，决定是否 requestUpdate 驱动一帧；
+// consume：compose（UI 线程）消费并复位（在 main.cpp 调用，此处仅声明 peek）。
+extern "C" int eui_tray_peek_restart_requested(void);
+
 std::vector<unsigned char> clipBmp() {
     if (!IsClipboardFormatAvailable(CF_DIB)) return {};
     if (!OpenClipboard(nullptr)) return {};
@@ -304,7 +309,13 @@ void startRefreshThread() {
     std::thread([] {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            if (g_busy.load(std::memory_order_relaxed)) app::requestUpdate();
+            // 忙碌时持续驱动界面刷新；同时轮询托盘「重启」请求——
+            // 托盘点击不伴随 busy，若不主动 requestUpdate，compose 不会重跑，
+            // 重启标志将无人消费。命中即驱动一帧，由 compose（UI 线程）消费。
+            if (g_busy.load(std::memory_order_relaxed) ||
+                eui_tray_peek_restart_requested()) {
+                app::requestUpdate();
+            }
         }
     }).detach();
 }
@@ -611,6 +622,75 @@ void runFlow(AppState& st, int source) {
             doWork(*s, {});
         }).detach();
     }
+}
+
+// ── 应用重启 ──
+// 时序（解决单实例互斥体冲突）：
+//   1. 保存配置（saveConfig 落盘，新进程启动时读到最新值）；
+//   2. 关闭常驻引擎（释放 onnx/paddle 模型内存，避免新旧进程同时占模型文件）；
+//   3. 释放单实例互斥体（CloseHandle，命名互斥体最后一个句柄关闭即销毁）；
+//   4. CreateProcess 启动新进程（带 --gui 参数）；
+//   5. app::shutdown() 退出当前进程（SDK 清理窗口/托盘/渲染资源）。
+// 关键：步骤 3 必须在步骤 4 之前——否则新进程启动时发现互斥体仍存在
+// （ERROR_ALREADY_EXISTS），会误判「已有实例」而激活旧窗口后自杀，重启失败。
+// 互斥体释放后，新进程 CreateMutexW 成功创建（不再返回 ALREADY_EXISTS），
+// 走「新实例」分支正常启动，**不执行 EnumWindows**，故旧窗口残留不影响。
+// 步骤 4/5 顺序：先 CreateProcess（立即返回）再 shutdown——新进程并行初始化
+// （加载模型数百 ms），旧进程尽快退出销毁窗口；两者短暂重叠仅造成几百 ms 的
+// 双窗口同屏，视觉可接受，且互斥体已释放无逻辑冲突。
+void restartApp(AppState& st) {
+    diag::log("restartApp: begin");
+
+    // 1. 保存配置（与设置页 onChange 相同路径：exeDir()/config.ini）。
+    //    锁内取 cfg 副本，锁外落盘（saveConfig 是文件 IO，不持锁跨 IO）。
+    ocr_qf::AppConfig cfgSnapshot;
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        cfgSnapshot = st.cfg;
+    }
+    ocr_qf::saveConfig(exeDir() + "config.ini", cfgSnapshot);
+    diag::log("restartApp: config saved");
+
+    // 2. 关闭常驻引擎（若存在）。g_engine 由 doWork 单 worker 线程读写，
+    //    重启时 worker 必已空闲（busy=false），此处安全 reset。
+    if (g_engine) {
+        g_engine->stop();
+        g_engine.reset();
+        g_engineIdx = -1;
+        g_engineModel.clear();
+        g_enginePython.clear();
+        g_engineTileSize = 0;
+        diag::log("restartApp: engine stopped");
+    }
+
+    // 3. 释放单实例互斥体（定义在 main.cpp）。
+    releaseInstanceMutex();
+
+    // 4. 启动新进程。--gui 显式声明图形界面模式（launcher.cpp 默认即 GUI）。
+    {
+        wchar_t exePath[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+        std::wstring cmd = std::wstring(L"\"") + exePath + L"\" --gui";
+        STARTUPINFOW si = {};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi = {};
+        std::wstring mutableCmd = cmd;
+        const BOOL ok = CreateProcessW(
+            exePath, mutableCmd.data(), nullptr, nullptr, FALSE,
+            0, nullptr, nullptr, &si, &pi);
+        if (ok) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            diag::log("restartApp: new process launched");
+        } else {
+            diag::log("restartApp: CreateProcess failed, err=" +
+                      std::to_string((int)GetLastError()));
+        }
+    }
+
+    // 5. 退出当前进程（SDK 清理窗口/托盘/渲染）。
+    diag::log("restartApp: shutting down current process");
+    app::shutdown();
 }
 
 } // namespace app

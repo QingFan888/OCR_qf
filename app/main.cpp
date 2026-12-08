@@ -36,6 +36,11 @@
 
 namespace app {
 
+// ── 托盘重启请求消费（C 桥接，定义在 app/tray.cpp）──
+// 托盘菜单点「重启」置位标志；compose（UI 线程）轮询，命中则调 restartApp()。
+// SDK 主循环只认 Show/Exit，重启走此自定义通道。
+extern "C" int eui_tray_consume_restart_requested(void);
+
 // ── 托盘开关：dslAppConfig() 在窗口/托盘初始化前被 SDK 读取（早于 compose 里的 loadConfig），
 //    因此这里直接从 config.ini 读取 ui.tray_on_close，决定启动时是否启用系统托盘。
 //    缺省/键缺失 → 默认开启（点「X」缩进托盘，托盘右键「退出」才退出）。
@@ -99,6 +104,19 @@ bool ensureSingleInstance() {
     }
     // 新实例：保留互斥体句柄，正常继续启动。
     return false;
+}
+
+// ── 重启支持：主动释放单实例互斥体 ──
+// 重启流程需要先启动新进程、再退出旧进程；但新进程启动时若旧进程仍持有
+// Local\OCR_QF_SingleInstance 互斥体，会误判「已有实例」而激活旧窗口后自杀。
+// 故重启前由 restartApp() 调用本函数关闭互斥体句柄（命名互斥体在最后一个
+// 句柄关闭时即被系统销毁），新进程随后 CreateProcess 即可正常获取。
+// 句柄置空防止重复释放；本函数幂等。
+void releaseInstanceMutex() {
+    if (g_instanceMutex) {
+        CloseHandle(g_instanceMutex);
+        g_instanceMutex = nullptr;
+    }
 }
 
 // ── 自测：复现「真实 App（GLFW 主窗口活跃）+ 独立线程覆盖窗」的截图路径 ──
@@ -184,6 +202,15 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
         g_configLoaded = true;
         startRefreshThread();
         if (std::getenv("OCRQF_SELFTEST") != nullptr) runSelfTest();  // 自测：复现真实 App 环境下的截图路径
+    }
+
+    // ── 托盘「重启」请求消费（UI 线程）──
+    // 托盘菜单点「重启」→ tray.cpp 置位 atomic 标志 → 本处消费并调 restartApp()。
+    // restartApp 内部会保存配置、关引擎、释放互斥体、启新进程、shutdown 本进程，
+    // 故此处调用后不再继续渲染（进程即将退出）。消费即复位，只触发一次。
+    if (eui_tray_consume_restart_requested()) {
+        restartApp(st);
+        return;   // restartApp 已 app::shutdown()，本帧不再渲染
     }
 
     // ── 渲染快照：worker 会并发写 status/文本/块/耗时/可信度等，这里一次性锁内读入局部，
