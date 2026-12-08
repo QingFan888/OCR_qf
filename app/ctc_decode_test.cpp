@@ -62,21 +62,22 @@ int main() {
         check(r.text == "a" && r.confidence > 0.99, "case3: single char");
     }
 
-    // case4: 相邻重复合并（a a a → "a"）
+    // case4: 无 blank 分隔的同列连续步合并（a a a → "a"）。
+    //        这是 CTC 路径展开的定义要求：同一字符跨多帧只算一次。
     {
         auto buf = mkProbs({mkRow(kDS, 1), mkRow(kDS, 1), mkRow(kDS, 1)});
         auto r = ctcDecodeProbs(buf.data(), 3, kDS, testChar);
-        check(r.text == "a", "case4: adjacent duplicates merged");
+        check(r.text == "a", "case4: consecutive same-col steps merged");
     }
 
-    // case5: blank 不重置 prev（a a blank a a → "a"，与本实现/PP-OCR
-    //        一致；torch 标准 CTC 中 blank 才会断开重复——此处锁定
-    //        引擎实际行为，防止重构时悄悄改变语义）
+    // case5: blank 重置 last_idx（a a blank a a → "aa"）。
+    //        这是 2026-12-08 的修复点：此前 blank 不重置 prev，导致
+    //        "aa" 被误吞成 "a"。PP-OCR 官方 CTCDecoder 行为即为此。
     {
         auto buf = mkProbs({mkRow(kDS, 1), mkRow(kDS, 1), mkRow(kDS, 0),
                             mkRow(kDS, 1), mkRow(kDS, 1)});
         auto r = ctcDecodeProbs(buf.data(), 5, kDS, testChar);
-        check(r.text == "a", "case5: blank does not reset prev -> 'a'");
+        check(r.text == "aa", "case5: blank resets last_idx -> 'aa'");
     }
 
     // case6: 多字符序列 "ab"
@@ -132,15 +133,18 @@ int main() {
         check(r.text.empty(), "case11: blank wins tie (init bestv=row[0])");
     }
 
-    // case12: 长序列（100 步交替 a/blank → blank 不重置 prev，全部
-    //         合并为单个 "a"）
+    // case12: 长序列（50 组「a + blank」交替 → "a"*50）。
+    //         修复前该序列会被全部合并成单个 "a"，此处锁定修复后语义。
     {
         std::vector<std::vector<float>> rows;
-        for (int i = 0; i < 100; ++i)
-            rows.push_back(mkRow(kDS, (i % 2 == 0) ? 1 : 0));
+        for (int i = 0; i < 50; ++i) {
+            rows.push_back(mkRow(kDS, 1));   // 'a'
+            rows.push_back(mkRow(kDS, 0));   // blank（重置 last_idx）
+        }
         auto buf = mkProbs(rows);
         auto r = ctcDecodeProbs(buf.data(), 100, kDS, testChar);
-        check(r.text == "a", "case12: alternating a/blank collapses to single 'a'");
+        check(r.text == std::string(50, 'a'),
+              "case12: 50x(a+blank) -> 50 'a'");
     }
 
     // case13: 置信度只统计保留字符（blank 步不计入）
@@ -164,6 +168,59 @@ int main() {
         auto buf = mkProbs({mkRow(1, 1), mkRow(1, 1), mkRow(1, 2)});
         auto r = ctcDecodeProbs(buf.data(), 3, 1, mapper);
         check(r.text == "x ", "case14: dictSize parameterized (x + space)");
+    }
+
+    // case15: 真实回归场景——"888" 三个 8（每字符后跟 blank 帧）。
+    //         修复前只输出 "8"（blank 不重置 prev 导致全部合并）。
+    //         列号用字典中 '8' 的实际位置无关，这里用 testChar 的列 1 代表
+    //         「同一个字符」，重点验证重复次数不被吞。
+    {
+        std::vector<std::vector<float>> rows;
+        for (int i = 0; i < 3; ++i) {
+            rows.push_back(mkRow(kDS, 1));   // '8'（此处以列 1 代表）
+            rows.push_back(mkRow(kDS, 0));   // blank
+        }
+        auto buf = mkProbs(rows);
+        auto r = ctcDecodeProbs(buf.data(), 6, kDS, testChar);
+        check(r.text == "aaa", "case15: 3x(x+blank) -> 3 chars (888 regression)");
+    }
+
+    // case16: 真实回归场景——"777777" 六个 7（字符帧 + blank 帧交替）。
+    {
+        std::vector<std::vector<float>> rows;
+        for (int i = 0; i < 6; ++i) {
+            rows.push_back(mkRow(kDS, 1));
+            rows.push_back(mkRow(kDS, 0));
+        }
+        auto buf = mkProbs(rows);
+        auto r = ctcDecodeProbs(buf.data(), 12, kDS, testChar);
+        check(r.text == std::string(6, 'a'),
+              "case16: 6x(x+blank) -> 6 chars (777777 regression)");
+    }
+
+    // case17: 混合串——"QingFan888" 形态（前段各字符不同，末尾三个同字符）。
+    //         验证修复后既保留不同字符序列，也保留末尾被 blank 分隔的重复字符。
+    {
+        // 用列 1..4 = a..d 模拟 6 个字符帧：a b c d d d，每帧后跟 blank。
+        // 末尾三个 d 各有 blank 分隔 → 三个独立 d，故期望 "abcddd"（6 字符）
+        std::vector<std::vector<float>> rows;
+        const int cols[] = { 1, 2, 3, 4, 4, 4 };
+        for (int i = 0; i < 6; ++i) {
+            rows.push_back(mkRow(kDS, cols[i]));
+            rows.push_back(mkRow(kDS, 0));
+        }
+        auto buf = mkProbs(rows);
+        auto r = ctcDecodeProbs(buf.data(), 12, kDS, testChar);
+        check(r.text == "abcddd", "case17: abc + blank-separated ddd -> 'abcddd'");
+    }
+
+    // case18: 无 blank 的直接重复仍合并（"aaaa" 四帧同列 → "a"）。
+    //         确保修复没有把 is_remove_duplicate 语义一并破坏。
+    {
+        auto buf = mkProbs({mkRow(kDS, 1), mkRow(kDS, 1),
+                            mkRow(kDS, 1), mkRow(kDS, 1)});
+        auto r = ctcDecodeProbs(buf.data(), 4, kDS, testChar);
+        check(r.text == "a", "case18: 4 consecutive same-col -> single 'a'");
     }
 
     std::printf("\n%s (%d failures)\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail);

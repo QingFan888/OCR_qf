@@ -304,6 +304,17 @@ target_compile_options(make_lowcontrast_img PRIVATE /utf-8)
 target_compile_definitions(make_lowcontrast_img PRIVATE NOMINMAX)
 target_link_libraries(make_lowcontrast_img PRIVATE ${OCRQF_OPENCV_LIB})
 
+# 连续重复字符测试图生成（CTC 解码修复验证辅助）：生成 QingFan888 / 777777 /
+# "aaa bbb" 文字图，用于验证 blank 重置 last_idx 后重复字符不再被吞。
+# 依赖 OpenCV（与 onnx 引擎同一 opencv_world455）。
+add_executable(make_repeat_test_img
+    app/make_repeat_test_img.cpp
+)
+target_include_directories(make_repeat_test_img PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
+target_compile_options(make_repeat_test_img PRIVATE /utf-8)
+target_compile_definitions(make_repeat_test_img PRIVATE NOMINMAX)
+target_link_libraries(make_repeat_test_img PRIVATE ${OCRQF_OPENCV_LIB})
+
 # 物理点击复现（SendInput，真实输入路径）：验证覆盖窗能否收到「真实物理点击」。
 add_executable(capture_phys_test
     app/screen_capture.cpp

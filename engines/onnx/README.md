@@ -42,7 +42,7 @@
 | `det_tile.{hpp,cpp}` | `engines/onnx/` | det 分块滑窗纯几何辅助（分块规划 / 多边形 IoU / 跨块去重，见 §3.4） |
 | `enhance_crop.hpp` | `engines/onnx/` | 低置信块定向增强预处理纯逻辑（灰度化 + CLAHE，见 §3.5） |
 | `refine_select.hpp` | `core/` | 二次识别候选选择与合并纯逻辑（低置信块筛选 / 更可信才替换，见 §3.5） |
-| `ctc_decode.hpp` | `core/` | CTC 解码纯逻辑（blank/相邻重复合并 / 置信度均值） |
+| `ctc_decode.hpp` | `core/` | CTC 解码纯逻辑（blank 重置 last_idx / 同列重复步合并 / 置信度均值） |
 | `refine_crop.hpp` | `core/` | 二次识别放大裁剪矩形几何（中心扩展 / 越界裁剪） |
 | `char_dict.hpp` | `engines/onnx/` | 6906 维 CTC 字符字典（index 1..6904 → `kCharDict`，6905=space） |
 
@@ -98,8 +98,8 @@ crop 图 → resize 到 H=48（保持比例，≤ max_imgW=3200）
   → ORT rec.onnx（输入 "x" → 输出 "fetch_name_0" [B, T, 6906]）
   → CTC decode（纯逻辑已抽至 core/ctc_decode.hpp，可独立单测）：
        每时间步 argmax
-       相邻同 index 合并（is_remove_duplicate）
-       blank（列 0）直接丢弃（不重置 prev：a blank a → "a"）
+       与「上一步 argmax」相同的步合并（is_remove_duplicate）
+       blank（列 0）不输出字符，但【重置 last_idx】：a blank a → "aa"
        6906 维 → 字符（1..6904=字典，6905=space）
        置信度 = 选中字符最大概率的均值
   → 每 box 一个 OcrBlock（text / x,y,w,h / confidence）

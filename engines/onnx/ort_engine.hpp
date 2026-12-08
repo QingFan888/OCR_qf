@@ -126,7 +126,8 @@ private:
                      const std::vector<std::vector<std::pair<int,int>>>& polys,
                      OcrResult& result);
     // rec：resize 到 H=48，/255 -0.5 /0.5，pad 到 maxW
-    // CTC decode：argmax，is_remove_duplicate，ignored_tokens=[0](blank)，6906 维→字符
+    // CTC decode：argmax，同列重复步合并，ignored_tokens=[0](blank) 不输出但重置
+    // last_idx（保证 a blank a → "aa"），6906 维→字符。详见 core/ctc_decode.hpp。
     struct CtcResult { std::string text; double confidence; };
     CtcResult ctcDecode(const float* probs, int t);
 

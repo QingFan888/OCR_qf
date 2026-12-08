@@ -8,7 +8,7 @@ namespace ocr_qf {
 // 禁止再手写字符串——旧代码 main.cpp 水印硬编码 "v1.0.3"，
 // 与 CHANGELOG 发布版本无单一来源，易漂移。
 // 发版时只改这里（并同步 CHANGELOG.md 标题）。
-inline constexpr const char* kAppVersion = "v1.0.3";
+inline constexpr const char* kAppVersion = "v1.0.4";
 
 enum class EngineType { Tiny, Paddle, AI, Onnx };
 enum class AiProvider { OpenAiCompatible, Doubao, Kimi, Zhipu, Ollama };

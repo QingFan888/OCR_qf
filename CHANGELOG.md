@@ -2,6 +2,14 @@
 
 本项目遵循 [语义化版本](https://semver.org/)：`MAJOR.MINOR.PATCH`。
 
+## [v1.0.4] - 2026-12-08
+
+### 修复
+
+- **CTC 解码吞掉连续重复字符（严重）**（`core/ctc_decode.hpp`）：此前 blank 步只 `continue` 而**不重置** `prev`，导致「字符 + blank + 同一字符」被误判为相邻重复而合并。模型对 `888` 的典型输出是 `8 blank 8 blank 8`，三个 8 因此被吞成 `QingFan8`；`777777` 六个 7 被吞成 `7`。修正为与 PaddleOCR 官方 `CTCDecoder` 一致的 `last_idx` 语义——blank 同样写入 `last_idx`，从而 `a blank a → "aa"`。端到端验证：`QingFan888` / `777777` / `aaa bbb` 三张生成图修复前分别输出 `QingFan8` / `7` / `a b`，修复后全部正确。新增回归用例 `ctc_decode_test` case15~18（888/777777 场景、混合串、无 blank 直接重复仍合并），单测由 14 例增至 18 例；原 case5/case12 锁定的是错误行为，已同步更正期望值。新增测试图生成工具 `make_repeat_test_img`。
+- **安全/可靠性三项（P0）**：paddle/tiny 引擎 `readLine` 改为进程句柄超时读取（新增 `core/pipe_reader.*`，init 120s / recognize 60s 超时即 `stop()`），子进程卡死不再永久阻塞；TLS 默认严格校验，仅 `security.allow_invalid_cert=1` 且目标为 HTTPS 时放宽；`OcrSession` 配置分层，请求级覆盖经 `const AppConfig*` 传入，删除 HTTP/DLL 每请求 `setConfig` 全量覆盖，消除并发配置串扰。
+- **清理四项（P2）**：`config.ini` 含 API key 移出 git 跟踪（保留 `config.example.ini` 模板）；`base64Encode`/`appendUtf8`/`utf8ToWide` 抽取为 `core/pipe_utils.*`，删除四处重复实现（约 600 行）；det 归一化改为 `cv::split` + `convertTo` 仿射预计算 + `memcpy` 平面写入（向量化）；CLI/DLL 版本号改用单一来源 `kAppVersion`。
+
 ## [v1.0.3] - 2026-12-08
 
 排版纠错与识别准确率优化：阅读顺序排序、段落聚合、低置信度/l1 混淆黄色高亮、onnx 大图分块检测、低置信度二次识别与定向增强预处理；GUI 按职责拆分（main.cpp 1900+ 行 → 7 个模块），新增结果区清空按钮、原文/译文独立折叠、截图遮罩亮度下调、应用重启能力与语义化主题系统。

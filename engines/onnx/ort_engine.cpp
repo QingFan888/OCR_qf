@@ -9,7 +9,7 @@
 //   rec:  crop(quad, getPerspectiveTransform, h/w>=1.5 rot90)
 //          → resize H=48（保持比例，≤max_imgW）→ /255 -0.5 /0.5 → ToBatch
 //          → ORT rec.onnx (x[B,3,48,W] → fetch_name_0[B,T,6906])
-//          → CTC decode（argmax, 去连续重复, 去 blank(0), 字符映射）
+//          → CTC decode（argmax, 同列重复步合并, blank(0) 不输出但重置 last_idx, 字符映射）
 #include "ort_engine.hpp"
 
 #include "deps/include/onnxruntime_c_api.h"
