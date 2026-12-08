@@ -109,6 +109,13 @@ struct AppConfig {
     // 否则 HTTP 服务拒绝启动——避免「配置写错就把识别能力与在线 API 额度
     // 暴露给局域网」。命令行 --token 优先级高于本配置值。
     std::string external_http_token;
+    // ── 诊断日志开关（2026-12-08，P2-5）──
+    // 关闭（默认）：diag::log / refineDiagLog 直接返回，不写盘。
+    // 开启：追加写 exe 同目录 OCR_qf_diagnose.log；文件超过 2MB 时
+    // 自动轮转（旧文件改名为 .log.1，最多保留 1 份），避免无限增长。
+    // 旧配置无此键时保持默认（关闭），行为与旧版「始终开启」不同——
+    // 诊断日志属排障辅助，正式版默认不写盘更稳妥。
+    bool diag_enabled = false;
 };
 
 AppConfig defaultConfig();

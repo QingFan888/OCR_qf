@@ -516,9 +516,11 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 double sum = 0.0;
                 for (const auto& b : r.blocks) sum += b.confidence;
                 confidence = sum / static_cast<double>(r.blocks.size());
-                hasConfidence = true;
+                // P1-4：置信度全为 0 表示引擎不提供置信度（AI vision 接口），
+                // 与 session 层 fillConfidence 同语义：视为无置信度，不触发警示。
+                hasConfidence = confidence > 0.0;
                 // 低于阈值 → 标记低可信度，UI 黄色高亮提示人工审核
-                lowConfidence = confidence < kLowConfidenceThreshold;
+                lowConfidence = hasConfidence && confidence < kLowConfidenceThreshold;
                 // l/1 混淆检测：任一块含「字母间 1」（如 fu1Text）也标记需审核。
                 // 不自动替换（无法确定原图是单个 l 还是被吞的 ll），只提示人工核对。
                 if (!lOneSuspect) {

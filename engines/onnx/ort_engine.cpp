@@ -24,6 +24,8 @@
 #include "../../core/refine_crop.hpp"
 #include "../../core/ctc_decode.hpp"
 #include "../../core/block_dedup.hpp"
+#include "../../core/diag_switch.hpp"   // 诊断日志开关（P2-5）
+#include "../../config/app_config.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -58,9 +60,10 @@ constexpr int kDictSize = 6904;
 // ── 分块检测（det tiling）参数 ──
 // 任一维度超过该尺寸才启用分块：小图整图检测本就低于 960 缩放阈值，分块无收益。
 constexpr int kTileMinDim = 1200;
-// 分块块大小上下限（防御性钳制；UI 侧另有 0~4096 约束）
-constexpr int kTileMin = 64;
-constexpr int kTileMax = 4096;
+// 分块块大小上下限：单一来源为 config/app_config.hpp 的 kClampTileMin/Max
+//（P2-4：旧实现此处重复定义 64/4096，与 config 双份常量，改一漏一）。
+constexpr int kTileMin = kClampTileMin;
+constexpr int kTileMax = kClampTileMax;
 // 跨块去重的 IoU 阈值：重叠区同一框被两块检出时 IoU 较高（实测分块边界
 // 处约 0.3~0.5），相邻不重叠的文字框 IoU 通常 <0.2。取 0.3 既能消解
 // 分块边界重复检出，又不会误并相邻文字行。
@@ -572,16 +575,32 @@ bool OnnxEngine::cropQuad(const cv::Mat& full,
 // 即 crops.size()==polys.size()），refineBlocks 按块下标取对应 poly。
 
 // 诊断日志（追加到 exe 同目录 OCR_qf_diagnose.log，与 app/diag_log.hpp 同格式）。
-// 仅用于验证 refine 触发路径，正式版可保留（开销极小）。
+// P2-5：受 core/diag_switch.hpp 全局开关控制（默认关闭），单文件超过 2MB
+// 自动轮转为 .log.1，避免无限增长。
 static void refineDiagLog(const std::string& msg) {
+    if (!ocr_qf::isDiagEnabled()) return;
     char path[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, path, MAX_PATH);
     std::string s(path);
     auto pos = s.find_last_of("\\/");
     if (pos != std::string::npos) s = s.substr(0, pos + 1);
     s += "OCR_qf_diagnose.log";
-    FILE* f = fopen(s.c_str(), "ab");
-    if (!f) return;
+    // 轮转检查（与 app/diag_log.hpp 同逻辑）
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fd{};
+        if (GetFileAttributesExA(s.c_str(), GetFileExInfoStandard, &fd)) {
+            const long long size = (static_cast<long long>(fd.nFileSizeHigh) << 32)
+                                 | static_cast<long long>(fd.nFileSizeLow);
+            if (size >= ocr_qf::kDiagMaxLogBytes) {
+                const std::string bak = s + ".1";
+                DeleteFileA(bak.c_str());
+                MoveFileExA(s.c_str(), bak.c_str(), MOVEFILE_REPLACE_EXISTING);
+            }
+        }
+    }
+    // P2-1：fopen 在 MSVC 下触发 C4996 弃用警告，改用 fopen_s
+    FILE* f = nullptr;
+    if (fopen_s(&f, s.c_str(), "ab") != 0 || !f) return;
     char ts[32] = {};
     std::time_t now = std::time(nullptr);
     std::tm tmv = {};

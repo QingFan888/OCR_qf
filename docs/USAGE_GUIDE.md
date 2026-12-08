@@ -281,7 +281,8 @@ else:
 - Python 回退：`runtime/python/Scripts/python.exe` 优先，缺失时回退 `paths.venv_python` 配置值（相对路径按 exe 目录解析；不再硬编码机器专属绝对路径）。
 - **onnx 路径**：`paths.onnx_model_dir`（含 `det/det.onnx` + `rec/rec.onnx`）与 `paths.onnx_runtime`（`onnxruntime.dll` 路径，空时按 `runtime/onnxruntime.dll`、`engines/onnx/runtime/onnxruntime.dll`、`onnxruntime.dll` 自动探测）。
 - 配置均不热更新：CLI 一次性进程无此问题；HTTP 改配置需重启；DLL 需 `shutdown` + `init` 重载。
-- **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`（默认 `1`）；`external.http.port`（默认 `8080`）/ `external.http.bind`（默认 `127.0.0.1`）。
+- **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`（默认 `1`）；`external.http.port`（默认 `8080`）/ `external.http.bind`（默认 `127.0.0.1`）/ `external.http.token`（非回环 bind 时必填，见下）。
+- **HTTP 认证（fail-closed）**：`bind` 为回环地址（`127.0.0.1`/`localhost`/`::1`）时令牌可选；为非回环地址（`0.0.0.0` 或局域网 IP）时**必须**配置 `external.http.token`（≥8 字符），否则服务拒绝启动。客户端经 `X-OCR-QF-Token` 请求头或 `?token=` 查询串传递；`/health` 与 `OPTIONS` 预检豁免。命令行 `--token` 优先于配置值。并发连接上限 16，超限回 `503`。
 
 **`config.ini` 全部键**：
 
@@ -313,6 +314,8 @@ else:
 | `paths.venv_python` | Tiny 引擎 Python 解释器（默认 `runtime/python/Scripts/python.exe`） |
 | `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled` | 外部入口开关（`1` = 开） |
 | `external.http.port` / `external.http.bind` | HTTP 监听端口 / 绑定地址 |
+| `external.http.token` | HTTP 服务访问令牌（非回环 bind 时必填，fail-closed；客户端经 `X-OCR-QF-Token` 头或 `?token=` 传递） |
+| `diag.enabled` | 诊断日志开关（`1` = 开；默认 `0`）。开启后写 exe 同目录 `OCR_qf_diagnose.log`，单文件超 2MB 自动轮转 |
 | `security.allow_invalid_cert` | TLS 证书校验放宽开关（`0` = 默认严格校验，防中间人截获 API key；`1` = 仅企业代理/自签场景放宽，只影响 HTTPS） |
 | `translate.*` / `ai.*` | 各翻译后端与 AI 服务商参数（URL / Key / 模型名） |
 
@@ -395,19 +398,22 @@ CLI 退出码、DLL 返回值、HTTP `error_code` 使用同一套语义：
 ### 6.3 启动与命令行
 
 ```bash
-ocr_qf_http.exe [--port <n>] [--bind <ip>] [--config <path>]
+ocr_qf_http.exe [--port <n>] [--bind <ip>] [--token <t>] [--config <path>]
 ```
 
 | 参数 | 说明 | 默认 |
 |---|---|---|
 | `--port <n>` | 监听端口 | `config.ini` 的 `external.http.port`（缺省 `8080`） |
 | `--bind <ip>` | 监听地址 | `config.ini` 的 `external.http.bind`（缺省 `127.0.0.1`，仅本机） |
+| `--token <t>` | 访问令牌（优先于配置值） | `config.ini` 的 `external.http.token` |
 | `--config <path>` | 配置文件 | `exe 目录/config.ini` |
 | `--help` / `-h` | 显示帮助 | — |
 
 > **端口/地址可在 GUI「外部入口」页修改**（`external.http.port` / `external.http.bind`）；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置需重启服务。
 
-启动成功输出：`OCR_qf HTTP API 已启动：http://<bind>:<port>` + 当前引擎/后端。退出码：`0` 帮助；`2` 参数错误；`1` socket 初始化失败或端口被占用。
+> **认证（fail-closed）**：`--bind` 为非回环地址（如 `0.0.0.0`）时必须提供令牌（`--token` 或 `external.http.token`，≥8 字符），否则服务拒绝启动（退出码 `2`）。请求经 `X-OCR-QF-Token` 头或 `?token=` 查询串携带令牌；`/health` 与 `OPTIONS` 豁免。无令牌/令牌错误回 `401`；并发连接超 16 回 `503`。
+
+启动成功输出：`OCR_qf HTTP API 已启动：http://<bind>:<port>` + 当前引擎/后端。退出码：`0` 帮助；`2` 参数错误或非回环绑定缺令牌；`1` socket 初始化失败或端口被占用。
 
 ### 6.4 路由
 

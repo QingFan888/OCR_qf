@@ -249,6 +249,9 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             // HTTP 服务访问令牌（P0-1）。非回环 bind 时必填，
             // 由 http/main.cpp 启动时强制校验（fail-closed）。
             cfg.external_http_token = val;
+        } else if (key == "diag.enabled") {
+            // 诊断日志开关（P2-5）。默认 false；旧配置无此键保持默认。
+            cfg.diag_enabled = (val == "1" || val == "true" || val == "True" || val == "yes");
         }
     }
     // 步骤 G：整体校验兜底——无论哪个键、以何种路径进入 cfg，
@@ -257,8 +260,8 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
     return true;
 }
 
-// 将配置写入 key=value 文本文件（全部 44 个 key，含 security.allow_invalid_cert
-// 与 external.http.token）
+// 将配置写入 key=value 文本文件（全部 45 个 key，含 security.allow_invalid_cert、
+// external.http.token 与 diag.enabled）
 bool saveConfig(const std::string& path, const AppConfig& cfg) {
     std::ofstream fout(path);
     if (!fout) return false;
@@ -313,6 +316,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "external.http.port=" << safe.external_http_port << "\n";
     fout << "external.http.bind=" << safe.external_http_bind << "\n";
     fout << "external.http.token=" << safe.external_http_token << "\n";
+    fout << "diag.enabled=" << (safe.diag_enabled ? "1" : "0") << "\n";
 
     return true;
 }

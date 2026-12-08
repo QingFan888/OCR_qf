@@ -122,7 +122,11 @@ OcrResult AIEngine::recognize(const std::vector<unsigned char>& pngBytes) {
     if (text.empty()) { r.error = "AI 响应无 content"; return r; }
     OcrBlock b;
     b.text = text;
-    b.confidence = 1.0;
+    // P1-4：OpenAI 兼容 vision 接口不返回数值置信度。旧实现硬编码
+    // confidence=1.0，导致下游「低置信度警示」永远不触发（0.75 阈值
+    // 形同虚设）。改为 0.0 表示「无置信度」，由 session 层按
+    // has_confidence=false 处理（与剪贴板纯文本输入语义一致）。
+    b.confidence = 0.0;
     r.blocks.push_back(b);
     r.ok = true;
     return r;

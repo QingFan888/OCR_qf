@@ -5,6 +5,7 @@
 
 #include "app/ui/ui_state.hpp"
 #include "app/ui/ui_names.hpp"
+#include "app/diag_log.hpp"    // 诊断日志开关（P2-5：loadConfig 后按 diag.enabled 设置）
 #include "core/cli_utils.hpp"   // resolveVenvPython（GUI/CLI 共用 Python 解释器解析）
 
 #include <fstream>
@@ -134,6 +135,10 @@ void loadConfig(AppState& st) {
     st.cfg = cfg;
     st.busy = false;
     st.inputSource = 0;
+    // P2-5：诊断日志开关按配置生效（默认关闭）。设置页改 diag.enabled 后
+    // 下次 loadConfig 时同步；运行中即时生效不在本版范围（诊断日志本身
+    // 就是排障辅助，重启后生效即可）。
+    diag::setEnabled(cfg.diag_enabled);
     // 状态栏的引擎/后端/输入源名称与识别页分段控件共用同一组名字表，
     // 定义在 ui_names.hpp（ui_flow.cpp 与 main.cpp 也引用）。
     st.status = std::string("就绪 | 引擎:") + kEngineNames[static_cast<int>(cfg.engine)]

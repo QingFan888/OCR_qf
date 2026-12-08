@@ -10,6 +10,17 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# ── 编译警告等级（P2-1）──
+# /W4 对全项目开启高警告等级；第三方头（ONNX Runtime / OpenCV / pyclipper）
+# 经 /external:I 标记为外部代码，其内部警告被抑制，只暴露自有代码的问题。
+# 注：/external:I 需 MSVC 19.29+（VS2019 16.10+），本项目用 VS Insiders 2026。
+if(MSVC)
+    add_compile_options(/W4 /utf-8)
+    add_compile_options(
+        "/external:I${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include"
+    )
+endif()
+
 # 统一使用动态 CRT（/MD），与 EUI-NEO 预编译静态库（MD_DynamicRelease）对齐，
 # 避免 LNK2038 RuntimeLibrary 不匹配（MT vs MD）导致 GUI 链接失败。
 # 注：CMake 4.4 Ninja 生成器未将 CMAKE_MSVC_RUNTIME_LIBRARY 注入 MSVC 编译标志，
@@ -29,6 +40,14 @@ set(OCRQF_ONNX_SOURCES
     engines/onnx/det_tile.cpp
     engines/onnx/deps/src/pyclipper/clipper.cpp
 )
+# P2-1：clipper.cpp（第三方）含非 UTF-8 注释字符，/W4 下触发大量 C4828；
+# 另有 C4456（局部变量隐藏外层声明）。该文件为上游源码不宜改动，
+# 对其单独禁用这两项警告（其余警告等级不变）。
+# /external:I 只对被 include 的头生效，源文件不适用。
+if(MSVC)
+    set_source_files_properties(engines/onnx/deps/src/pyclipper/clipper.cpp
+        PROPERTIES COMPILE_OPTIONS "/wd4828;/wd4456")
+endif()
 
 add_executable(OCR_qf
     app/launcher.cpp      # 统一入口：--cli / --http 转发，默认 GUI
@@ -229,6 +248,39 @@ add_executable(text_fix_test
 target_include_directories(text_fix_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(text_fix_test PRIVATE /utf-8)
 target_compile_definitions(text_fix_test PRIVATE NOMINMAX)
+
+# cli_utils 工具测试（P2-6，纯逻辑）：验证 jsonEscape/jsonStr/jsonArr 转义
+# 与 resolvePath 路径解析（绝对/相对/UNC/空值）。
+add_executable(cli_utils_test
+    app/cli_utils_test.cpp
+    core/cli_utils.cpp
+)
+target_include_directories(cli_utils_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(cli_utils_test PRIVATE /utf-8)
+target_compile_definitions(cli_utils_test PRIVATE NOMINMAX)
+
+# session JSON 序列化测试（P2-6，纯数据）：验证 toJson 成功/失败路径字段、
+# has_confidence 语义（P1-4）、blocksToJson 转义与格式、toTranslateJson。
+add_executable(session_json_test
+    app/session_json_test.cpp
+    core/session.cpp
+    core/ocr_engine.cpp
+    core/translator.cpp
+    core/cli_utils.cpp
+    core/text_fix.cpp
+    core/pipe_reader.cpp
+    core/pipe_utils.cpp
+    config/app_config.cpp
+    engines/tiny/tiny_engine.cpp
+    engines/paddle/paddle_engine.cpp
+    engines/ai/ai_engine.cpp
+    ${OCRQF_ONNX_SOURCES}
+    engines/translate/translators.cpp
+)
+target_include_directories(session_json_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
+target_compile_options(session_json_test PRIVATE /utf-8)
+target_compile_definitions(session_json_test PRIVATE NOMINMAX)
+target_link_libraries(session_json_test PRIVATE winhttp ${OCRQF_OPENCV_LIB})
 
 # det 分块滑窗几何测试（纯逻辑，不依赖 ORT/OpenCV）：
 # 验证 planTiles 分块规划、polyIoU 多边形交并比、dedupByIou 跨块去重。

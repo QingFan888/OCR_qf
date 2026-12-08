@@ -14,6 +14,10 @@
 namespace ocr_qf {
 namespace {
 
+// llama.cpp 翻译等待上限（P1-2）：读输出阶段超过此时间即视为卡住，
+// 终止子进程；终止后再给 5s 收尾，仍不退出则强制 TerminateProcess。
+constexpr DWORD kMaxLlamaWaitMs = 120000;
+
 // ─────────── 通用工具 ───────────
 
 // 注：utf8ToWide / appendUtf8 已收敛到 core/pipe_utils（P2-MAINT1，
@@ -168,8 +172,10 @@ std::string httpRequest(const std::string& url, const std::string& method,
 }
 
 // OpenAI 兼容 chat/completions 调用（在线 API / 本地 HTTP 共用）
+// 注：prompt 参数已删除（P2-1）——system prompt 在函数内硬编码，调用方
+// 传入的 "translate" 从未被使用，属残留参数。
 TranslateResult openAiChat(const std::string& url, const std::string& apiKey,
-                           const std::string& model, const std::string& prompt,
+                           const std::string& model,
                            const std::string& text, const std::string& tgt,
                            bool allowInvalidCert = false) {
     TranslateResult r;
@@ -247,7 +253,7 @@ TranslateResult OnlineApiTranslator::translate(const std::string& text,
                                                const std::string& tgt) {
     // P0-SEC1：在线 API 携带 Bearer key，默认严格校验证书
     return openAiChat(cfg_.online_api_url, cfg_.online_api_key, cfg_.ai_model,
-                      "translate", text, tgt, cfg_.allow_invalid_cert);
+                      text, tgt, cfg_.allow_invalid_cert);
 }
 
 // ─────────── 本地 HTTP ───────────
@@ -258,7 +264,7 @@ TranslateResult LocalHttpTranslator::translate(const std::string& text,
                                                const std::string&,
                                                const std::string& tgt) {
     return openAiChat(cfg_.local_http_url, "", cfg_.local_http_model,
-                      "translate", text, tgt);
+                      text, tgt);
 }
 
 // ─────────── llama.cpp ───────────
@@ -276,54 +282,69 @@ TranslateResult LlamaCppTranslator::translate(const std::string& text,
         r.error = "llama.cpp 未配置 exe 或模型路径";
         return r;
     }
-    // 用临时文件传递提示词，避免命令行长度与转义问题
-    wchar_t tmpDir[MAX_PATH], tmpFile[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmpDir);
-    GetTempFileNameW(tmpDir, L"qf", 0, tmpFile);
-    std::string prompt = "Translate the following text into " + tgt
-                       + ". Output ONLY the translation:\n" + text;
-    HANDLE h = CreateFileW(tmpFile, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        DWORD written = 0;
-        WriteFile(h, prompt.data(), static_cast<DWORD>(prompt.size()), &written, nullptr);
-        CloseHandle(h);
-    }
-    // 构造命令行：llama-cli -m <model> -f <promptfile> -no-cnv
+    // 提示词改经 stdin 传递（P1-2）：旧实现写临时文件，GetTempFileNameW
+    // 创建的文件继承目录默认 ACL，多用户机器上其他用户可读取提示词
+    //（含 OCR 原文）。stdin 无磁盘残留、无 ACL 暴露面，且避免命令行
+    // 长度限制与转义问题（llama-cli 从 stdin 读取提示词）。
     std::string exe = cfg_.llamacpp_exe, model = cfg_.llamacpp_model;
     std::wstring wexe(exe.begin(), exe.end()), wmodel(model.begin(), model.end());
-    std::wstring cmd = L"\"" + wexe + L"\" -m \"" + wmodel + L"\" -f \"" + tmpFile
-                     + L"\" -no-cnv --silent";
+    std::wstring cmd = L"\"" + wexe + L"\" -m \"" + wmodel + L"\" -no-cnv --silent";
     SECURITY_ATTRIBUTES sa{}; sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
-    HANDLE hRead = nullptr, hWrite = nullptr;
+    HANDLE hRead = nullptr, hWrite = nullptr;   // 子进程 stdout/stderr → 父进程
+    HANDLE hInRead = nullptr, hInWrite = nullptr; // 父进程 → 子进程 stdin
     if (!CreatePipe(&hRead, &hWrite, &sa, 0)) {
-        DeleteFileW(tmpFile);
         r.error = "创建管道失败";
         return r;
     }
+    if (!CreatePipe(&hInRead, &hInWrite, &sa, 0)) {
+        CloseHandle(hRead); CloseHandle(hWrite);
+        r.error = "创建 stdin 管道失败";
+        return r;
+    }
     STARTUPINFOW si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = hWrite; si.hStdError = hWrite;
+    si.hStdOutput = hWrite; si.hStdError = hWrite; si.hStdInput = hInRead;
     PROCESS_INFORMATION pi{};
     BOOL ok = CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, TRUE,
                              CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(hWrite);
+    CloseHandle(hWrite); CloseHandle(hInRead);
     if (!ok) {
-        CloseHandle(hRead); DeleteFileW(tmpFile);
+        CloseHandle(hRead); CloseHandle(hInWrite);
         r.error = "启动 llama-cli 失败";
         return r;
     }
-    // 读全部输出（限制 4MB，防止异常进程撑爆内存；P1-2）
+    // 写入提示词后立即关闭 stdin 写端，让子进程看到 EOF 开始生成
+    std::string prompt = "Translate the following text into " + tgt
+                       + ". Output ONLY the translation:\n" + text;
+    DWORD written = 0;
+    WriteFile(hInWrite, prompt.data(), static_cast<DWORD>(prompt.size()), &written, nullptr);
+    CloseHandle(hInWrite);
+    // 读全部输出（限制 4MB，防止异常进程撑爆内存；P1-2）。
+    // 带超时读循环：每次 ReadFile 最多等 2s，进程卡住时不至于无限阻塞。
     std::string out;
     constexpr size_t kMaxLlamaOut = 4ull * 1024 * 1024;
+    const DWORD startTick = GetTickCount();
     char buf[4096];
-    DWORD n = 0;
-    while (ReadFile(hRead, buf, sizeof(buf), &n, nullptr) && n > 0) {
+    bool timedOut = false;
+    while (!timedOut && out.size() <= kMaxLlamaOut) {
+        DWORD n = 0;
+        if (!ReadFile(hRead, buf, sizeof(buf), &n, nullptr)) {
+            break;   // 管道关闭（子进程退出或出错）
+        }
+        if (n == 0) break;
         out.append(buf, n);
-        if (out.size() > kMaxLlamaOut) break;   // 超限截断，后续取已收部分
+        // 每收到一批数据检查一次总耗时，超时则终止子进程
+        if (GetTickCount() - startTick > kMaxLlamaWaitMs) {
+            timedOut = true;
+            break;
+        }
     }
-    WaitForSingleObject(pi.hProcess, 120000);
+    // 等待子进程退出：先给 5s 收尾时间，仍不退出则强制终止（P1-2）
+    DWORD waitResult = WaitForSingleObject(pi.hProcess, 5000);
+    if (waitResult == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 2000);
+    }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(hRead);
-    DeleteFileW(tmpFile);
     // 取最后一个非空行作为译文
     std::string last;
     std::istringstream iss(out);

@@ -38,7 +38,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 | 层 | 内容 | 说明 |
 |---|---|---|
-| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项/TLS 开关），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，43 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用。`config.ini` 不入库（含 api_key），仓库只留 `config.example.ini` 模板 |
+| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项/TLS 开关/HTTP 令牌/诊断日志），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，45 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用。`config.ini` 不入库（含 api_key），仓库只留 `config.example.ini` 模板 |
 | **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥；请求级配置经 `recognize/translate` 参数传入，不污染基线，并发隔离） |
 | **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
 | **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*`（分块几何）、`enhance_crop.hpp`（增强预处理）纯逻辑辅助；`core/pipe_reader.*`（带超时管道读，防子进程卡死）、`core/pipe_utils.*`（base64/utf8ToWide 共享实现） |
@@ -48,7 +48,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 ### 2.1 配置键（`config/app_config.cpp`）
 
-`AppConfig` 共 43 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
+`AppConfig` 共 45 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
 
 | 分组 | key | 说明 |
 |---|---|---|
@@ -58,8 +58,9 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | 检测 | `det.tile_size` | onnx 分块检测块大小（0=关闭，推荐 512，64~4096） |
 | 识别 | `rec.refine`、`rec.refine_threshold`、`rec.enhance` | onnx 低置信度二次识别开关（默认关）与阈值（默认 0.75，0.1~0.99）；二次识别 crop 的灰度化 + CLAHE 增强预处理开关（默认关，需配合 `rec.refine=1`） |
 | 性能 | `rec.intra_threads`、`rec.graph_opt` | onnx 会话选项：推理线程数（0=自动）与图优化等级（0=ORT_ALL，1=ORT_EXTENDED）；改后需重启引擎 |
-| 外部入口 | `external.*` | CLI/HTTP/DLL 开关 + HTTP 端口/绑定地址 |
+| 外部入口 | `external.*` | CLI/HTTP/DLL 开关 + HTTP 端口/绑定地址/访问令牌（`external.http.token`，非回环 bind 时必填，fail-closed） |
 | 安全 | `security.allow_invalid_cert` | TLS 证书校验放宽开关（默认 `0`=严格校验；`1` 仅企业代理/自签场景，只影响 HTTPS。P0-SEC1 修复：旧代码无条件忽略证书错误） |
+| 诊断 | `diag.enabled` | 诊断日志开关（默认 `0`=关）。开启后写 `OCR_qf_diagnose.log`，单文件超 2MB 自动轮转（P2-5） |
 
 > **路径不污染原则**（见 `docs/decisions-engine-path.md`）：`cfg` 保留**原始相对值**；仅在真正需要绝对路径处（引擎可用性检测、`doWork` 启动引擎）用 `resolvedEnginePaths()` 临时解析。`saveConfig` 永远写相对值，config.ini 不被绝对路径污染，目录搬迁后仍可用。
 
@@ -164,6 +165,15 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 ### 4.3 翻译管线
 
 `createTranslator(cfg)` 按 `TranslateBackend` 工厂分发到 4 后端（MyMemory / OnlineApi / LocalHttp / LlamaCpp），逐次 start/stop（GUI/CLI）或常驻（HTTP 热缓存）。**翻译失败降级约定**：识别结果不丢弃——CLI/DLL 仍输出完整识别 JSON（exit 6），HTTP `/ocr*` 仍返回 200 + 识别数据（仅 `/translate` 路由返回 502）。
+
+### 4.4 HTTP 外壳：请求解析与安全（`http/main.cpp` + `core/json_parse.*`）
+
+HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0 修复后的关键设计：
+
+- **请求体解析**（P0-3）：`core/json_parse.{hpp,cpp}` 提供极简递归下降 JSON 解析器，只在「对象键位置」匹配键名——旧实现用纯子串 `find`，字段名互为子串时误命中（`my_image_base64` 命中 `image_base64`）。单趟扫描、游标只前进、深度上限 8 层防御畸形输入；非法 JSON 回 `400`。
+- **Content-Length 三态校验**（P0-2）：`contentLength` 返回 `>=0` 合法长度 / `-1` 头缺失（按无 body）/ `-2` 声明了但非法（非数字/负数/超 16MB）。严格数字校验（拒绝 `atol` 静默接受的 `"12abc"`），`recvAll` 只有「按声明长度收满」才算成功。头名匹配大小写不敏感（RFC 7230）且要求处于行首。
+- **认证 fail-closed**（P0-1）：`bind` 为回环地址时令牌可选；非回环地址必须配置 `external.http.token`（≥8 字符），否则拒绝启动（exit 2）。令牌经 `X-OCR-QF-Token` 头或 `?token=` 查询串传递，定长逐字节 XOR 比较（避免时序侧信道）；`/health` 与 `OPTIONS` 豁免。并发连接上限 16（`kMaxConcurrentConns`），超限回 `503` 不排队。
+- **请求体上限**：`kMaxBodyBytes = 16MB`（4K 截图 PNG 2~8MB × base64 膨胀 1.37 倍留足余量），超限回 `413`。
 
 ---
 
@@ -274,8 +284,10 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `ctc_decode_test` | EXE | `core/ctc_decode.hpp` | CTC 解码（blank/重复合并/置信度均值，15 断言） |
 | `refine_crop_test` | EXE | `core/refine_crop.hpp` | refine 放大裁剪矩形几何（12 断言） |
 | `enhance_crop_test` | EXE | `engines/onnx/enhance_crop.hpp` | 低置信块增强预处理（9 断言，依赖 OpenCV） |
+| `cli_utils_test` | EXE | `core/cli_utils.cpp` | JSON 转义/路径解析（20 断言，P2-6） |
+| `session_json_test` | EXE | `core/session.cpp` | JSON 序列化字段与 has_confidence 语义（31 断言，P2-6） |
 | `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑（2 场景） |
 | `capture_test` / `capture_phys_test` | EXE | `app/` | 截图管线独立测试 |
 | `make_lowcontrast_img` | EXE | `tools/make_lowcontrast_img.cpp` | 低对比度测试图生成（`rec.enhance` 端到端验证用） |
 
-> 所有目标均带 `/utf-8`（中文字面量编码）与 `NOMINMAX`（避免 `min/max` 宏冲突）。GUI 目标额外 `/MD`（对齐 EUI-NEO 静态库的 MD_DynamicRelease）。构建方式见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §8。
+> 所有目标均带 `/utf-8`（中文字面量编码）与 `NOMINMAX`（避免 `min/max` 宏冲突）。GUI 目标额外 `/MD`（对齐 EUI-NEO 静态库的 MD_DynamicRelease）。**全部目标启用 `/W4` 高警告等级**（P2-1），第三方头经 `/external:I` 抑制、`clipper.cpp` 单独禁用 C4828/C4456。构建方式见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §8。

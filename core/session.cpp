@@ -13,6 +13,8 @@
 
 #include <chrono>
 
+#include "core/diag_switch.hpp"   // 诊断日志开关（P2-5，loadRuntimeConfig 内设置）
+
 namespace ocr_qf {
 
 namespace {
@@ -25,12 +27,16 @@ double msSince(const Clock::time_point& t0) {
 }
 
 // 从识别块计算平均置信度，填入结果结构
+// P1-4：置信度全为 0 视为「引擎不提供置信度」（AI vision 接口等），
+// 置 has_confidence=false，避免 0 值被误读为「极低置信度」触发警示，
+// 也避免 JSON 输出 has_confidence=true/confidence=0 的矛盾语义。
 void fillConfidence(SessionResult& r) {
     r.has_confidence = !r.blocks.empty();
     if (!r.has_confidence) return;
     double sum = 0.0;
     for (const auto& b : r.blocks) sum += b.confidence;
     r.confidence = sum / static_cast<double>(r.blocks.size());
+    if (r.confidence <= 0.0) r.has_confidence = false;
 }
 
 // 判断是否需要执行翻译：与 CLI 原逻辑一致
@@ -70,6 +76,9 @@ AppConfig loadRuntimeConfig(const std::string& baseDir, const std::string& confi
     if (cfg.onnx_model_dir.empty()) cfg.onnx_model_dir = "assets/models/PP-OCRv6_tiny";
     cfg.onnx_model_dir = cli::resolvePath(baseDir, cfg.onnx_model_dir);
     cfg.onnx_runtime = cli::resolvePath(baseDir, cfg.onnx_runtime);
+    // P2-5：诊断日志开关按配置生效（CLI / HTTP / DLL 共用本入口）。
+    // GUI 的 loadConfig 在 ui_state.cpp 单独设置（同一开关）。
+    setDiagEnabled(cfg.diag_enabled);
     return cfg;
 }
 

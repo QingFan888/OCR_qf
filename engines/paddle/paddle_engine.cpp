@@ -83,7 +83,7 @@ std::vector<OcrBlock> parseBlocks(const std::string& arr) {
         }
         size_t bp = obj.find("\"box\":");
         if (bp != std::string::npos) {
-            int mnX = 1e9, mnY = 1e9, mxX = -1e9, mxY = -1e9;
+            int mnX = 1000000000, mnY = 1000000000, mxX = -1000000000, mxY = -1000000000;
             size_t q = bp;
             while ((q = obj.find('[', q)) != std::string::npos && q + 1 < obj.size()) {
                 if (obj[q + 1] == '[') {

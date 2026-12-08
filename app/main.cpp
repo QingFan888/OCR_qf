@@ -139,7 +139,12 @@ void runSelfTest() {
     static bool done = false;
     if (done) return;
     done = true;
-    if (std::getenv("OCRQF_SELFTEST") == nullptr) return;
+    // P2-1：getenv 触发 C4996，改用 _dupenv_s
+    char* stBuf = nullptr;
+    size_t stLen = 0;
+    const bool hasSelfTest = (_dupenv_s(&stBuf, &stLen, "OCRQF_SELFTEST") == 0 && stBuf);
+    if (stBuf) free(stBuf);
+    if (!hasSelfTest) return;
 
     diag::log("SELFTEST: start (main thread tid=" + std::to_string((int)GetCurrentThreadId()) + ", GLFW window active)");
 
@@ -221,7 +226,12 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
         loadConfig(st);
         g_configLoaded = true;
         startRefreshThread();
-        if (std::getenv("OCRQF_SELFTEST") != nullptr) runSelfTest();  // 自测：复现真实 App 环境下的截图路径
+        // P2-1：getenv 触发 C4996，改用 _dupenv_s
+        char* stBuf = nullptr;
+        size_t stLen = 0;
+        const bool hasSelfTest = (_dupenv_s(&stBuf, &stLen, "OCRQF_SELFTEST") == 0 && stBuf);
+        if (stBuf) free(stBuf);
+        if (hasSelfTest) runSelfTest();  // 自测：复现真实 App 环境下的截图路径
     }
 
     // ── 托盘「重启」请求消费（UI 线程）──

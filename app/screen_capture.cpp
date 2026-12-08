@@ -12,7 +12,16 @@ namespace ocr_qf {
 
 namespace {
 // 调试开关：由 capture_test 通过环境变量 OCRQF_DBG=1 打开（终端输出）。
-bool dbg() { static bool b = (std::getenv("OCRQF_DBG") != nullptr); return b; }
+// P2-1：getenv 在 MSVC 下触发 C4996，改用 _dupenv_s。
+bool envFlag(const char* name) {
+    char* buf = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) != 0 || !buf) return false;
+    bool has = (buf[0] != '\0');
+    free(buf);
+    return has;
+}
+bool dbg() { static bool b = envFlag("OCRQF_DBG"); return b; }
 void dlog(const std::string& m) {
     diag::log(m);                       // 始终写文件（定位用）
     if (dbg()) { fprintf(stderr, "[dbg] %s\n", m.c_str()); fflush(stderr); }  // 终端仅调试时
@@ -567,9 +576,12 @@ std::vector<unsigned char> captureScreenRegion() {
     // 5) 专属阻塞消息循环：GetMessage 等待消息，直到用户完成选择。
     // 可选超时（OCRQF_CAPTURE_TIMEOUT 秒，0=无超时）：用于自测/防挂死。
     const int timeoutSec = [&] {
-        const char* e = std::getenv("OCRQF_CAPTURE_TIMEOUT");
-        if (!e) return 0;
-        int v = std::atoi(e);
+        // P2-1：getenv 触发 C4996，改用 _dupenv_s
+        char* buf = nullptr;
+        size_t len = 0;
+        if (_dupenv_s(&buf, &len, "OCRQF_CAPTURE_TIMEOUT") != 0 || !buf) return 0;
+        int v = std::atoi(buf);
+        free(buf);
         return v > 0 ? v : 0;
     }();
     const DWORD startTick = GetTickCount();
