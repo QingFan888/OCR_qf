@@ -18,6 +18,7 @@
 #include "eui/app.h"          // app::requestUpdate / app::shutdown
 #include "app/ui/ui_state.hpp"
 #include "app/ui/ui_flow.hpp"
+#include "app/ui/ui_theme.hpp"
 #include "app/ui/ui_names.hpp"
 #include "app/ui/ui_recognize_page.hpp"
 #include "app/ui/ui_settings_page.hpp"
@@ -40,6 +41,31 @@ namespace app {
 // 托盘菜单点「重启」置位标志；compose（UI 线程）轮询，命中则调 restartApp()。
 // SDK 主循环只认 Show/Exit，重启走此自定义通道。
 extern "C" int eui_tray_consume_restart_requested(void);
+
+// ── 色板转换：应用自有 app::ThemeColor → SDK core::Color ──
+// 两者同为 0..1 浮点 RGBA、内存布局一致，但属不同类型，需逐分量转换
+// （core::Color 无接受 app::ThemeColor 的转换运算符，不能直接赋值）。
+static core::Color toSdkColor(const app::ThemeColor& c) {
+    return core::Color{c.r, c.g, c.b, c.a};
+}
+
+// ── 色板转换：应用自有 app::UiPalette → SDK ThemeColorTokens ──
+// UiPalette 与 ThemeColorTokens 的颜色字段一一对应，逐字段转换；
+// metrics 尺寸 token 用 SDK 默认值（主题只改颜色，不改布局尺寸）。
+// 返回静态对象（compose 单线程渲染，无并发访问）。
+static const components::theme::ThemeColorTokens&
+tokensFromPalette(const app::UiPalette& p) {
+    static components::theme::ThemeColorTokens tok;
+    tok.background = toSdkColor(p.background);
+    tok.primary = toSdkColor(p.primary);
+    tok.surface = toSdkColor(p.surface);
+    tok.surfaceHover = toSdkColor(p.surfaceHover);
+    tok.surfaceActive = toSdkColor(p.surfaceActive);
+    tok.text = toSdkColor(p.text);
+    tok.border = toSdkColor(p.border);
+    tok.dark = p.dark;
+    return tok;
+}
 
 // ── 托盘开关：dslAppConfig() 在窗口/托盘初始化前被 SDK 读取（早于 compose 里的 loadConfig），
 //    因此这里直接从 config.ini 读取 ui.tray_on_close，决定启动时是否启用系统托盘。
@@ -217,18 +243,25 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
     //    后续渲染全程从 rs 读，避免渲染中途读到「半写」的字符串（数据竞争）。──
     RenderState rs = snapshotState(st);
 
-    const auto th = components::theme::dark();
-    // ── 文字强调色：比 primary 蓝更亮的蓝色，专门用于「文字」强调（卡片标题、指标数值、品牌图标）。
-    //    primary 蓝 (56,113,224) 在深底上对比度仅 ~3.3:1，不满足 WCAG AA（需 ≥4.5:1）。
-    //    提亮到 (110,170,255) 后，在 surface 上达 6.31:1、在背景上达 7.35:1，均达标。
-    //    primary 仍保留用于填充/按钮等非文字强调，避免改变整体配色。
-    const auto thAccent = components::theme::color(110.0f / 255.0f, 170.0f / 255.0f, 1.0f);
+    // ── 主题：按配置（ui.theme）解析语义化主题（app/ui/ui_theme.*）──
+    // 颜色全部来自主题 token（背景/表面/文字/边框/强调/警示），
+    // 切换主题只改颜色，不触碰布局与交互（见 ui_theme.hpp 设计原则）。
+    app::UiThemeName themeName = app::UiThemeName::Blue;
+    if (!app::uiThemeNameFromStr(rs.cfg.ui_theme, themeName))
+        themeName = app::UiThemeName::Blue;   // 非法值回落默认蓝色
+    const app::UiTheme theme = app::resolveUiTheme(themeName);
+    // 把应用自有色板（app::UiPalette，0..1 浮点 RGBA）逐字段转成 SDK 的
+    // ThemeColorTokens（同布局，可隐式转换）；metrics 尺寸 token 用 SDK 默认值。
+    // accent/warn 为 app::ThemeColor，转成 SDK core::Color 后绑定（同布局逐分量转换）。
+    const components::theme::ThemeColorTokens& th = tokensFromPalette(theme.palette);
+    const core::Color thAccent = toSdkColor(theme.accent);
+    const core::Color thWarn = toSdkColor(theme.warn);
 
     // ── 全局基准字号：所有文本按 13.0 为基准等比缩放 ──
     const float fs = rs.cfg.font_size;          // 用户可调基准字号
 
-    // 页面渲染上下文：主题 + 强调色 + 基准字号 + 真实 AppState（写回用）
-    widgets::Style style{th, thAccent, fs};
+    // 页面渲染上下文：主题 token + 强调色 + 警示色 + 基准字号 + 真实 AppState（写回用）
+    widgets::Style style{th, thAccent, thWarn, fs};
 
     // ── 布局常量：左侧导航栏 + 右侧卡片化内容区 ──
     const float SB_W = 188.0f;        // 侧边栏宽度

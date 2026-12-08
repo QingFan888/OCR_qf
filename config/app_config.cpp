@@ -153,6 +153,11 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.toast_enabled = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "ui.font_size") {
             try { cfg.font_size = std::stof(val); } catch (...) {}
+        } else if (key == "ui.theme") {
+            // 界面主题名称。非法值保持默认（Blue），不中断配置加载。
+            // 枚举解析在 app/ui/ui_theme.* 的 uiThemeNameFromStr 中完成，
+            // 此处只做字符串透传（config 层不依赖 UI 层）。
+            cfg.ui_theme = val;
         } else if (key == "ui.tray_on_close") {
             cfg.tray_on_close = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "ui.toast_duration_sec") {
@@ -238,7 +243,7 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
     return true;
 }
 
-// 将配置写入 key=value 文本文件（全部 41 个 key）
+// 将配置写入 key=value 文本文件（全部 42 个 key）
 bool saveConfig(const std::string& path, const AppConfig& cfg) {
     std::ofstream fout(path);
     if (!fout) return false;
@@ -258,6 +263,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "ui.auto_copy=" << (safe.auto_copy ? "1" : "0") << "\n";
     fout << "ui.toast_enabled=" << (safe.toast_enabled ? "1" : "0") << "\n";
     fout << "ui.font_size=" << safe.font_size << "\n";
+    fout << "ui.theme=" << safe.ui_theme << "\n";
     fout << "ui.tray_on_close=" << (safe.tray_on_close ? "1" : "0") << "\n";
     fout << "ui.toast_duration_sec=" << safe.toast_duration_sec << "\n";
     fout << "ui.toast_font_size_line1=" << safe.toast_font_size_line1 << "\n";

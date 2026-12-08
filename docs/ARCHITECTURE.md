@@ -80,10 +80,11 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `app/screen_capture.{hpp,cpp}` | 屏幕截图 + 框选覆盖窗（支持取消）；选区外暗化系数 `kDim = 150` |
 | `app/ui/ui_state.{hpp,cpp}` | `AppState` / `RenderState`、状态锁 `g_stateMtx`、引擎缓存 `g_engine`、配置加载、`engineAvailable` 检测、阈值常量 |
 | `app/ui/ui_flow.{hpp,cpp}` | `runFlow` / `doWork`（OCR 主流程）、`restartApp()`（保存配置/关引擎/释放互斥体/启新进程/退出旧进程）、剪贴板、Toast 弹窗、刷新线程 |
+| `app/ui/ui_theme.{hpp,cpp}` | 语义化主题系统：`UiThemeName`（6 套配色枚举）、`UiTheme`/`UiPalette`/`ThemeColor`/`ToastColors`（应用自有颜色类型，**不依赖 SDK 头**，见 §3.4）、`resolveUiTheme()`、名称↔字符串互转 |
 | `app/ui/ui_names.hpp` | 引擎/后端/输入源名称表（`inline constexpr`） |
 | `app/ui/ui_widgets.{hpp,cpp}` | 通用构件：`addCard` / `addInfo`（ⓘ 提示浮层）/ `addInput` / `addCheckboxWithTip`、`Style`、`SetCtx` |
 | `app/ui/ui_recognize_page.{hpp,cpp}` | 识别页：结果卡片、警示横幅、分段渲染、复制/清空按钮、原文与译文折叠、性能磁贴 |
-| `app/ui/ui_settings_page.{hpp,cpp}` | 设置页：界面 / 识别后行为（自动复制 + 提示弹窗开关与样式）/ AI / 引擎路径（含分块检测、二次识别、增强预处理、会话选项）/ 翻译参数 / 应用（重启） |
+| `app/ui/ui_settings_page.{hpp,cpp}` | 设置页：界面（**主题切换** / 字号 / 托盘）/ 识别后行为（自动复制 + 提示弹窗开关与样式）/ AI / 引擎路径（含分块检测、二次识别、增强预处理、会话选项）/ 翻译参数 / 应用（重启） |
 | `app/ui/ui_external_page.{hpp,cpp}` | 外部入口页：CLI / HTTP / DLL 开关、HTTP 端口地址 |
 
 ### 3.2 页面渲染约定
@@ -101,6 +102,15 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 - **单实例**：`dslAppConfig()`（SDK 最早可控注入点）用命名互斥体 `Local\OCR_QF_SingleInstance` 检测；已有实例时按窗口标题前缀 `OCR QF` 找到并激活，新进程 `ExitProcess(0)`。
 - **托盘**：`ui.tray_on_close=1`（默认）时点「X」缩进托盘，托盘右键「退出」才退出；开关在**下次启动**生效（SDK 在窗口/托盘初始化前读取）。右键菜单为「显示 / **重启** / 退出」。
 - **应用重启**（`restartApp()`，`app/ui/ui_flow.cpp`）：设置页「应用」卡按钮与托盘菜单「重启」共用同一入口。时序：保存配置（`saveConfig` 落盘）→ 关闭常驻引擎（`g_engine->stop()` + reset）→ `releaseInstanceMutex()`（`CloseHandle`，命名互斥体最后一个句柄关闭即销毁）→ `CreateProcess` 启动新进程（`--gui`）→ `app::shutdown()` 退出旧进程。**关键时序**：互斥体释放必须先于启动新进程，否则新进程会误判「已有实例」而激活旧窗口后自杀；释放后新进程走「新实例」分支正常启动，不执行窗口枚举。托盘侧：窗口过程置位 `g_restartRequested` → 刷新线程 `eui_tray_peek_restart_requested()` 驱动 `requestUpdate` → `compose`（UI 线程）`eui_tray_consume_restart_requested()` 消费并调 `restartApp()`——绕开 SDK 主循环只认 Show/Exit 的限制，保证重启在 UI 线程执行。
+
+### 3.4 语义化主题系统（`app/ui/ui_theme.*`）
+
+- **目标**：把散落在 compose / 各页面的硬编码颜色统一为语义化主题配置，提供 6 套主流配色（`Blue` 蓝 / `Green` 绿 / `Purple` 紫 / `Orange` 橙 / `Red` 红 / `Dark` 深色），设置页「界面」卡切换即时生效（写 `cfg.ui_theme` + `saveConfig` + `requestUpdate`），只改颜色、不改布局与交互。
+- **数据结构**：`UiTheme{ UiPalette palette; ThemeColor accent; ThemeColor warn; ToastColors toast; }`。`UiPalette` 承载 7 个语义色（background/primary/surface/surfaceHover/surfaceActive/text/border）+ `dark` 明暗标记；`accent` 为文字强调色（卡片标题/品牌图标/指标数值）、`warn` 为警示色（各主题统一琥珀黄，语义一致）、`toast` 为「复制成功」提示弹窗的 Win32 DIB 字节色（背景/边框/两行文字）。
+- **与 SDK 解耦（关键设计）**：`ui_theme.hpp` **不** `#include "eui_neo.h"`，只用应用自有的 `ThemeColor`/`UiPalette`（0..1 浮点 RGBA，与 SDK `core::Color` 同布局但不同类型）。原因：Windows SDK `rpcndr.h` 有 `#define small char`，若某翻译单元先包含 `<windows.h>`（经 `ui_state.hpp` 等）再包含 SDK `theme.h`，其 `float small = 6.0f;` 会被宏替换成 `float char`（C2632）。主题色是纯数据，用自有类型承载即可彻底解除与 SDK 头包含顺序的耦合。
+- **包含顺序约定**：凡需要 SDK 类型/常量的翻译单元（`ui_theme.cpp`、各页面 `.cpp`、`main.cpp`、`ui_widgets.hpp`）必须**先** `#include "eui_neo.h"` **再**包含任何 `<windows.h>`；`ui_widgets.hpp` 因 `Style::th` 需要 `ThemeColorTokens` 而显式包含 SDK 头，并置于 `ui_state.hpp`（内含 `<windows.h>`）之前。
+- **类型转换**：`main.cpp` 的 `tokensFromPalette()` 把 `UiPalette` 逐字段转成 SDK `ThemeColorTokens`（`metrics` 尺寸 token 用 SDK 默认值——主题只改颜色不改布局）；`toSdkColor()` 把 `ThemeColor` 转成 `core::Color`（逐分量构造，因 `core::Color` 无接受 `app::ThemeColor` 的转换运算符）。
+- **toast 适配**：`doWork` 在 worker 线程内 `resolveUiTheme(cfg.ui_theme).toast` 取出配色（纯值计算、无共享状态，跨线程安全），随文本/时长/字号一起捕获进独立线程的 `showToast()`，保证「复制成功」提示框适配所有主题。
 
 ---
 

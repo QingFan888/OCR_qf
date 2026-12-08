@@ -32,6 +32,7 @@ add_executable(OCR_qf
     # GUI 分层模块（2026-12-07 重构：main.cpp 拆分）
     app/ui/ui_state.cpp
     app/ui/ui_flow.cpp
+    app/ui/ui_theme.cpp      # 语义化主题系统（6 套配色 + toast 配色导出）
     app/ui/ui_widgets.cpp
     app/ui/ui_recognize_page.cpp
     app/ui/ui_settings_page.cpp

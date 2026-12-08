@@ -6,6 +6,11 @@
 // 行为与原内联版本一致；提示浮层（addInfo）保留原注释中的层级/zIndex 设计说明。
 // ─────────────────────────────────────────────────────────────────────────────
 
+// 包含顺序约定：SDK 头（eui_neo.h）必须先于任何 <windows.h>。
+// Windows SDK rpcndr.h 有 `#define small char`，若先包含 <windows.h> 再包含
+// SDK theme.h，其 `float small = 6.0f;` 会被宏替换成 `float char`（C2632）。
+// 本头文件的 Style::th 需要 SDK 的 ThemeColorTokens，故在此显式包含；
+// ui_state.hpp 自身不使用 SDK 类型，其内部的 <windows.h> 放在其后无影响。
 #include "eui_neo.h"
 #include "app/ui/ui_state.hpp"
 
@@ -17,9 +22,11 @@ namespace widgets {
 
 // 主题与字号缩放：所有构件共用。
 struct Style {
-    // 主题 token 集合（components::theme::dark() 的返回值）
+    // SDK 主题 token（由 main.cpp 从 app::UiTheme.palette 逐字段转换：
+    // 背景/表面/文字/边框/primary + 明暗标记；metrics 尺寸用 SDK 默认值）
     const components::theme::ThemeColorTokens& th;
-    const core::Color& thAccent; // 文字强调色（比 primary 蓝更亮，满足 WCAG AA）
+    const core::Color& thAccent; // 文字强调色（主题导出，各主题已按 WCAG AA 调好对比度）
+    const core::Color& warn;     // 警示色（主题导出，低可信度/疑似 l1 高亮）
     float fs;                    // 用户可调基准字号（ui.font_size）
 };
 

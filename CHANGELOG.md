@@ -4,7 +4,7 @@
 
 ## [v1.0.3] - 2026-12-08
 
-排版纠错与识别准确率优化：阅读顺序排序、段落聚合、低置信度/l1 混淆黄色高亮、onnx 大图分块检测、低置信度二次识别与定向增强预处理；GUI 按职责拆分（main.cpp 1900+ 行 → 7 个模块），新增结果区清空按钮、原文/译文独立折叠、截图遮罩亮度下调与应用重启能力。
+排版纠错与识别准确率优化：阅读顺序排序、段落聚合、低置信度/l1 混淆黄色高亮、onnx 大图分块检测、低置信度二次识别与定向增强预处理；GUI 按职责拆分（main.cpp 1900+ 行 → 7 个模块），新增结果区清空按钮、原文/译文独立折叠、截图遮罩亮度下调、应用重启能力与语义化主题系统。
 
 ### 新增
 
@@ -26,6 +26,7 @@
 - **应用重启**（`app/ui/ui_flow.*` `restartApp()` + `app/main.cpp` `releaseInstanceMutex()` + `app/tray.cpp` + `app/ui/ui_settings_page.cpp`）：设置页末尾新增「应用」卡（`card_app`）含「重启」按钮（`btn_restart`，图标 `0xF021`）；系统托盘右键菜单由「显示 / 退出」改为「**显示 / 重启 / 退出**」。重启流程：保存配置（`saveConfig` 落盘）→ 关闭常驻 OCR 引擎（释放模型内存）→ 释放单实例互斥体（`CloseHandle`，命名互斥体最后一个句柄关闭即销毁）→ `CreateProcess` 启动新进程（`--gui`）→ `app::shutdown()` 退出旧进程。关键时序：互斥体释放必须先于启动新进程，否则新进程会误判「已有实例」而激活旧窗口后自杀；互斥体释放后新进程走「新实例」分支正常启动，不执行窗口枚举，故旧窗口残留不影响。用于让仅重启生效的会话级设置（`rec.intra_threads` / `rec.graph_opt` / `det.tile_size`）重新加载。
 - **托盘重启请求通道**（`app/tray.cpp`）：SDK 内置托盘菜单（`eui_neo.lib` 硬编码 "Show"/"Exit"）无法定制，项目已用自写 Win32 托盘（`app/tray.cpp` shadow `eui_tray_*` C 桥接）接管。新增 `g_restartRequested` atomic 标志与 `eui_tray_consume_restart_requested()` / `eui_tray_peek_restart_requested()` 两个自定义 C 桥接：托盘窗口过程置位，刷新线程 peek 驱动 `requestUpdate`，compose（UI 线程）consume 并调 `restartApp()`——绕开 SDK 主循环只认 Show/Exit 的限制，且保证重启在 UI 线程执行。
 - **识别成功提示弹窗总开关 + 设置页「识别后行为」卡**（`config/app_config.*` + `app/ui/ui_flow.cpp` + `app/ui/ui_settings_page.cpp`）：新增 `ui.toast_enabled`（`AppConfig::toast_enabled`，默认开）——开启保持原有「识别并自动复制成功后弹提示框」逻辑，关闭则不再弹出（弹窗判定从 `toast_duration_sec > 0` 增加 `toast_enabled` 条件；旧配置无此键时默认开启，行为与升级前一致）。设置页同步重排：新建「识别后行为」卡（`card_after_recognize`），把「识别后自动复制」从「翻译参数」卡、「提示弹窗持续时长 / 两行字号」三个滑块从「界面」卡移入，并新增「复制成功提示弹窗」开关（`chk_toast_enabled`）——识别 → 复制 → 提示一条链路的选项集中一处，归类清晰一致。
+- **语义化主题系统**（`app/ui/ui_theme.{hpp,cpp}` + `config/app_config.*` + `app/main.cpp` + `app/ui/ui_settings_page.cpp` + `app/ui/ui_flow.cpp`）：新增 6 套主流配色主题（`Blue` 蓝默认 / `Green` 绿 / `Purple` 紫 / `Orange` 橙 / `Red` 红 / `Dark` 深色），把散落在 compose / 各页面的硬编码颜色统一为语义化主题配置（`UiTheme{ UiPalette palette; ThemeColor accent; ThemeColor warn; ToastColors toast; }`）。设置页「界面」卡新增主题分段控件（`seg_theme`），切换即时生效（写 `cfg.ui_theme` + `saveConfig` + `requestUpdate`），只改颜色、不改布局与交互；各主题文字与背景对比度满足 WCAG AA（≥4.5:1）。「复制成功」提示弹窗配色由主题导出（`ToastColors`），随主题自动适配。**关键设计**：`ui_theme.hpp` 不依赖 SDK 头（用应用自有 `ThemeColor`/`UiPalette` 承载颜色），彻底规避 Windows SDK `rpcndr.h` 的 `#define small char` 宏污染 SDK `theme.h` 的 `float small` 字段（C2632）；需要 SDK 类型的翻译单元统一「先 `eui_neo.h` 后 `<windows.h>`」的包含顺序（`ui_widgets.hpp` 显式包含 SDK 头并置于 `ui_state.hpp` 之前）。配置项 `ui.theme`（默认 `Blue`，旧配置无此键时回落蓝色）。
 - **测试**：新增 `reading_order_test`（19 断言）、`text_fix_test`（11 断言）、`tile_dedup_test`（22 断言）、`refine_select_test`（16 断言）、`block_dedup_test`（29 断言）、`validate_config_test`（52 断言）、`ctc_decode_test`（15 断言）、`refine_crop_test`（12 断言）、`enhance_crop_test`（9 断言）、`capture_cancel_test`（截图取消 2 场景）；全部 PASS。
 
 ### 修复
@@ -43,6 +44,7 @@
 - **文档结构精简**：删除与 `USAGE_GUIDE.md` 内容高度重复的 4 份分任务文档（`INTEGRATION_GUIDE.md` / `CLI_USAGE.md` / `HTTP_API_USAGE.md` / `DLL_USAGE.md`），`USAGE_GUIDE.md` 成为唯一权威使用文档（架构细节指向 `ARCHITECTURE.md`），全仓库引用链接同步更新。
 - `config.ini` 补 `det.tile_size`、`rec.refine`、`rec.refine_threshold`、`rec.enhance`、`rec.intra_threads`、`rec.graph_opt` 注释键。
 - **文档一致性修订**：删除已执行完毕的重构计划 `docs/REFACTOR_PLAN.md` 与上游 Umi-OCR 的 `engines/paddle/README.md`（与本项目无关）；`QuickStart.md` 标题去版本号、目录树去除重复项并补 `vcruntime140.dll`/`msvcp140.dll`；`docs/TESTING.md` 补 `ctc_decode_test` / `refine_crop_test` / `enhance_crop_test` 条目与 `ocr_qf_dll_test` 的 `capture_phys_out.bmp` 运行前置说明；断言数按实际运行值统一（19/11/22/16/29/52/15/12/9）；设置页卡片名称统一为「引擎路径」卡；`docs/ARCHITECTURE.md` 构建目标表补 `validate_config_test` / `make_lowcontrast_img`，§3.3 补应用重启时序；`docs/USAGE_GUIDE.md` 性能表补 `ai` 引擎、目录树补 `ctc_decode.hpp` / `refine_crop.hpp` / `enhance_crop.hpp`、§11 补 `QuickStart.md` 链接；`engines/onnx/README.md` 依赖表补三个纯逻辑头文件、§3.3 CTC 解码描述与实际实现对齐（blank 列 0、不重置 prev）。
+- **主题系统文档同步**：`README.md`（功能特性补「界面主题」段 + 目录树补 `ui_theme.*` + 配置表补 `ui.theme`）、`docs/USAGE_GUIDE.md`（§3.2 设置页「界面」卡补主题切换 + 配置表补 `ui.theme`）、`docs/ARCHITECTURE.md`（§3.1 模块表补 `ui_theme.*` + 新增 §3.4 语义化主题系统：数据结构 / SDK 解耦设计 / 包含顺序约定 / 类型转换 / toast 适配）、`config.ini` 补 `ui.theme` 注释键。
 
 ## [v1.0.2] - 2026-12-06
 

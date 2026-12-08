@@ -6,6 +6,7 @@
 
 #include "app/ui/ui_settings_page.hpp"
 #include "app/ui/ui_flow.hpp"     // restartApp（设置页「重启」按钮）
+#include "app/ui/ui_theme.hpp"    // 主题系统（「界面」卡主题切换）
 #include "config/app_config.hpp"
 
 #include <algorithm>
@@ -26,6 +27,45 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
 
     // ── 卡片：界面 ──
     widgets::addCard(ui, "card_ui", "界面", style, inW, [&]() {
+        // ── 界面主题切换（语义化主题系统，app/ui/ui_theme.*）──
+        // 6 套主流配色（蓝/绿/紫/橙/红/深色），切换即时生效（写 cfg +
+        // requestUpdate，下一帧 compose 按新主题重绘）。只改颜色，
+        // 不触碰布局与交互。
+        {
+            char themeLabel[48];
+            std::snprintf(themeLabel, sizeof(themeLabel), "界面主题：%s",
+                          rs.cfg.ui_theme.c_str());
+            ui.text("theme_label").text(themeLabel).fontSize(widgets::scaledFont(style.fs, 12.0f))
+               .width(core::SizeValue::fill()).wrap(true)
+               .color(components::theme::withOpacity(th.text, 0.72f))
+               .horizontalAlign(core::HorizontalAlign::Left).build();
+
+            // 主题分段控件：标签取 uiThemeNames（顺序即 UiThemeName 枚举），
+            // 选中下标由 cfg.ui_theme 反查（非法值回落 Blue）。
+            int nameCount = 0;
+            const char* const* names = uiThemeNames(nameCount);
+            int selIdx = 0;
+            {
+                UiThemeName cur = UiThemeName::Blue;
+                if (uiThemeNameFromStr(rs.cfg.ui_theme, cur))
+                    selIdx = static_cast<int>(cur);
+            }
+            std::vector<std::string> items;
+            items.reserve(nameCount);
+            for (int i = 0; i < nameCount; ++i) items.emplace_back(names[i]);
+            auto segTheme = components::segmented(ui, "seg_theme");
+            segTheme.items(items).selected(selIdx)
+                    .size(inW, 38.0f).fontSize(widgets::scaledFont(style.fs, 12.0f)).theme(th);
+            segTheme.onChange([&live](int idx) {
+                if (idx < 0 || idx >= static_cast<int>(UiThemeName::Count)) return;
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                live.cfg.ui_theme = uiThemeNameToStr(static_cast<UiThemeName>(idx));
+                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                app::requestUpdate();
+            });
+            segTheme.build();
+        }
+
         char fsLabel[48];
         std::snprintf(fsLabel, sizeof(fsLabel), "当前字号：%g px（应用于全界面文本）",
                       rs.cfg.font_size);

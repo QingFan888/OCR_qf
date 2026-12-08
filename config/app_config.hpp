@@ -29,6 +29,11 @@ struct AppConfig {
     std::string target_lang = "zh-CN";
     // 结果文本字号（逻辑像素），可在「设置」页用滑块调整，自动保存到 config.ini
     float font_size = 13.0f;
+    // 界面主题（语义化主题系统，见 app/ui/ui_theme.*）：
+    // "Blue" / "Green" / "Purple" / "Orange" / "Red" / "Dark"。
+    // 默认 "Blue"（与原内置深色蓝主题观感一致）。旧配置无此键时保持默认。
+    // 设置页「界面」卡可切换，切换即时生效（下一帧重绘）。
+    std::string ui_theme = "Blue";
     // 关闭时最小化到系统托盘（而非退出）。开启后点窗口「X」缩进托盘，
     // 仅托盘右键「退出」才真正退出；关闭则点「X」直接退出。默认开启。
     bool tray_on_close = true;

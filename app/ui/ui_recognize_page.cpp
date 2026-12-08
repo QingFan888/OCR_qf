@@ -252,9 +252,10 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
                          const widgets::Style& style, float inW) {
     const auto& th = style.th;
     const auto thAccent = style.thAccent;
-    // ── 低可信度警示色：琥珀黄。用于「可信度偏低」的高亮（警示横幅文字），
-    //    与 thAccent 蓝色强调区分，提示用户该结果需人工审核。
-    const auto thWarn = components::theme::color(255.0f / 255.0f, 193.0f / 255.0f, 7.0f / 255.0f);
+    // ── 低可信度警示色：由主题系统导出（app/ui/ui_theme.*），各主题统一
+    //    琥珀黄语义，用于「可信度偏低」的高亮（警示横幅文字），与 accent
+    //    强调色区分，提示用户该结果需人工审核。
+    const auto& thWarn = style.warn;
 
     // ⓘ 浮层 zIndex 递减计数器（文档序越靠前的行越高，防止后行盖住前行 tooltip）
     int tipZ = 2000;

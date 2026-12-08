@@ -109,8 +109,11 @@ void setClipboardText(const std::string& utf8) {
 // 交互约束：文字不可选中（Win32 窗口天然无文本选择）；双击 → 打开主窗口。
 // 渐隐：显示 durationSec 秒后，最后 500ms 线性渐隐至透明，销毁窗口。
 // 本函数在独立线程内创建窗口并跑专属消息循环（模态阻塞），不阻塞 GLFW 主线程。
+// colors：弹窗配色（背景/边框/两行文字），由调用方从当前主题导出
+//（resolveUiTheme(cfg.ui_theme).toast），保证提示框适配所有主题。
 void showToast(const std::string& text, float durationSec,
-               float fontSizeLine1, float fontSizeLine2) {
+               float fontSizeLine1, float fontSizeLine2,
+               const ToastColors& colors) {
     if (durationSec <= 0.0f || text.empty()) return;
 
     const int TW = 300;
@@ -181,11 +184,16 @@ void showToast(const std::string& text, float durationSec,
     if (!bmp) { ReleaseDC(nullptr, screenDC); DeleteDC(hdc); DestroyWindow(hwnd); return; }
     HBITMAP oldBmp = (HBITMAP)SelectObject(hdc, bmp);
 
-    // 深色背景（FillRect 取 RECT* 参数）
+    // 背景与边框：取主题导出的 ToastColors（随界面主题适配，不再硬编码）。
+    // 背景 FillRect 取 RECT* 参数；边框用 FrameRect 沿窗口内缘描 1px。
     RECT full = {0, 0, TW, TH};
-    HBRUSH bgBrush = CreateSolidBrush(RGB(30, 30, 30));
+    HBRUSH bgBrush = CreateSolidBrush(RGB(colors.bgR, colors.bgG, colors.bgB));
     FillRect(hdc, &full, bgBrush);
     DeleteObject(bgBrush);
+    HBRUSH borderBrush = CreateSolidBrush(RGB(colors.borderR, colors.borderG, colors.borderB));
+    RECT borderRect = {0, 0, TW, TH};
+    FrameRect(hdc, &borderRect, borderBrush);
+    DeleteObject(borderBrush);
 
     // 关键修复：DrawTextW 默认以 OPAQUE 背景模式、白色背景色绘制，
     // 会先用纯白填满文字矩形——白字画在白底上就成了"看不清的白色实心块"。
@@ -218,14 +226,14 @@ void showToast(const std::string& text, float durationSec,
     std::wstring line2(static_cast<size_t>(wlen), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &line2[0], wlen);
 
-    // 绘制第一行
-    SetTextColor(hdc, RGB(200, 200, 200));
+    // 绘制第一行（颜色取主题 ToastColors.line1）
+    SetTextColor(hdc, RGB(colors.line1R, colors.line1G, colors.line1B));
     SelectObject(hdc, font1);
     RECT r1 = {8, 4, TW - 8, 4 + line1H};
     DrawTextW(hdc, line1.c_str(), -1, &r1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    // 绘制第二行（超出窗口宽度时省略号截断）
-    SetTextColor(hdc, RGB(255, 255, 255));
+    // 绘制第二行（颜色取主题 ToastColors.line2；超出窗口宽度时省略号截断）
+    SetTextColor(hdc, RGB(colors.line2R, colors.line2G, colors.line2B));
     SelectObject(hdc, font2);
     std::wstring line2c = line2;
     SIZE sz{};
@@ -572,11 +580,19 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             //（showToast 内部创建 Win32 窗口 + 专属阻塞消息循环，不阻塞 GLFW 主线程）。
             // toast_enabled 为总开关（设置页「识别后行为」卡）：开启保持原有
             // 自动弹出逻辑，关闭则不再弹出；durationSec <= 0 同样不弹。
+            // 配色从当前主题导出（resolveUiTheme(cfg.ui_theme).toast），
+            // 保证「复制成功」提示框适配所有主题（在 worker 线程内解析，
+            // 纯值计算无共享状态，跨线程安全）。
             if (cfg.toast_enabled && inputSource != 2 && cfg.toast_duration_sec > 0) {
                 const std::string toastText = copyText;
+                UiThemeName themeName = UiThemeName::Blue;
+                if (!uiThemeNameFromStr(cfg.ui_theme, themeName))
+                    themeName = UiThemeName::Blue;   // 非法值回落默认蓝色
+                const ToastColors toastColors = resolveUiTheme(themeName).toast;
                 std::thread([t = std::move(toastText), dur = cfg.toast_duration_sec,
-                             fs1 = cfg.toast_font_size_line1, fs2 = cfg.toast_font_size]() {
-                    showToast(t, dur, fs1, fs2);
+                             fs1 = cfg.toast_font_size_line1, fs2 = cfg.toast_font_size,
+                             colors = toastColors]() {
+                    showToast(t, dur, fs1, fs2, colors);
                 }).detach();
             }
         }

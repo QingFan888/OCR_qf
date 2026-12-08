@@ -5,6 +5,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "app/ui/ui_state.hpp"
+#include "app/ui/ui_theme.hpp"   // ToastColors（提示框配色，随主题适配）
 
 #include <string>
 #include <vector>
@@ -22,8 +23,11 @@ void setClipboardText(const std::string& utf8);
 // 识别成功提示弹窗（Win32 独立窗口，300px 宽、屏幕底部居中，最后 500ms 渐隐）。
 // 在独立线程内创建窗口并跑专属阻塞消息循环，不阻塞 GLFW 主线程。
 // durationSec <= 0 或 text 为空时直接返回（不弹）。
+// colors：弹窗配色（背景/边框/两行文字），由调用方从当前主题导出
+// （app::resolveUiTheme(...).toast），保证提示框适配所有主题。
 void showToast(const std::string& text, float durationSec,
-               float fontSizeLine1, float fontSizeLine2);
+               float fontSizeLine1, float fontSizeLine2,
+               const ToastColors& colors);
 
 // 统一的流程启动入口：三个按钮（截图 / 粘贴图 / 粘贴文字）各自触发对应输入源。
 // source: 0=截图, 1=剪贴板图, 2=剪贴板文字。
