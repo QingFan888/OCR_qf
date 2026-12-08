@@ -137,6 +137,7 @@ target_link_libraries(ocr_qf_cli PRIVATE winhttp ${OCRQF_OPENCV_LIB})
 # 零外部依赖。路由：/health /ocr /translate /ocr_translate。引擎常驻 + 互斥保护。
 add_executable(ocr_qf_http
     http/main.cpp
+    http/http_util.cpp   # HTTP 纯函数工具集（T2 抽取，可单测）
     core/session.cpp
     core/ocr_engine.cpp
     core/translator.cpp
@@ -340,6 +341,20 @@ target_compile_options(enhance_crop_test PRIVATE /utf-8)
 target_compile_definitions(enhance_crop_test PRIVATE NOMINMAX)
 target_link_libraries(enhance_crop_test PRIVATE ${OCRQF_OPENCV_LIB})
 
+# HTTP 纯函数工具集测试（T2，2026-12-08）：验证 http/http_util.cpp 的
+# base64Decode / parseBody / 头解析 / contentLength 三态 / headerValue /
+# queryParam / tokenOk / parseRequest / jsonError / httpResponse（含 S1 CORS 头）。
+# 零外部依赖（不链接引擎 / OpenCV / Winsock），任意机器可跑。
+add_executable(http_util_test
+    app/http_util_test.cpp
+    http/http_util.cpp
+    core/json_parse.cpp
+    core/cli_utils.cpp
+)
+target_include_directories(http_util_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(http_util_test PRIVATE /utf-8)
+target_compile_definitions(http_util_test PRIVATE NOMINMAX)
+
 # 配置校验集中化测试（步骤 G，纯逻辑，不依赖 ORT/OpenCV）：
 # 验证 clampTileSize/clampRefineThreshold/clampIntraThreads/clampGraphOpt
 # 边界钳制、validateConfig 整体校验与幂等、loadConfig/saveConfig 全链路
@@ -383,3 +398,32 @@ target_include_directories(capture_phys_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_compile_options(capture_phys_test PRIVATE /utf-8)
 target_compile_definitions(capture_phys_test PRIVATE NOMINMAX)
 target_link_libraries(capture_phys_test PRIVATE user32 gdi32)
+
+# ════════════════════ CTest 集成（T1，2026-12-08）════════════════════
+# 把纯逻辑测试注册为 CTest 用例，支持 `ctest` 一键回归（本地与 CI 共用）。
+# 注册原则：
+#   · 只注册「无 GUI / 无真实屏幕交互 / 无需外部模型或网络」的测试——
+#     这些测试在任意 Windows x64 机器上可重复运行，退出码 0=通过。
+#   · 截图类测试（capture_test / capture_cancel_test / capture_phys_test）
+#     依赖覆盖窗与真实鼠标输入，无法无人值守运行，不注册；
+#     如需运行，手动执行对应 exe（见 docs/DEVELOPMENT.md 的测试说明）。
+#   · 依赖 OpenCV 运行库的测试（enhance_crop_test / session_json_test）
+#     注册但打 OPENMP 标签之外的常规标签，运行前需保证 opencv_world455.dll
+#     在 PATH 或 exe 旁（CMake 构建目录默认满足）。
+enable_testing()
+
+# ── 纯逻辑测试（零外部依赖，任意机器可跑）──
+add_test(NAME reading_order   COMMAND reading_order_test)
+add_test(NAME text_fix        COMMAND text_fix_test)
+add_test(NAME cli_utils       COMMAND cli_utils_test)
+add_test(NAME http_util       COMMAND http_util_test)
+add_test(NAME tile_dedup      COMMAND tile_dedup_test)
+add_test(NAME refine_select   COMMAND refine_select_test)
+add_test(NAME block_dedup     COMMAND block_dedup_test)
+add_test(NAME ctc_decode      COMMAND ctc_decode_test)
+add_test(NAME refine_crop     COMMAND refine_crop_test)
+add_test(NAME validate_config COMMAND validate_config_test)
+
+# ── 依赖 OpenCV / 引擎链接的测试（构建目录内可直接运行）──
+add_test(NAME session_json    COMMAND session_json_test)
+add_test(NAME enhance_crop    COMMAND enhance_crop_test)
