@@ -38,7 +38,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 | 层 | 内容 | 说明 |
 |---|---|---|
-| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，40 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用 |
+| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，41 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用 |
 | **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥） |
 | **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
 | **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*`（分块几何）、`enhance_crop.hpp`（增强预处理）纯逻辑辅助 |
@@ -48,13 +48,13 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 ### 2.1 配置键（`config/app_config.cpp`）
 
-`AppConfig` 共 40 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
+`AppConfig` 共 41 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
 
 | 分组 | key | 说明 |
 |---|---|---|
 | 引擎 | `engine`、`ai.provider`、`paths.*` | 引擎选择与路径（相对路径按 exe/DLL 目录解析） |
 | 翻译 | `translate.*` | 后端选择 + 各后端参数（URL/Key/模型） |
-| 界面 | `ui.*` | `auto_copy` / `font_size` / `tray_on_close` / `toast_*` |
+| 界面 | `ui.*` | `auto_copy` / `toast_enabled` / `font_size` / `tray_on_close` / `toast_*` |
 | 检测 | `det.tile_size` | onnx 分块检测块大小（0=关闭，推荐 512，64~4096） |
 | 识别 | `rec.refine`、`rec.refine_threshold`、`rec.enhance` | onnx 低置信度二次识别开关（默认关）与阈值（默认 0.75，0.1~0.99）；二次识别 crop 的灰度化 + CLAHE 增强预处理开关（默认关，需配合 `rec.refine=1`） |
 | 性能 | `rec.intra_threads`、`rec.graph_opt` | onnx 会话选项：推理线程数（0=自动）与图优化等级（0=ORT_ALL，1=ORT_EXTENDED）；改后需重启引擎 |
@@ -83,7 +83,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `app/ui/ui_names.hpp` | 引擎/后端/输入源名称表（`inline constexpr`） |
 | `app/ui/ui_widgets.{hpp,cpp}` | 通用构件：`addCard` / `addInfo`（ⓘ 提示浮层）/ `addInput` / `addCheckboxWithTip`、`Style`、`SetCtx` |
 | `app/ui/ui_recognize_page.{hpp,cpp}` | 识别页：结果卡片、警示横幅、分段渲染、复制/清空按钮、原文与译文折叠、性能磁贴 |
-| `app/ui/ui_settings_page.{hpp,cpp}` | 设置页：界面 / AI / 引擎路径（含分块检测、二次识别、增强预处理、会话选项）/ 翻译参数 / 应用（重启） |
+| `app/ui/ui_settings_page.{hpp,cpp}` | 设置页：界面 / 识别后行为（自动复制 + 提示弹窗开关与样式）/ AI / 引擎路径（含分块检测、二次识别、增强预处理、会话选项）/ 翻译参数 / 应用（重启） |
 | `app/ui/ui_external_page.{hpp,cpp}` | 外部入口页：CLI / HTTP / DLL 开关、HTTP 端口地址 |
 
 ### 3.2 页面渲染约定

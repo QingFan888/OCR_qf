@@ -570,7 +570,9 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             // ── 识别成功提示弹窗（OCR 源，非文字粘贴）──
             // 弹窗文本取本次实际复制到剪贴板的文本；在独立线程弹出
             //（showToast 内部创建 Win32 窗口 + 专属阻塞消息循环，不阻塞 GLFW 主线程）。
-            if (inputSource != 2 && cfg.toast_duration_sec > 0) {
+            // toast_enabled 为总开关（设置页「识别后行为」卡）：开启保持原有
+            // 自动弹出逻辑，关闭则不再弹出；durationSec <= 0 同样不弹。
+            if (cfg.toast_enabled && inputSource != 2 && cfg.toast_duration_sec > 0) {
                 const std::string toastText = copyText;
                 std::thread([t = std::move(toastText), dur = cfg.toast_duration_sec,
                              fs1 = cfg.toast_font_size_line1, fs2 = cfg.toast_font_size]() {

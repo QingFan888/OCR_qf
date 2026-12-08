@@ -46,7 +46,54 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
         });
         fsSlider.build();
 
-        // ── 识别成功提示弹窗配置 ──
+        // ── 关闭时最小化到系统托盘 ──
+        // 开启：点窗口「X」缩进托盘（驻留通知区域），仅托盘右键「退出」才真正退出；
+        // 关闭：点「X」直接退出。注意：SDK 在启动时读取该值决定是否创建托盘，
+        // 因此改动在「下次启动」生效（本提示让用户知悉）。
+        widgets::addCheckboxWithTip(ui, "chk_tray_on_close", "关闭时最小化到系统托盘",
+            rs.cfg.tray_on_close,
+            [&live](bool on) {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                live.cfg.tray_on_close = on;
+                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                app::requestUpdate();
+            },
+            "开启后点「X」缩进托盘驻留，仅托盘右键「退出」才退出；开关在下次启动时生效。",
+            style, inW, tipZ);
+    });
+
+    // ── 卡片：识别后行为 ──
+    // 集中「识别完成后」的联动行为：自动复制 + 复制成功提示弹窗。
+    // 这些选项彼此强关联（弹窗只在自动复制开启且为 OCR 源时弹出），
+    // 从原「翻译参数」卡（自动复制）与「界面」卡（弹窗滑块）归并到同一卡，
+    // 使设置层级与功能归类一致：识别 → 复制 → 提示，一条链路一处配置。
+    widgets::addCard(ui, "card_after_recognize", "识别后行为", style, inW, [&]() {
+        // 1) 识别后自动复制（从「翻译参数」卡移入）
+        widgets::addCheckboxWithTip(ui, "chk_auto_copy", "识别后自动复制", rs.cfg.auto_copy,
+            [&live](bool on) {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                live.cfg.auto_copy = on;
+                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                app::requestUpdate();
+            },
+            "识别完成后自动复制到剪贴板：翻译有效则复制译文，否则复制原文。",
+            style, inW, tipZ);
+
+        // 2) 识别成功提示弹窗总开关（新增）：开启保持原有自动弹出逻辑，
+        //    关闭则不再弹出。仅在「识别后自动复制」开启且为 OCR 源（截图/
+        //    剪贴板图，非文字粘贴）时才有意义。
+        widgets::addCheckboxWithTip(ui, "chk_toast_enabled", "复制成功提示弹窗", rs.cfg.toast_enabled,
+            [&live](bool on) {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                live.cfg.toast_enabled = on;
+                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                app::requestUpdate();
+            },
+            "开启后，识别并自动复制成功时弹出提示框（显示已复制内容与时长）；"
+            "关闭则不再弹出。仅在「识别后自动复制」开启且为截图/剪贴板图时生效。",
+            style, inW, tipZ);
+
+        // 3) 提示弹窗持续时长（从「界面」卡移入）
         char toastDurLabel[64];
         std::snprintf(toastDurLabel, sizeof(toastDurLabel),
                       "提示弹窗持续时长：%g 秒（最小 0.5 秒，0 = 不弹）", rs.cfg.toast_duration_sec);
@@ -67,6 +114,7 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
         });
         toastDurSlider.build();
 
+        // 4) 提示弹窗第一行字号（从「界面」卡移入）
         char toastFs1Label[64];
         std::snprintf(toastFs1Label, sizeof(toastFs1Label),
                       "提示弹窗第一行字号：%g px（已复制提示）", rs.cfg.toast_font_size_line1);
@@ -87,6 +135,7 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
         });
         toastFs1Slider.build();
 
+        // 5) 提示弹窗第二行字号（从「界面」卡移入）
         char toastFsLabel[64];
         std::snprintf(toastFsLabel, sizeof(toastFsLabel),
                       "提示弹窗第二行字号：%g px（识别文本）", rs.cfg.toast_font_size);
@@ -106,21 +155,6 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
             app::requestUpdate();
         });
         toastFsSlider.build();
-
-        // ── 关闭时最小化到系统托盘 ──
-        // 开启：点窗口「X」缩进托盘（驻留通知区域），仅托盘右键「退出」才真正退出；
-        // 关闭：点「X」直接退出。注意：SDK 在启动时读取该值决定是否创建托盘，
-        // 因此改动在「下次启动」生效（本提示让用户知悉）。
-        widgets::addCheckboxWithTip(ui, "chk_tray_on_close", "关闭时最小化到系统托盘",
-            rs.cfg.tray_on_close,
-            [&live](bool on) {
-                std::lock_guard<std::mutex> lock(g_stateMtx);
-                live.cfg.tray_on_close = on;
-                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                app::requestUpdate();
-            },
-            "开启后点「X」缩进托盘驻留，仅托盘右键「退出」才退出；开关在下次启动时生效。",
-            style, inW, tipZ);
     });
 
     // AI 识别卡：始终显示（不再以「URL 已配置」为显示前提）。
@@ -369,15 +403,8 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
     }
 
     widgets::addCard(ui, "card_translate", "翻译参数", style, inW, [&]() {
-        widgets::addCheckboxWithTip(ui, "chk_auto_copy", "识别后自动复制", rs.cfg.auto_copy,
-            [&live](bool on) {
-                std::lock_guard<std::mutex> lock(g_stateMtx);
-                live.cfg.auto_copy = on;
-                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                app::requestUpdate();
-            },
-            "识别完成后自动复制到剪贴板：翻译有效则复制译文，否则复制原文。",
-            style, inW, tipZ);
+        // 「识别后自动复制」已移至「识别后行为」卡（与复制成功提示弹窗同属
+        // 识别完成后的联动行为，归类更清晰）；本卡只保留翻译相关选项。
         widgets::addCheckboxWithTip(ui, "chk_translate", "执行翻译", rs.cfg.enable_translate,
             [&live](bool on) {
                 std::lock_guard<std::mutex> lock(g_stateMtx);
