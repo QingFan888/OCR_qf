@@ -73,7 +73,6 @@ add_executable(OCR_qf
     app/main.cpp
     app/screen_capture.cpp
     app/tray.cpp          # 自写 Win32 系统托盘（shadow 掉 eui_neo.lib 内置托盘）
-    app/icon.rc           # Windows 资源：嵌入 .ico 图标供资源管理器显示
     # GUI 分层模块（2026-12-07 重构：main.cpp 拆分）
     app/ui/ui_state.cpp
     app/ui/ui_flow.cpp
