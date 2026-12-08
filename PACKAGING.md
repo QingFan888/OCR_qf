@@ -35,7 +35,8 @@ OCR_qf-vX.Y.Z-win64/
 ├── assets/
 │   ├── msyh.ttc                  # 19MB，微软雅黑（GUI 默认字体）
 │   ├── Font Awesome 7 Free-Solid-900.otf   # 408KB，图标字体
-│   ├── icon.png                  # 窗口 + 托盘图标
+│   ├── icon.png                  # 窗口图标（GLFW 加载）+ 托盘图标（GDI+ 回退）
+│   ├── icon.ico                  # **Windows 资源管理器图标**（嵌入 exe 资源）
 │   └── models/
 │       └── PP-OCRv6_tiny/
 │           ├── det/det.onnx
