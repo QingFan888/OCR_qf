@@ -294,7 +294,9 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 // 再写 live.cfg；非法输入不写入。钳制规则与 loadConfig/saveConfig
                 // 共用同一实现（步骤 G：validateConfig 集中化），改范围只改一处。
                 widgets::addClampedInput<int>(ui, "set_det_tile_size",
-                    "分块块大小（px）", live.cfg.det_tile_size,
+                    "分块块大小（px）",
+                    [](const AppState& s) { return s.cfg.det_tile_size; },
+                    [](AppState& s, int v) { s.cfg.det_tile_size = v; },
                     [](const std::string& v) { return std::stoi(v); },
                     [](int v) { return ocr_qf::clampTileSize(v); },
                     style, inW, ctx, "512",
@@ -336,7 +338,9 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 // 再写 live.cfg；非法输入不写入。钳制规则与 loadConfig/saveConfig
                 // 共用同一实现（步骤 G：validateConfig 集中化）。
                 widgets::addClampedInput<double>(ui, "set_rec_threshold",
-                    "二次识别置信度阈值", live.cfg.rec_refine_threshold,
+                    "二次识别置信度阈值",
+                    [](const AppState& s) { return s.cfg.rec_refine_threshold; },
+                    [](AppState& s, double v) { s.cfg.rec_refine_threshold = v; },
                     [](const std::string& v) { return std::stod(v); },
                     [](double v) { return ocr_qf::clampRefineThreshold(v); },
                     style, inW, ctx, "0.75",
@@ -365,7 +369,9 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 //    ocr_qf::clampIntraThreads 钳制（1~256），非法输入不写入。
                 //    钳制规则与 loadConfig/saveConfig 共用同一实现（步骤 G）。
                 widgets::addClampedInput<int>(ui, "set_intra_threads",
-                    "推理线程数（0=自动）", live.cfg.rec_intra_threads,
+                    "推理线程数（0=自动）",
+                    [](const AppState& s) { return s.cfg.rec_intra_threads; },
+                    [](AppState& s, int v) { s.cfg.rec_intra_threads = v; },
                     [](const std::string& v) { return std::stoi(v); },
                     [](int v) { return ocr_qf::clampIntraThreads(v); },
                     style, inW, ctx, "0",

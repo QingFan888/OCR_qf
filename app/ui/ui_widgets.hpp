@@ -13,6 +13,7 @@
 // ui_state.hpp 自身不使用 SDK 类型，其内部的 <windows.h> 放在其后无影响。
 #include "eui_neo.h"
 #include "app/ui/ui_state.hpp"
+#include "app/ui/settings_input.hpp"
 
 #include <functional>
 #include <string>
@@ -83,18 +84,32 @@ void addInput(eui::Ui& ui, const char* id, const char* label, std::string& field
 
 // 数值输入框（int/float 语义）+ 钳制 + ⓘ 提示（2026-12-08，P1-C1 抽取）。
 // 设置页原有三段逐字重复的「手动构造输入框 + try/catch 解析 + clampXxx 钳制 +
-// saveConfig」样板（det_tile_size / rec_refine_threshold / rec_intra_threads，
-// 约 120 行），本函数把该样板收口为单一实现：
-//   · 显示值 = displayFn(当前字段)，初始值写入输入框；
-//   · onChange：parseFn 解析文本，失败（抛异常）不改动配置；
-//     成功后经 clampFn 钳制（钳制规则与 loadConfig/saveConfig 的
-//     validateConfig 共用同一批 clamp 函数，改范围只改一处），写回字段并落盘；
+// saveConfig」样板（det_tile_size / rec_refine_threshold / rec_intra_threads），
+// 本函数把该样板收口为单一实现：
+//   · 显示值 = getter()，初始值写入输入框；
+//   · onChange：parseFn 解析文本，失败不改动配置；成功后经 clampFn 钳制
+//     （钳制规则与 loadConfig/saveConfig 的 validateConfig 共用同一批 clamp
+//     函数，改范围只改一处），再经 setter 写回并落盘；
 //   · 元素 ID：输入框 = id，标签 = id + ".label"，包装列 = id + ".wrap"
 //     （与 addInput 的 ID 约定一致，retained-mode 跨帧识别不受影响）。
-// 注意：parseFn 与 clampFn 均按值捕获（无引用），回调内不访问局部变量。
+//
+// ⚠ 为什么用 getter/setter 而不是 T& field（2026-12-08 闪退修复）：
+//   EUI-NEO 是 retained-mode，onChange 存进 Element 后**跨帧存活**，用户真正
+//   敲键盘时早已离开注册回调的那一帧。若按引用捕获 compose() 栈上的对象，
+//   回调触发时引用已悬垂 —— 读写释放的栈内存，表现为输入数字/删除数字即闪退。
+//   因此字段访问一律经 ctx.st（AppState*，活在 Ui::StateStore 里，跨帧稳定）
+//   间接寻址：getter/setter 内部自己取 st，回调只按值捕获指针。
+//   注：addInput 收的是 std::string& 且调用方传的都是 AppState 成员（st 的
+//   字段），引用本身跨帧有效，故不受此问题影响。
+//
+// 解析/钳制的纯逻辑在 app/ui/settings_input.hpp::applyClampedInput
+//（独立头，不依赖 EUI-NEO，由 app/settings_input_test.cpp 回归覆盖）。
+
 template <typename T>
 void addClampedInput(eui::Ui& ui, const std::string& id, const char* label,
-                     T& field, std::function<T(const std::string&)> parseFn,
+                     T (*getter)(const AppState&),
+                     void (*setter)(AppState&, T),
+                     std::function<T(const std::string&)> parseFn,
                      std::function<T(T)> clampFn,
                      const Style& style, float inW, const SetCtx& ctx,
                      const char* placeholder, const char* tip);
@@ -107,11 +122,16 @@ void addCheckboxWithTip(eui::Ui& ui, const char* id, const char* label, bool che
 
 template <typename T>
 void addClampedInput(eui::Ui& ui, const std::string& id, const char* label,
-                     T& field, std::function<T(const std::string&)> parseFn,
+                     T (*getter)(const AppState&),
+                     void (*setter)(AppState&, T),
+                     std::function<T(const std::string&)> parseFn,
                      std::function<T(T)> clampFn,
                      const Style& style, float inW, const SetCtx& ctx,
                      const char* placeholder, const char* tip) {
     const auto& th = style.th;
+    // AppState* 按值捕获：它指向 Ui::StateStore 中的对象，跨帧稳定。
+    // ctx 本身是调用栈上的临时对象，绝不能按引用捕获（见上方 ⚠ 说明）。
+    AppState* st = ctx.st;
     // 包装列：标签 + 输入框 + ⓘ 浮层（与 addInput 带 tip 的写法一致）。
     // 元素 ID 约定：列 = id + ".wrap"，标签 = id + ".label"，输入框 = id。
     ui.column(id + ".wrap").width(inW).gap(8.0f)
@@ -123,30 +143,28 @@ void addClampedInput(eui::Ui& ui, const std::string& id, const char* label,
            .horizontalAlign(core::HorizontalAlign::Left).build();
         auto in = components::input(ui, id);
         {
-            // 显示值：用 displayFn 生成初始文本（int 用 %d、float 用 %.2f 等，
-            // 由调用方传入，保证显示格式与字段语义一致）。
+            // 显示值：本帧内读一次字段生成初始文本（int 用 %d、float 用 %.2f
+            // 等，由 T 决定）。渲染期 st 有效，可安全直接访问。
             const std::string disp = [&]() -> std::string {
                 char buf[32];
+                const T cur = getter(*st);
                 if constexpr (std::is_same_v<T, int>) {
-                    std::snprintf(buf, sizeof(buf), "%d", field);
+                    std::snprintf(buf, sizeof(buf), "%d", cur);
                 } else {
-                    std::snprintf(buf, sizeof(buf), "%.2f", field);
+                    std::snprintf(buf, sizeof(buf), "%.2f", cur);
                 }
                 return buf;
             }();
             in.size(inW, 34.0f).fontSize(scaledFont(style.fs, 13.0f))
               .value(disp).placeholder(placeholder).theme(th);
         }
-        // onChange：解析失败（抛异常）不改动配置；成功则钳制 + 写回 + 落盘。
-        // parseFn/clampFn 按值捕获（无引用），回调内不访问局部变量。
-        in.onChange([&field, parseFn, clampFn, &ctx](const std::string& v) {
-            try {
-                field = clampFn(parseFn(v));
-            } catch (...) {
-                // 非法输入：不改动配置
-            }
+        // onChange：解析失败不改动配置；成功则钳制 + 写回 + 落盘。
+        // 只按值捕获 st 与三个可调用对象，不捕获任何栈上对象的引用。
+        // 解析/钳制细节委派 applyClampedInput（纯函数，可单测）。
+        in.onChange([st, setter, parseFn, clampFn](const std::string& v) {
             std::lock_guard<std::mutex> lock(g_stateMtx);
-            ocr_qf::saveConfig(exeDir() + "config.ini", ctx.st->cfg);
+            if (applyClampedInput<T>(*st, v, setter, parseFn, clampFn))
+                ocr_qf::saveConfig(exeDir() + "config.ini", st->cfg);
         });
         in.build();
         if (tip && tip[0]) addInfo(ui, id.c_str(), tip, 16.0f, 16.0f, style, inW, ctx.tipZ);

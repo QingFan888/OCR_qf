@@ -407,6 +407,18 @@ target_include_directories(validate_config_test PRIVATE ${CMAKE_CURRENT_SOURCE_D
 target_compile_options(validate_config_test PRIVATE /utf-8)
 target_compile_definitions(validate_config_test PRIVATE NOMINMAX)
 
+# 设置页数值输入核心逻辑测试（2026-12-08 闪退修复回归）：
+# 验证 applyClampedInput 的「解析失败不改配置」契约（空串 / 非数字 / 溢出）、
+# 钳制写回、0 的关闭/自动语义保留、与 saveConfig 的 round-trip。
+# 逻辑从头文件单独抽出正是为了能脱离 EUI-NEO 测试 —— GUI 目标不参与 ctest。
+add_executable(settings_input_test
+    app/settings_input_test.cpp
+    config/app_config.cpp
+)
+target_include_directories(settings_input_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(settings_input_test PRIVATE /utf-8)
+target_compile_definitions(settings_input_test PRIVATE NOMINMAX)
+
 # 低对比度测试图生成（步骤 F 验证辅助）：生成灰字浅底 + 噪声的低对比度文字图，
 # 用于对比 rec.enhance（灰度化 + CLAHE）开/关时低置信块二次识别的收益。
 # 依赖 OpenCV（与 onnx 引擎同一 opencv_world455）。
@@ -464,6 +476,7 @@ add_test(NAME block_dedup     COMMAND block_dedup_test)
 add_test(NAME ctc_decode      COMMAND ctc_decode_test)
 add_test(NAME refine_crop     COMMAND refine_crop_test)
 add_test(NAME validate_config COMMAND validate_config_test)
+add_test(NAME settings_input COMMAND settings_input_test)
 
 # ── 依赖 OpenCV / 引擎链接的测试（构建目录内可直接运行）──
 add_test(NAME session_json    COMMAND session_json_test)
@@ -476,7 +489,7 @@ add_test(NAME enhance_crop    COMMAND enhance_crop_test)
 set(OCRQF_TEST_TARGETS
     reading_order_test text_fix_test cli_utils_test http_util_test
     json_extract_test tile_dedup_test refine_select_test block_dedup_test
-    ctc_decode_test refine_crop_test validate_config_test
+    ctc_decode_test refine_crop_test validate_config_test settings_input_test
     session_json_test enhance_crop_test
 )
 add_custom_target(tests DEPENDS ${OCRQF_TEST_TARGETS})
