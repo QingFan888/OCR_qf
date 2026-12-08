@@ -81,20 +81,21 @@ UiTheme themeBlue() {
     return t;
 }
 
-// ── 主题 2：绿色——「浅苔绿」：低饱和绿灰底 + 纯白表面 + 深绿强调 ──
-// 背景 #F5F7F5 带极轻绿相（饱和度约 4%），纯白表面自然浮出；
-// accent (26,110,50) 白底 6.3:1。暖色仅留给 warn 点缀（暗琥珀）。
+// ── 主题 2：绿色——「浅苔绿」：绿灰底 + 暖白表面 + 深绿强调 ──
+// 背景 #E9EEE9 带轻绿相；表面用暖白 (252,253,251) 而非纯白——纯白与浅灰底
+// 对比仅 1.08:1 卡片边界不可见（留白空旷感的根源），暖白底 + 加深边框
+// (203,214,203) 使卡片轮廓清晰；accent (26,110,50) 暖白底 6.2:1。
 UiTheme themeGreen() {
     UiTheme t;
-    t.palette.background = rgb(245, 247, 245);     // 浅绿灰背景
-    t.palette.surface = rgb(255, 255, 255);        // 纯白表面
-    t.palette.surfaceHover = rgb(236, 241, 236);   // 悬停加深
-    t.palette.surfaceActive = rgb(226, 233, 226);  // 激活更深
-    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（白底 15.1:1）
-    t.palette.border = rgb(222, 229, 222);         // 浅绿灰边框
+    t.palette.background = rgb(222, 229, 222);     // 浅绿灰背景（表面 1.26:1 浮出）
+    t.palette.surface = rgb(252, 253, 251);        // 暖白表面（卡片浮出）
+    t.palette.surfaceHover = rgb(240, 244, 240);   // 悬停加深
+    t.palette.surfaceActive = rgb(229, 236, 229);  // 激活更深
+    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（暖白底 14.9:1）
+    t.palette.border = rgb(203, 214, 203);         // 加深绿灰边框（卡片可见）
     t.palette.primary = rgb(38, 138, 64);          // 填充/按钮绿
     t.palette.dark = false;
-    t.accent = rgb(26, 110, 50);                   // 文字强调深绿（AA 6.3:1）
+    t.accent = rgb(26, 110, 50);                   // 文字强调深绿（AA 6.2:1）
     t.warn = warnLightTheme();
     // toast：深绿底 + 白字（与浅色主界面形成反差，突出提示）
     setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 18, 74, 36);
@@ -104,19 +105,20 @@ UiTheme themeGreen() {
     return t;
 }
 
-// ── 主题 3：紫色——「浅雾紫」：低饱和紫灰底 + 纯白表面 + 深紫强调 ──
-// 背景 #F6F5FA 带轻紫相，accent (100,64,178) 白底 7.2:1（六套中最高）。
+// ── 主题 3：紫色——「浅雾紫」：紫灰底 + 暖白表面 + 深紫强调 ──
+// 背景 #ECEAF4 带轻紫相；表面暖白 (252,252,253)，边框加深 (208,202,224)；
+// accent (100,64,178) 暖白底 7.1:1（六套中最高）。
 UiTheme themePurple() {
     UiTheme t;
-    t.palette.background = rgb(246, 245, 250);     // 浅紫灰背景
-    t.palette.surface = rgb(255, 255, 255);        // 纯白表面
-    t.palette.surfaceHover = rgb(238, 236, 246);   // 悬停加深
-    t.palette.surfaceActive = rgb(227, 224, 240);  // 激活更深
-    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（白底 15.1:1）
-    t.palette.border = rgb(226, 222, 238);         // 浅紫灰边框
+    t.palette.background = rgb(224, 221, 237);     // 浅紫灰背景（表面 1.30:1 浮出）
+    t.palette.surface = rgb(252, 252, 253);        // 暖白表面
+    t.palette.surfaceHover = rgb(241, 239, 247);   // 悬停加深
+    t.palette.surfaceActive = rgb(230, 227, 241);  // 激活更深
+    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（暖白底 14.9:1）
+    t.palette.border = rgb(208, 202, 224);         // 加深紫灰边框
     t.palette.primary = rgb(118, 84, 196);         // 填充/按钮紫
     t.palette.dark = false;
-    t.accent = rgb(100, 64, 178);                  // 文字强调深紫（AA 7.2:1）
+    t.accent = rgb(100, 64, 178);                  // 文字强调深紫（AA 7.1:1）
     t.warn = warnLightTheme();
     // toast：深紫底 + 白字
     setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 52, 34, 96);
@@ -126,20 +128,20 @@ UiTheme themePurple() {
     return t;
 }
 
-// ── 主题 4：橙色——「暖砂橙」：暖灰底 + 纯白表面 + 焦橙强调 ──
-// 背景 #FAF6F1 暖灰（色温 25° 偏暖），accent 用焦橙 (166,74,6) 保证白底可读
-// （旧版 (191,87,0) 仅 4.6:1 且填充橙对比白字 2.9:1，均不达标）。
+// ── 主题 4：橙色——「暖砂橙」：暖砂底 + 暖白表面 + 焦橙强调 ──
+// 背景 #F3EBE0 暖砂（色温偏暖）；表面暖白 (253,252,250)，边框加深 (224,208,188)；
+// accent 用焦橙 (166,74,6) 保证暖白底可读（旧版 (191,87,0) 仅 4.6:1）。
 UiTheme themeOrange() {
     UiTheme t;
-    t.palette.background = rgb(250, 246, 241);     // 暖砂色背景
-    t.palette.surface = rgb(255, 255, 255);        // 纯白表面
-    t.palette.surfaceHover = rgb(246, 238, 228);   // 悬停加深
-    t.palette.surfaceActive = rgb(238, 226, 210);  // 激活更深
-    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（白底 15.1:1）
-    t.palette.border = rgb(234, 222, 206);         // 暖沙边框
+    t.palette.background = rgb(234, 223, 208);     // 暖砂色背景（表面 1.28:1 浮出）
+    t.palette.surface = rgb(253, 252, 250);        // 暖白表面
+    t.palette.surfaceHover = rgb(247, 240, 230);   // 悬停加深
+    t.palette.surfaceActive = rgb(240, 230, 214);  // 激活更深
+    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（暖白底 14.9:1）
+    t.palette.border = rgb(224, 208, 188);         // 加深暖沙边框
     t.palette.primary = rgb(216, 106, 24);         // 填充/按钮焦橙
     t.palette.dark = false;
-    t.accent = rgb(166, 74, 6);                    // 文字强调焦橙（AA 5.8:1）
+    t.accent = rgb(166, 74, 6);                    // 文字强调焦橙（AA 5.7:1）
     t.warn = warnLightTheme();
     // toast：深焦橙底 + 白字
     setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 110, 50, 6);
@@ -149,19 +151,20 @@ UiTheme themeOrange() {
     return t;
 }
 
-// ── 主题 5：红色——「浅绯红」：绯红灰底 + 纯白表面 + 深红强调 ──
-// 背景 #FAF5F4 带轻绯色相，accent (176,44,44) 白底 6.5:1。
+// ── 主题 5：红色——「浅绯红」：绯灰底 + 暖白表面 + 深红强调 ──
+// 背景 #F4E9E7 带轻绯色相；表面暖白 (253,251,251)，边框加深 (228,204,202)；
+// accent (176,44,44) 暖白底 6.4:1。
 UiTheme themeRed() {
     UiTheme t;
-    t.palette.background = rgb(250, 245, 244);     // 浅绯灰背景
-    t.palette.surface = rgb(255, 255, 255);        // 纯白表面
-    t.palette.surfaceHover = rgb(246, 236, 235);   // 悬停加深
-    t.palette.surfaceActive = rgb(238, 222, 221);  // 激活更深
-    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（白底 15.1:1）
-    t.palette.border = rgb(236, 218, 216);         // 浅绯边框
+    t.palette.background = rgb(234, 221, 219);     // 浅绯灰背景（表面 1.28:1 浮出）
+    t.palette.surface = rgb(253, 251, 251);        // 暖白表面
+    t.palette.surfaceHover = rgb(247, 238, 237);   // 悬停加深
+    t.palette.surfaceActive = rgb(240, 226, 225);  // 激活更深
+    t.palette.text = rgb(35, 38, 46);              // 深灰蓝文字（暖白底 14.9:1）
+    t.palette.border = rgb(228, 204, 202);         // 加深绯边框
     t.palette.primary = rgb(208, 64, 60);          // 填充/按钮红
     t.palette.dark = false;
-    t.accent = rgb(176, 44, 44);                   // 文字强调深红（AA 6.5:1）
+    t.accent = rgb(176, 44, 44);                   // 文字强调深红（AA 6.4:1）
     t.warn = warnLightTheme();
     // toast：深红底 + 白字
     setRgb(t.toast.bgR, t.toast.bgG, t.toast.bgB, 104, 30, 28);

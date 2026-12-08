@@ -61,6 +61,19 @@ target_compile_options(OCR_qf PRIVATE /MD)
 # 链接 EUI-NEO（宏内部注入 app_main.cpp、eui::neo、资源拷贝、MSVC 子系统）
 eui_neo_configure_app(OCR_qf)
 
+# ── 应用自有字体：微软雅黑（全局默认文本字体）──
+# SDK 的 eui_neo_copy_assets 只拷贝 SDK 自带 assets；本应用默认字体已切换为
+# 微软雅黑（原「优设标题黑」艺术字体观感突兀，弃用），需把系统字体随构建
+# 一并拷到 exe 旁 assets/，保证打包/换机后可用。字体来源 C:/Windows/Fonts/msyh.ttc。
+add_custom_command(TARGET OCR_qf POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory
+        "$<TARGET_FILE_DIR:OCR_qf>/assets"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/msyh.ttc"
+        "$<TARGET_FILE_DIR:OCR_qf>/assets/msyh.ttc"
+    VERBATIM
+)
+
 # WinHTTP（翻译后端）、shell32（CommandLineToArgvW）、GDI+（截图剪贴板）、OpenCV world（OnnxEngine）
 target_link_libraries(OCR_qf PRIVATE winhttp shell32 ${OCRQF_OPENCV_LIB})
 

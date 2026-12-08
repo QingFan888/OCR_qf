@@ -94,3 +94,36 @@ for name, bg, surf, hov, act, txt, prim, acc, warn in FINAL:
     print(f"{name:<8}{contrast(txt,surf):>9.2f}{contrast(acc,surf):>11.2f}"
           f"{contrast(prim,WHITE):>11.2f}{contrast(warn,banner):>10.2f}"
           f"{(lum(hov)-lum(surf))*100:>11.2f}")
+
+print("\n=== 浅色主题：表面/背景 对比度（留白可读性）===")
+light = [
+    ("Green ", (255,255,255), (245,247,245)),
+    ("Purple", (255,255,255), (246,245,250)),
+    ("Orange", (255,255,255), (250,246,241)),
+    ("Red   ", (255,255,255), (250,245,244)),
+]
+for name, surf, bg in light:
+    print(f"  {name}: surface/border={contrast(surf,(222,229,222)):.2f}  surface/bg={contrast(surf,bg):.2f}")
+
+print("\n=== 新浅色主题：表面/背景/边框 对比度 ===")
+new_light = [
+    ("Green ", (252,253,251), (233,238,233), (203,214,203), (26,110,50)),
+    ("Purple", (252,252,253), (236,234,244), (208,202,224), (100,64,178)),
+    ("Orange", (253,252,250), (243,235,224), (224,208,188), (166,74,6)),
+    ("Red   ", (253,251,251), (244,233,231), (228,204,202), (176,44,44)),
+]
+for name, surf, bg, bord, acc in new_light:
+    print(f"  {name}: 文字/表面={contrast((35,38,46),surf):.2f}  "
+          f"accent/表面={contrast(acc,surf):.2f}  "
+          f"表面/背景={contrast(surf,bg):.2f}  表面/边框={contrast(surf,bord):.2f}")
+
+print("\n=== 背景再加深：目标 表面/背景 >= 1.22 ===")
+cand = [
+    ("Green ", (252,253,251), [(226,232,226),(222,229,222),(218,226,218)]),
+    ("Purple", (252,252,253), [(229,226,240),(224,221,237),(220,216,234)]),
+    ("Orange", (253,252,250), [(238,228,214),(234,223,208),(230,218,202)]),
+    ("Red   ", (253,251,251), [(238,226,224),(234,221,219),(230,216,214)]),
+]
+for name, surf, bgs in cand:
+    for bg in bgs:
+        print(f"  {name} bg={bg}: 表面/背景={contrast(surf,bg):.2f}")

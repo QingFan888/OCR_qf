@@ -20,17 +20,22 @@ void addCard(eui::Ui& ui, const std::string& id, const char* title,
              const Style& style, float width, std::function<void()> body) {
     const auto& th = style.th;
     auto c = components::card(ui, id);
-    c.width(width).padding(th.metrics.spacing.large).theme(th);
+    // 内边距用 content(12) 而非 large(20)：页面内容区较窄（限宽 760 扣除侧栏与
+    // 页面边距后约 500px），20px 内边距会挤占内容横向空间、文字贴边（用户反馈
+    // 「白色框内直接就是字体」）。12px 在呼吸感与空间利用之间取平衡。
+    c.width(width).padding(th.metrics.spacing.content).theme(th);
     c.content([&] {
         // 卡片内容容器是 Stack（子节点叠放）：标题与主体必须放进
         // 同一个 Column 才会纵向排列，否则两者会重叠在同一行。
         auto col = ui.column(id + ".col")
             .width(core::SizeValue::fill()).gap(10.0f);
         col.content([&] {
+            // 标题用中性文字色（700 加粗已足够突出）：参照 Umi-OCR「标签中性、
+            // 颜色只给交互态」原则，强调色不再铺满所有标题，避免视觉焦点混乱。
             ui.text(id + ".title")
                 .text(title).fontSize(scaledFont(style.fs, 14.0f)).fontWeight(700)
                 .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
-                .color(style.thAccent)
+                .color(style.th.text)
                 .horizontalAlign(core::HorizontalAlign::Left).build();
             auto bodyCol = ui.column(id + ".body")
                 .width(core::SizeValue::fill()).gap(8.0f)

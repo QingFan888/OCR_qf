@@ -207,7 +207,9 @@ const DslAppConfig& dslAppConfig() {
     // 缩到 560 让内容区填满窗口，整体重心上移并居中偏上。
     cfg.windowSize(900, 560);
     cfg.centerWindow();
-    cfg.fonts("assets/YouSheBiaoTiHei-2.ttf", "assets/Font Awesome 7 Free-Solid-900.otf");
+    // 字体：默认文本字体用微软雅黑（SDK assets 可放 ttc 集合字体），图标用
+    // Font Awesome；原「优设标题黑」艺术字体观感突兀，弃用（保留在 assets 供回退）。
+    cfg.fonts("assets/msyh.ttc", "assets/Font Awesome 7 Free-Solid-900.otf");
     // ── 系统托盘（关闭时最小化到托盘）──
     // SDK 在此处（窗口/托盘初始化前）读取 trayEnabled()，决定是否创建托盘并
     // 启用「点窗口 X → 缩进托盘」拦截 + 托盘右键「退出」才真正退出。
@@ -263,12 +265,19 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
     // 页面渲染上下文：主题 token + 强调色 + 警示色 + 基准字号 + 真实 AppState（写回用）
     widgets::Style style{th, thAccent, thWarn, fs};
 
-    // ── 布局常量：左侧导航栏 + 右侧卡片化内容区 ──
-    const float SB_W = 188.0f;        // 侧边栏宽度
-    const float SB_PAD = 14.0f;       // 侧边栏内边距
-    const float MAIN_PAD = 18.0f;     // 主区外边距
+    // ── 布局常量：左侧导航栏 + 右侧卡片化内容区（窄屏自适应）──
+    // 窄屏（窗口宽 < 860px，如移动端/小窗）：侧边栏收窄、主区限宽居中，
+    // 避免内容被拉得过宽或侧边栏挤占过多空间；宽屏保持原布局。
+    const bool narrow = screen.width < 860.0f;
+    const float SB_W = narrow ? 64.0f : 168.0f;   // 侧边栏宽度（窄屏收窄为图标栏）
+    const float SB_PAD = narrow ? 8.0f : 12.0f;   // 侧边栏内边距
+    const float MAIN_PAD = narrow ? 10.0f : 16.0f; // 主区外边距（窄屏再收紧）
     const float mainW = std::max(320.0f, screen.width - SB_W);
-    const float scrollW = mainW - 2.0f * MAIN_PAD;
+    // 主区内容限宽：超宽屏时卡片不至于拉得过长，保持阅读舒适。
+    // 900 默认窗口下 mainW≈732，scrollW≈700，卡片内容区≈676，
+    // 相比旧值（SB_W=188/MAIN_PAD=18/限宽 760）横向多出约 80px 呼吸空间。
+    const float contentMaxW = 820.0f;
+    const float scrollW = std::min(mainW - 2.0f * MAIN_PAD, contentMaxW);
     const float scrollH = std::max(240.0f, screen.height - 2.0f * MAIN_PAD - 58.0f);
 
     auto root = ui.stack("root")
@@ -288,9 +297,11 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
             ui.stack("sidebar")
                .width(SB_W).height(core::SizeValue::fill())
                .content([&] {
+                // 侧边栏去掉边框：surface 与 background 已有明度差，
+                // 边框在浅色主题下形成生硬分界线（用户反馈「左右拥挤」的来源之一）。
                 ui.rect("sidebar.bg")
                    .size(core::SizeValue::fill(), core::SizeValue::fill())
-                   .color(th.surface).border(1.0f, th.border).build();
+                   .color(th.surface).build();
 
                 ui.column("sidebar.col")
                    .width(core::SizeValue::fill()).height(core::SizeValue::fill())
@@ -301,13 +312,18 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                        .content([&] {
                         ui.text("sidebar.brand.icon")
                            .icon(0xF002).fontSize(widgets::scaledFont(fs, 18.0f)).color(thAccent).build();
-                        ui.text("sidebar.brand.title")
-                           .text("OCR QF").fontSize(widgets::scaledFont(fs, 17.0f)).fontWeight(700)
-                           .color(th.text).build();
+                        // 窄屏（图标栏）隐藏品牌标题与副标题，只留图标
+                        if (!narrow) {
+                            ui.text("sidebar.brand.title")
+                               .text("OCR QF").fontSize(widgets::scaledFont(fs, 17.0f)).fontWeight(700)
+                               .color(th.text).build();
+                        }
                     });
-                    ui.text("sidebar.sub")
-                       .text("识别 · 翻译工作台").fontSize(widgets::scaledFont(fs, 11.0f))
-                       .color(components::theme::withOpacity(th.text, 0.55f)).build();
+                    if (!narrow) {
+                        ui.text("sidebar.sub")
+                           .text("识别 · 翻译工作台").fontSize(widgets::scaledFont(fs, 11.0f))
+                           .color(components::theme::withOpacity(th.text, 0.55f)).build();
+                    }
 
                     // ── 导航项：识别 / 设置 / 外部入口 ──
                     auto navRec = components::button(ui, "nav_rec");
@@ -339,25 +355,48 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                         app::requestUpdate();
                     });
                     navExt.build();
+
+                    // ── 底部版本水印：fill 占满剩余空间把水印推到底部，
+                    //    填充侧边栏下方留白，避免导航栏下半截空旷 ──
+                    ui.stack("sidebar.foot")
+                       .width(core::SizeValue::fill())
+                       .height(core::SizeValue::fill())
+                       .content([&] {
+                        ui.text("sidebar.foot.ver")
+                           .text("v1.0.3")
+                           .fontSize(widgets::scaledFont(fs, 10.0f))
+                           .color(components::theme::withOpacity(th.text, 0.38f))
+                           .horizontalAlign(core::HorizontalAlign::Center)
+                           .verticalAlign(core::VerticalAlign::Bottom)
+                           .width(core::SizeValue::fill())
+                           .height(core::SizeValue::fill())
+                           .build();
+                    });
                 });
             });
 
             // ══════ 右侧内容区 ══════
+            // alignItems(CENTER)：scrollW 限宽 760 后，超宽屏下标题/滚动区/
+            // 状态行整体居中，避免内容贴左、右侧大片留白。
             ui.column("main")
                .width(core::SizeValue::fill()).height(core::SizeValue::fill())
-               .padding(MAIN_PAD).gap(12.0f)
+               .padding(MAIN_PAD).gap(10.0f).alignItems(core::Align::CENTER)
                .content([&] {
                 const char* pageTitle = rs.currentTab == 0 ? "识别工作台"
                                       : rs.currentTab == 1 ? "设置" : "外部入口";
+                // 主标题降调（18px/600）：原 20px/700 加粗配合艺术字体观感过重，
+                // 收敛后与卡片标题形成一致的层级节奏。
                 ui.text("main.title")
-                   .text(pageTitle).fontSize(widgets::scaledFont(fs, 20.0f)).fontWeight(700)
+                   .text(pageTitle).fontSize(widgets::scaledFont(fs, 18.0f)).fontWeight(600)
                    .color(th.text).build();
 
                 auto scroll = components::scrollView(ui, "main_scroll");
                 scroll.size(scrollW, scrollH).gap(14.0f).theme(th)
                     .content([&](eui::Ui& ui2, float contentW, float) {
-                    // 卡片内可用宽度（扣除卡片 inset）
-                    const float inW = contentW - 2.0f * th.metrics.spacing.large;
+                    // 卡片内可用宽度：必须与 addCard 的 padding 一致（spacing.content=12），
+                    // 否则卡片内容会超出卡片边界（旧值用 spacing.large=20，导致内容比卡片
+                    // 宽 16px、贴边溢出——用户反馈「距离一点没有间隔」的根因）。
+                    const float inW = contentW - 2.0f * th.metrics.spacing.content;
 
                     // ── 页面分派：识别 / 设置 / 外部入口 ──
                     if (rs.currentTab == 0) {

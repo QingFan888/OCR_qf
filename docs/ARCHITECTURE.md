@@ -106,12 +106,22 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 ### 3.4 语义化主题系统（`app/ui/ui_theme.*`）
 
 - **目标**：把散落在 compose / 各页面的硬编码颜色统一为语义化主题配置，提供 6 套主流配色（`Blue` 蓝 / `Green` 绿 / `Purple` 紫 / `Orange` 橙 / `Red` 红 / `Dark` 深色），设置页「界面」卡切换即时生效（写 `cfg.ui_theme` + `saveConfig` + `requestUpdate`），只改颜色、不改布局与交互。
-- **数据结构**：`UiTheme{ UiPalette palette; ThemeColor accent; ThemeColor warn; ToastColors toast; }`。`UiPalette` 承载 7 个语义色（background/primary/surface/surfaceHover/surfaceActive/text/border）+ `dark` 明暗标记；`accent` 为文字强调色（卡片标题/品牌图标/指标数值）、`warn` 为警示色、`toast` 为「复制成功」提示弹窗的 Win32 DIB 字节色（背景/边框/两行文字）。
+- **数据结构**：`UiTheme{ UiPalette palette; ThemeColor accent; ThemeColor warn; ToastColors toast; }`。`UiPalette` 承载 7 个语义色（background/primary/surface/surfaceHover/surfaceActive/text/border）+ `dark` 明暗标记；`accent` 为文字强调色（品牌图标、分段选中/主按钮等交互态，**不再用于卡片标题与指标数值**——见 §3.5 视觉层级收敛）、`warn` 为警示色、`toast` 为「复制成功」提示弹窗的 Win32 DIB 字节色（背景/边框/两行文字）。
 - **配色设计依据**（`tools/palette_check.py` 用 WCAG 相对亮度法逐对校验）：① 主辅点三级（60-30-10）——主色为大面积低饱和中性底（背景/表面，带 2-3% 主题色相偏移），辅色为 primary 填充与 accent 文字强调（同一色相家族派生），点缀为 warn（只出现在低可信度横幅）；② 明度阶梯——暗色主题「背景最暗 → 表面亮约 8-10% 亮度 → hover/active 逐档提亮」，浅色主题「表面纯白、背景浅灰、hover/active 逐级加深」；③ 饱和度控制——底低饱和、彩色中等饱和，accent 暗色提亮/浅色压暗，所有文字组合 ≥ 4.5:1；④ warn 按明暗分别取值：暗色亮琥珀 (255,203,64)（横幅底 7.3:1）、浅色暗琥珀 (146,84,4)（横幅底 4.8:1），修正旧版统一琥珀黄在浅色横幅底仅 1.5:1 的问题。
 - **与 SDK 解耦（关键设计）**：`ui_theme.hpp` **不** `#include "eui_neo.h"`，只用应用自有的 `ThemeColor`/`UiPalette`（0..1 浮点 RGBA，与 SDK `core::Color` 同布局但不同类型）。原因：Windows SDK `rpcndr.h` 有 `#define small char`，若某翻译单元先包含 `<windows.h>`（经 `ui_state.hpp` 等）再包含 SDK `theme.h`，其 `float small = 6.0f;` 会被宏替换成 `float char`（C2632）。主题色是纯数据，用自有类型承载即可彻底解除与 SDK 头包含顺序的耦合。
 - **包含顺序约定**：凡需要 SDK 类型/常量的翻译单元（`ui_theme.cpp`、各页面 `.cpp`、`main.cpp`、`ui_widgets.hpp`）必须**先** `#include "eui_neo.h"` **再**包含任何 `<windows.h>`；`ui_widgets.hpp` 因 `Style::th` 需要 `ThemeColorTokens` 而显式包含 SDK 头，并置于 `ui_state.hpp`（内含 `<windows.h>`）之前。
 - **类型转换**：`main.cpp` 的 `tokensFromPalette()` 把 `UiPalette` 逐字段转成 SDK `ThemeColorTokens`（`metrics` 尺寸 token 用 SDK 默认值——主题只改颜色不改布局）；`toSdkColor()` 把 `ThemeColor` 转成 `core::Color`（逐分量构造，因 `core::Color` 无接受 `app::ThemeColor` 的转换运算符）。
 - **toast 适配**：`doWork` 在 worker 线程内 `resolveUiTheme(cfg.ui_theme).toast` 取出配色（纯值计算、无共享状态，跨线程安全），随文本/时长/字号一起捕获进独立线程的 `showToast()`，保证「复制成功」提示框适配所有主题。
+
+### 3.5 视觉层级收敛与布局呼吸空间（2026-12-08）
+
+参照 Umi-OCR 等成熟工具的「标签中性、颜色只给交互态」原则，对识别页做视觉层级收敛与布局呼吸空间优化，**功能逻辑零变化**：
+
+- **全局字体**：默认文本字体由「优设标题黑」艺术字体（`assets/YouSheBiaoTiHei-2.ttf`）切换为**微软雅黑**（`assets/msyh.ttc`，CMake POST_BUILD 从 `assets/fonts/msyh.ttc` 拷贝到 exe 旁）。艺术字体导致全界面中文观感突兀、拥挤；微软雅黑为正常无衬线字体，观感协调。图标字体保持 Font Awesome 不变。
+- **强调色收敛**：卡片标题、引擎徽章、性能指标数值由强调色（accent）改为中性文字色（`th.text`，700/600 加粗已足够醒目）；强调色只保留给分段选中项、主按钮与品牌图标等交互态。避免「标题/徽章/数值全彩色」造成的视觉焦点混乱。
+- **布局呼吸空间**：侧边栏宽度 188→168、内边距 14→12；主区外边距 18→16（窄屏 10）；内容限宽 760→820；卡片内边距由 `spacing.large`(20) 改为 `spacing.content`(12)——900 默认窗口下卡片内容区由约 596px 增至约 676px，消除「白色框内直接就是字体」的贴边感。**关键修复**：`main.cpp` 中 `inW = contentW - 2*spacing.large` 必须与 `addCard` 的 padding 同步改为 `spacing.content`——旧值用 20 而卡片实际 padding 12，导致卡片内容比卡片宽 16px、贴边溢出（用户反馈「距离一点没有间隔」的根因）。
+- **侧边栏去边框**：侧边栏背景 rect 去掉 1px 边框（surface 与 background 已有明度差），消除浅色主题下的生硬分界线。
+- **主标题降调**：页面标题 20px/700 → 18px/600，与卡片标题形成一致的层级节奏。
 
 ---
 

@@ -251,18 +251,24 @@ void renderCollapsibleBlock(eui::Ui& ui, float inW, AppState& live,
 void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
                          const widgets::Style& style, float inW) {
     const auto& th = style.th;
-    const auto thAccent = style.thAccent;
     // ── 低可信度警示色：由主题系统导出（app/ui/ui_theme.*），各主题统一
     //    琥珀黄语义，用于「可信度偏低」的高亮（警示横幅文字），与 accent
     //    强调色区分，提示用户该结果需人工审核。
+    //    （强调色 thAccent 本页不再使用：标题/徽章/数值已收敛为中性文字色，
+    //    彩色只保留给分段选中与主按钮等交互态。）
     const auto& thWarn = style.warn;
 
     // ⓘ 浮层 zIndex 递减计数器（文档序越靠前的行越高，防止后行盖住前行 tooltip）
     int tipZ = 2000;
     widgets::SetCtx ctx{&live, tipZ, false};
 
-    // ── 卡片 1：识别配置 ──
-    widgets::addCard(ui, "card_config", "识别配置", style, inW, [&]() {
+    // ── 卡片 1：识别配置与操作（原「识别配置」+「截图选项」两卡合并）──
+    // 配置（引擎/翻译后端/语言）与操作（截图/粘贴）同属「识别前准备」，
+    // 合并为单卡减少卡片数量与垂直留白；卡内用分组标题分隔两个功能区。
+    widgets::addCard(ui, "card_config", "识别配置与操作", style, inW, [&]() {
+        // ── 分组 1：引擎与翻译 ──
+        widgets::hint(ui, "grp_engine", "引擎与翻译", style);
+
         // 只列出运行时真正已安装的引擎（主 zip 仅自带 onnx）。
         // 收集可用引擎索引：
         std::vector<int> avail;
@@ -278,10 +284,12 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
             const char* name = (avail.size() == 1)
                 ? kEngineNames[avail[0]]
                 : kEngineNames[cur];
+            // 引擎徽章降调：13px/600 中性文字色。原 14px/700 强调色在卡内
+            // 形成第二个彩色焦点，与卡片标题/指标数值叠加造成观感混乱。
             ui.text("engine_badge")
                .text(std::string("当前引擎：") + name)
-               .fontSize(widgets::scaledFont(style.fs, 14.0f)).fontWeight(700)
-               .color(thAccent)
+               .fontSize(widgets::scaledFont(style.fs, 13.0f)).fontWeight(600)
+               .color(th.text)
                .horizontalAlign(core::HorizontalAlign::Left).build();
         } else {
             // 多引擎 → 仅列出已安装引擎的分段控件。
@@ -324,10 +332,9 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
                           style, inW, ctx, "auto 表示自动检测，也可填写 zh-CN / en 等");
         widgets::addInput(ui, "input_target_lang", "目标语言", live.cfg.target_lang,
                           style, inW, ctx, "如 zh-CN，目标语言的 BCP-47 代码");
-    });
 
-    // ── 卡片 2：截图选项 ──
-    widgets::addCard(ui, "card_run", "截图选项", style, inW, [&]() {
+        // ── 分组 2：识别输入（原「截图选项」卡）──
+        widgets::hint(ui, "grp_input", "识别输入", style);
         // 三个按钮各自直接触发对应输入源流程（runFlow）。
         // 输入按钮统一用中性色（surface，theme(th,false)），
         // 与下方蓝色（primary）复制按钮形成视觉对比。
@@ -354,7 +361,7 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
                       style);
     });
 
-    // ── 卡片 3：结果 ──
+    // ── 卡片 2：识别结果 ──
     // 拆分为四个职责单元（警示判定/横幅、按钮行、原文、译文），本 lambda 仅编排。
     // 警示判定（needReview + 分段着色依据）一次算好，横幅与原文渲染共用。
     widgets::addCard(ui, "card_result", "识别结果", style, inW, [&]() {
@@ -381,7 +388,9 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
             style);
     });
 
-    // ── 卡片 4：性能指标（2×2 磁贴）──
+    // ── 卡片 3：性能指标（流式磁贴，宽屏 3 列 / 窄屏自动换行）──
+    // 用 flow() 流式布局替代原三列 row：磁贴按可用宽度自动换行，
+    // 宽屏排 3 列、窄屏（移动端）排 2 列，避免固定三列在窄屏挤瘪。
     widgets::addCard(ui, "card_metrics", "性能指标", style, inW, [&]() {
         const float gap = 10.0f;
         const float third = (inW - 2.0f * gap) / 3.0f;
@@ -408,7 +417,9 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
                        .horizontalAlign(core::HorizontalAlign::Center).build();
                     const core::Color valColor = valueColorOverride
                         ? *valueColorOverride
-                        : (emphasize ? th.text : thAccent);
+                        : (emphasize ? th.text : th.text);
+                    // 指标数值统一中性文字色（700 加粗已足够醒目）：强调色
+                    // 只保留给分段选中/主按钮等交互态（Umi-OCR 原则）。
                     ui.text(id + ".value")
                        .text(value).fontSize(widgets::scaledFont(style.fs, 15.0f)).fontWeight(700)
                        .width(core::SizeValue::fill()).overflow(core::overflow::Ellipsis)
@@ -418,25 +429,16 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
             });
             t.build();
         };
-        ui.row("mgrid").width(inW).gap(gap).alignItems(core::Align::CENTER)
+        ui.flow("mgrid").width(inW).gap(gap).lineGap(gap)
            .content([&] {
-            ui.column("mcol_1").width(third).gap(gap)
-               .alignItems(core::Align::CENTER).content([&] {
-                    tile("m_start", "引擎启动", widgets::fmtMs(rs.engineStartMs), false);
-                    // 可信度磁贴保持正常样式（不再整体变色）：
-                    // 问题定位靠原文中按块着色的警示黄段，磁贴只作数值展示。
-                    tile("m_conf", "可信度", widgets::fmtConfidence(rs), false);
-                });
-            ui.column("mcol_2").width(third).gap(gap)
-               .alignItems(core::Align::CENTER).content([&] {
-                    tile("m_ocr", "OCR 耗时", widgets::fmtMs(rs.ocrMs), false);
-                    tile("m_trans", "翻译耗时", widgets::fmtMs(rs.translateMs), false);
-                });
-            ui.column("mcol_3").width(third).gap(gap)
-               .alignItems(core::Align::CENTER).content([&] {
-                    tile("m_stop", "引擎关闭", widgets::fmtMs(rs.engineStopMs), false);
-                    tile("m_total", "总耗时", widgets::fmtMs(rs.totalMs), true);
-                });
+                tile("m_start", "引擎启动", widgets::fmtMs(rs.engineStartMs), false);
+                // 可信度磁贴保持正常样式（不再整体变色）：
+                // 问题定位靠原文中按块着色的警示黄段，磁贴只作数值展示。
+                tile("m_conf", "可信度", widgets::fmtConfidence(rs), false);
+                tile("m_ocr", "OCR 耗时", widgets::fmtMs(rs.ocrMs), false);
+                tile("m_trans", "翻译耗时", widgets::fmtMs(rs.translateMs), false);
+                tile("m_stop", "引擎关闭", widgets::fmtMs(rs.engineStopMs), false);
+                tile("m_total", "总耗时", widgets::fmtMs(rs.totalMs), true);
         });
     });
 }
