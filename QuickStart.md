@@ -57,6 +57,8 @@ curl -s -X POST http://localhost:8080/ocr \
 
 返回与 CLI 相同结构的 JSON。详见 [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) §6。
 
+> **访问令牌**：默认 `bind=127.0.0.1`（仅本机）时令牌可选；改成 `0.0.0.0` 或局域网 IP 时**必须**配置令牌（≥8 位），否则服务拒绝启动。推荐 `--token-file <path>` 或环境变量 `OCR_QF_HTTP_TOKEN`，客户端经 `X-OCR-QF-Token` 请求头传递——`--token <t>` 会出现在进程命令行里，同机任何能列进程的用户都看得到。详见 [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) §1.1。
+
 ## 第四步：DLL（嵌入宿主）
 
 ```c
@@ -92,8 +94,21 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 [`docs/USAGE
 - `det.tile_size=0`：onnx 大图分块检测（`0` 关闭；`512` 推荐，设置页「大图分块检测」开关）
 - `rec.refine=0` / `rec.refine_threshold=0.75` / `rec.enhance=0`：低置信度二次识别与定向增强（见设置页「引擎路径」卡）
 - `rec.intra_threads=0` / `rec.graph_opt=0`：ORT 推理线程数与图优化等级（物理核多的机器建议显式设 4~8 线程，需重启引擎）
-- `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`：外部入口开关
+- `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`：外部入口开关（由 `OCR_qf.exe --cli` / `--http` 在转发前检查；直接调用 `ocr_qf_cli.exe` / `ocr_qf_http.exe` 会绕过，开关不生效）
+- `external.http.port=8080` / `external.http.bind=127.0.0.1` / `external.http.token=`：HTTP 端口（须 1~65535 纯数字）/ 绑定地址（非回环值必须配令牌）/ 访问令牌
 - `translate.*` / `ai.*`：翻译后端与 AI 服务商参数
+
+## 从源码构建（可选）
+
+需要 MSVC + Ninja + CMake；GUI 目标另需 EUI-NEO v0.6.7 二进制 SDK。完整步骤见 [`README.md`](README.md)「构建步骤」与 [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) §8。
+
+```bash
+cd build
+cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..   # 无 EUI-NEO SDK 时加 -DOCRQF_BUILD_GUI=OFF
+ninja tests && ctest --output-on-failure          # 13 个单元测试
+```
+
+`OCRQF_BUILD_GUI=OFF` 会跳过 GUI 目标（`OCR_qf.exe` 不生成），其余 CLI/HTTP/DLL 与全部单元测试照常构建——CI 用的就是这个组合。
 
 ## 完整文档
 
@@ -102,5 +117,5 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 [`docs/USAGE
 | [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) | **主使用文档**：四形态同等深度 + 架构 + 错误码 + 构建部署 + 性能 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 架构文档：分层 / 模块 / 数据流 / 线程模型 / 关键常量 |
 | [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) | API 参考：HTTP 路由 / DLL C ABI / CLI 参数完整契约 |
-| [`docs/TESTING.md`](docs/TESTING.md) | 测试文档：单元测试清单与运行方式 |
+| [`docs/TESTING.md`](docs/TESTING.md) | 测试文档：单元测试清单、`ctest` 运行方式、CI 覆盖范围与缺口 |
 | [`README.md`](README.md) | 项目总览与文档索引 |

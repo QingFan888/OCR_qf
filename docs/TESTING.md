@@ -1,6 +1,6 @@
 # OCR_qf 测试文档
 
-> 本文档列出 OCR_qf 的全部**单元测试与验证工具**：覆盖范围、构建与运行方式、判定标准。
+> 本文档列出 OCR_qf 的全部**单元测试与验证工具**：覆盖范围、构建与运行方式、判定标准、CI 自动化。
 > 面向：开发者修改代码后做回归验证。
 >
 > 相关文档：[`ARCHITECTURE.md`](ARCHITECTURE.md)（模块与数据流）、[`API_REFERENCE.md`](API_REFERENCE.md)（接口契约）、[`USAGE_GUIDE.md`](USAGE_GUIDE.md)（使用指南）。
@@ -8,6 +8,8 @@
 ---
 
 ## 1. 测试总览
+
+> **CTest 注册情况**：下表前 13 项（标注「无（纯逻辑）」/「无（纯几何）」/「OpenCV」的）已通过 `add_test` 注册进 CTest，可用 `ctest` 一键运行，也是 CI 的覆盖范围；后 3 项（`capture_cancel_test` / `ocr_qf_dll_test` / `ocr_qf_bench`）依赖真实输入或引擎运行时，**不注册 CTest**，需手动运行（原因见 §4）。
 
 | 测试目标 | 源文件 | 依赖 | 用例数 | 覆盖内容 |
 |---|---|---|---|---|
@@ -136,12 +138,28 @@
 ```bash
 cd build
 MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
-ninja reading_order_test text_fix_test tile_dedup_test refine_select_test block_dedup_test validate_config_test ctc_decode_test refine_crop_test enhance_crop_test capture_cancel_test ocr_qf_dll_test
+# 一次编译全部 13 个单元测试（聚合目标，CI 用同一目标）
+ninja tests
+# 截图类与 DLL 宿主测试不在聚合目标内，按需单独构建
+ninja capture_cancel_test ocr_qf_dll_test
 ```
+
+> **`tests` 聚合目标**（`CMakeLists.txt` 的 `add_custom_target(tests DEPENDS ...)`）：一次编译 `OCRQF_TEST_TARGETS` 列出的 13 个测试可执行文件，避免重复罗列 `-t` 参数。与 `ctest` 的分工——**目标只负责编译，ctest 负责运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。
+>
+> **无 EUI-NEO SDK 的环境**：configure 时加 `-DOCRQF_BUILD_GUI=OFF` 跳过 GUI 目标与 SDK 查找，13 个测试照常构建运行（CI 就是这么跑的）。
 
 > **CMake 4.4 + Git Bash 注意**：`vs_link_exe --rc=rc` 在 Git Bash 下找不到 `rc.exe`（cmd 子进程 PATH 问题），`build/CMakeFiles/rules.ninja` 中的 rc 路径已改为完整路径；若重新 configure 需再改一次。详见工作日志。
 
 ### 3.2 运行
+
+**一键全跑（CTest，13 个已注册测试）**：
+
+```bash
+cd build
+ctest --output-on-failure          # 期望：13/13 通过，耗时 < 1s
+```
+
+**逐个运行**：
 
 ```bash
 cd build
@@ -150,6 +168,10 @@ cd build
 ./tile_dedup_test.exe      # 期望：全部 PASS，退出码 0
 ./refine_select_test.exe   # 期望：ALL PASS，退出码 0
 ./block_dedup_test.exe     # 期望：ALL PASS，退出码 0
+./cli_utils_test.exe       # 期望：ALL PASS，退出码 0
+./http_util_test.exe       # 期望：ALL PASS，退出码 0
+./json_extract_test.exe    # 期望：ALL PASS，退出码 0
+./session_json_test.exe    # 期望：ALL PASS，退出码 0
 ./validate_config_test.exe # 期望：ALL PASS，退出码 0
 ./ctc_decode_test.exe      # 期望：ALL PASS，退出码 0
 ./refine_crop_test.exe     # 期望：ALL PASS，退出码 0
@@ -160,7 +182,26 @@ cd build
 
 **判定标准**：所有测试以退出码为准——全部断言通过返回 `0`，任一失败返回 `1`（`capture_cancel_test` 同）。可在 CI / 脚本中用 `if ($LASTEXITCODE -ne 0)` 或 shell `&&` 串联。
 
-### 3.3 回归建议
+### 3.3 CI（GitHub Actions）
+
+`.github/workflows/ci.yml`，触发条件为 push / PR 到 `main` 与手动 `workflow_dispatch`：
+
+| 步骤 | 命令 | 说明 |
+|---|---|---|
+| 环境 | `ilammy/msvc-dev-cmd@v1`（arch x64） | `windows-latest` 自带 MSVC + Windows SDK |
+| 配置 | `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOCRQF_BUILD_GUI=OFF` | 跳过 GUI 目标与 EUI-NEO 依赖 |
+| 编译 | `cmake --build build --config Release --target tests` | 13 个测试目标 |
+| 运行 | `ctest --output-on-failure -C Release` | 任一失败即 job 失败 |
+| 警告检查 | 干净全量编译后 `grep -aE "warning C[0-9]+"`（排除 `clipper.cpp`） | **自有代码警告数 > 0 即失败** |
+
+**覆盖范围与已知缺口**：
+
+- ✅ 覆盖：13 个纯逻辑 / 低依赖测试目标（§1 表格中标注「无（纯逻辑）」/「无（纯几何）」/「OpenCV」的项），以及全量 `/W4` 警告门禁。
+- ❌ **不覆盖 GUI 目标 `OCR_qf`**：它依赖 EUI-NEO 二进制 SDK（约 28MB，仓库外、无公开下载地址），GitHub runner 上无法获取。故 `app/` 下（`main.cpp` / `ui_*.cpp` / `screen_capture.cpp` / `tray.cpp` / `launcher.cpp`）的编译错误 CI 抓不到，**须靠本地构建发现**；GUI 行为变更须手动冒烟（§3.4）。
+- ❌ 不覆盖 `capture_*`（依赖真实鼠标输入与桌面会话）与 `ocr_qf_dll_test` / `ocr_qf_bench`（需引擎运行时与测试图），这三项须手动运行（§3.2 逐个运行清单的后三行）。
+- 核心逻辑（约 21k 行中的绝大部分）已被完整覆盖，日常改动的回归风险主要由 CI 承担。
+
+### 3.4 回归建议
 
 - 改动 `core/types.hpp`（排序/拼接/分段）→ 跑 `reading_order_test`；
 - 改动 `core/text_fix.*` → 跑 `text_fix_test`；
@@ -180,5 +221,6 @@ cd build
 ## 4. 已知限制
 
 - `capture_cancel_test` 依赖真实屏幕与合成事件注入，需在**有桌面会话**的环境下运行（无显示器会话中覆盖窗无法创建）。
-- `ocr_qf_dll_test` 与 `ocr_qf_bench` 需要引擎运行时（`runtime/python/` 或 onnx 模型）；`ocr_qf_dll_test` 的真实 OCR 用例还需 `capture_phys_out.bmp` 测试图（见 §2.5）。纯核心逻辑测试（`reading_order_test` / `text_fix_test` / `tile_dedup_test` / `refine_select_test` / `block_dedup_test` / `validate_config_test` / `ctc_decode_test` / `refine_crop_test`）无此依赖，可在任意环境运行。
+- `ocr_qf_dll_test` 与 `ocr_qf_bench` 需要引擎运行时（`runtime/python/` 或 onnx 模型）；`ocr_qf_dll_test` 的真实 OCR 用例还需 `capture_phys_out.bmp` 测试图（见 §2.5）。§1 表格中的前 13 项无此依赖，可在任意环境运行（CI 即如此）。
 - 金样例回归（固定截图 + 期望输出 JSON 的端到端比对）尚未实现，是后续改进方向。
+- CI 无法覆盖 GUI 目标（私有 SDK 拿不到），`app/` 下的编译错误与 GUI 行为回归须靠本地构建 + 手动冒烟，这是当前自动化测试的最大缺口。

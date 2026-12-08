@@ -281,8 +281,9 @@ else:
 - Python 回退：`runtime/python/Scripts/python.exe` 优先，缺失时回退 `paths.venv_python` 配置值（相对路径按 exe 目录解析；不再硬编码机器专属绝对路径）。
 - **onnx 路径**：`paths.onnx_model_dir`（含 `det/det.onnx` + `rec/rec.onnx`）与 `paths.onnx_runtime`（`onnxruntime.dll` 路径，空时按 `runtime/onnxruntime.dll`、`engines/onnx/runtime/onnxruntime.dll`、`onnxruntime.dll` 自动探测）。
 - 配置均不热更新：CLI 一次性进程无此问题；HTTP 改配置需重启；DLL 需 `shutdown` + `init` 重载。
-- **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`（默认 `1`）；`external.http.port`（默认 `8080`）/ `external.http.bind`（默认 `127.0.0.1`）/ `external.http.token`（非回环 bind 时必填，见下）。
-- **HTTP 认证（fail-closed）**：`bind` 为回环地址（`127.0.0.1`/`localhost`/`::1`）时令牌可选；为非回环地址（`0.0.0.0` 或局域网 IP）时**必须**配置 `external.http.token`（≥8 字符），否则服务拒绝启动。客户端经 `X-OCR-QF-Token` 请求头或 `?token=` 查询串传递；`/health` 与 `OPTIONS` 预检豁免。命令行 `--token` 优先于配置值。并发连接上限 16，超限回 `503`。
+- **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.dll.enabled` / `external.http.enabled`（默认 `1`）；`external.http.port`（默认 `8080`，**须为 1~65535 的纯数字**，非法值回落 8080 并打印告警）/ `external.http.bind`（默认 `127.0.0.1`）/ `external.http.token`（非回环 bind 时必填，见下）。
+- **HTTP 认证（fail-closed）**：`bind` 为回环地址（`127.0.0.1`/`localhost`/`::1`）时令牌可选；为非回环地址（`0.0.0.0` 或局域网 IP）时**必须**配置令牌（≥8 字符），否则服务拒绝启动。客户端经 `X-OCR-QF-Token` 请求头或 `?token=` 查询串传递；`/health` 与 `OPTIONS` 预检豁免。并发连接上限 16，超限回 `503`。
+- **令牌传参优先级**（高 → 低）：`--token-file <p>`（读文件、去首尾空白，**推荐**）> 环境变量 `OCR_QF_HTTP_TOKEN` > `--token <t>`（会出现在进程命令行，仅临时调试）> `external.http.token`。前两种途径不会把令牌暴露给同机能列进程的用户（Windows 下 Process Explorer 等可见完整命令行）。启动日志只打印实际生效的**来源**，不打印令牌本身。完整契约见 [`API_REFERENCE.md`](API_REFERENCE.md) §1.1。
 
 **`config.ini` 全部键**：
 
@@ -313,8 +314,8 @@ else:
 | `paths.onnx_runtime` | Onnx `onnxruntime.dll` 路径（空时自动探测） |
 | `paths.venv_python` | Tiny 引擎 Python 解释器（默认 `runtime/python/Scripts/python.exe`） |
 | `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled` | 外部入口开关（`1` = 开） |
-| `external.http.port` / `external.http.bind` | HTTP 监听端口 / 绑定地址 |
-| `external.http.token` | HTTP 服务访问令牌（非回环 bind 时必填，fail-closed；客户端经 `X-OCR-QF-Token` 头或 `?token=` 传递） |
+| `external.http.port` / `external.http.bind` | HTTP 监听端口（须为 1~65535 纯数字）/ 绑定地址（非回环值触发令牌强制校验） |
+| `external.http.token` | HTTP 服务访问令牌（≥8 位，非回环 bind 时必填，fail-closed；客户端经 `X-OCR-QF-Token` 头或 `?token=` 传递。传参优先级见 §5.1） |
 | `diag.enabled` | 诊断日志开关（`1` = 开；默认 `0`）。开启后写 exe 同目录 `OCR_qf_diagnose.log`，单文件超 2MB 自动轮转 |
 | `security.allow_invalid_cert` | TLS 证书校验放宽开关（`0` = 默认严格校验，防中间人截获 API key；`1` = 仅企业代理/自签场景放宽，只影响 HTTPS） |
 | `translate.*` / `ai.*` | 各翻译后端与 AI 服务商参数（URL / Key / 模型名） |
@@ -398,16 +399,20 @@ CLI 退出码、DLL 返回值、HTTP `error_code` 使用同一套语义：
 ### 6.3 启动与命令行
 
 ```bash
-ocr_qf_http.exe [--port <n>] [--bind <ip>] [--token <t>] [--config <path>]
+ocr_qf_http.exe [--port <n>] [--bind <ip>] [--token <t> | --token-file <p>] [--config <path>]
 ```
 
 | 参数 | 说明 | 默认 |
 |---|---|---|
 | `--port <n>` | 监听端口 | `config.ini` 的 `external.http.port`（缺省 `8080`） |
 | `--bind <ip>` | 监听地址 | `config.ini` 的 `external.http.bind`（缺省 `127.0.0.1`，仅本机） |
-| `--token <t>` | 访问令牌（优先于配置值） | `config.ini` 的 `external.http.token` |
+| `--token <t>` | 访问令牌。**会出现在进程命令行里**，仅临时调试用 | 见下方优先级链 |
+| `--token-file <p>` | 从文件读令牌（内容去首尾空白）。**推荐**：令牌不出现在进程命令行中。文件读取失败退出码 `2` | — |
 | `--config <path>` | 配置文件 | `exe 目录/config.ini` |
 | `--help` / `-h` | 显示帮助 | — |
+
+> **令牌传参优先级**（高 → 低）：`--token-file` > 环境变量 `OCR_QF_HTTP_TOKEN` > `--token` > `config.ini` 的 `external.http.token`。
+> 令牌长度不足 8 位时拒绝启动（退出码 `2`）。启动日志打印实际生效的**来源**，不打印令牌本身。
 
 > **端口/地址可在 GUI「外部入口」页修改**（`external.http.port` / `external.http.bind`）；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置需重启服务。
 
@@ -641,7 +646,7 @@ class OcrQf {
 - MSVC 14.51.36231（Visual Studio 2022 Insiders）
 - Ninja 构建工具（`~/.workbuddy/binaries/python/envs/default/Scripts/ninja.exe`）
 - CMake 3.14+
-- EUI-NEO v0.6.7 二进制 SDK（仅 GUI 需要）
+- EUI-NEO v0.6.7 二进制 SDK（**仅 GUI 目标 `OCR_qf` 需要**，可用 `-DOCRQF_BUILD_GUI=OFF` 跳过，见 §8.5）
 
 ### 8.2 构建命令
 
@@ -657,6 +662,8 @@ export LIB="$MSVC/lib/x64;$SDK/Lib/10.0.26100.0/ucrt/x64;$SDK/Lib/10.0.26100.0/u
 #    否则链接 EUI-NEO 静态库会报 __imp_* 未解析 / LNK2038）
 mkdir -p build && cd build
 MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
+# 无 EUI-NEO SDK 的环境（如 CI runner）改传：
+# MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" -DOCRQF_BUILD_GUI=OFF ..
 
 # 3. 构建（按需选择目标）
 ninja OCR_qf          # GUI（EUI-NEO，需 /MD 对齐 EUI-NEO 静态库）
@@ -665,6 +672,10 @@ ninja ocr_qf_http     # HTTP 服务
 ninja ocr_qf_api      # DLL
 ninja ocr_qf_dll_test # DLL 验证宿主
 ninja ocr_qf_bench    # 分段性能基准（start/recognize/stop 三段计时）
+ninja tests           # 一次编译全部 13 个单元测试（CI 用同一目标）
+
+# 4. 跑测试
+ctest --output-on-failure        # 13/13 应通过，详见 docs/TESTING.md §3
 ```
 
 **CMake 目标要点**（`CMakeLists.txt`）：
@@ -672,6 +683,8 @@ ninja ocr_qf_bench    # 分段性能基准（start/recognize/stop 三段计时�
 - **`ocr_qf_cli` / `ocr_qf_http` / `ocr_qf_api`（SHARED）/ `ocr_qf_bench`**：均只含 `core + engines`（不链接 EUI-NEO），外加 `winhttp`（HTTP 另加 `ws2_32`）与 `${OCRQF_OPENCV_LIB}`（`engines/onnx/runtime/opencv_world455.lib`，静态链接，运行期依赖 `opencv_world455.dll`）。
 - **OnnxEngine 源码**：`engines/onnx/ort_engine.cpp` + `engines/onnx/deps/src/pyclipper/clipper.cpp`（ORT C API 动态加载 + pyclipper 多边形裁剪）。
 - **`/utf-8`**：CLI/HTTP/DLL/bench 加 `target_compile_options(... /utf-8)` + `NOMINMAX`，保证中文字符串编码与 `min/max` 宏冲突。
+- **`tests`（聚合目标）**：`add_custom_target(tests DEPENDS ${OCRQF_TEST_TARGETS})`，一次编译 13 个测试可执行文件。与 `ctest` 分工——**目标只管编译，ctest 只管运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。
+- **`OCRQF_BUILD_GUI`（开关，默认 `ON`）**：见 §8.5。
 
 ### 8.3 部署目录结构（扁平布局）
 
@@ -704,6 +717,24 @@ build/
 - 翻译后端依赖外网（mymemory 等）；无外网时识别正常，翻译返回 6 / 502，识别 JSON 仍完整。
 - 引擎互斥串行：CLI/HTTP/DLL 的 OCR 调用在同一实例上串行，高吞吐需多实例。
 - `cmake --build` 在 VS Insiders 2026 下有 MSBuild 问题，直接用 `ninja`。
+- 全量构建（`ninja` 不带目标）才会编译 GUI 目标；`/W4` 警告核查必须跑全量——只跑局部 `--target` 会漏掉 GUI 编译单元的警告。
+
+### 8.5 GUI 构建开关 `OCRQF_BUILD_GUI`
+
+GUI 目标 `OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标（`eui_neo_configure_app`），其余目标（cli / http / dll / bench / 13 个测试）都不链接它。但 `find_package(EuiNeo ...)` 在 **configure 阶段**就生效——SDK 缺失时整个工程无法配置，连测试都跑不起来。
+
+| 取值 | 行为 |
+|---|---|
+| `ON`（默认） | 本机构建行为不变：查找 SDK 并构建 `OCR_qf.exe` |
+| `OFF` | 跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/13 个测试。**不生成 `OCR_qf.exe`** |
+
+```bash
+cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" -DOCRQF_BUILD_GUI=OFF ..
+```
+
+- SDK 路径可用 `-DEUI_NEO_DIR=<path>` 覆盖（默认指向本机的 `EUI-NEO-v0.6.7-windows-x64-sdk`）。
+- 开关为 `ON` 却找不到 SDK 时按 `REQUIRED` **显式失败**，不静默跳过——静默跳过会产出一个「没有 GUI 的可执行文件」，比直接报错更难排查。
+- **CI 用的就是 `OFF`**：GitHub runner 上拿不到这个约 28MB 的私有 SDK。代价是 **GUI 代码不参与 CI 回归**，`app/` 下（`main.cpp` / `ui_*.cpp` / `screen_capture.cpp` / `tray.cpp` / `launcher.cpp`）的编译错误须靠本地全量构建发现，GUI 行为变更须手动冒烟。核心逻辑（约 21k 行中的绝大部分）仍被 CI 完整覆盖。
 
 ---
 
@@ -779,10 +810,10 @@ OCR_qf/
 ├── docs/             # 文档
 │   ├── USAGE_GUIDE.md    # 本文：四种形态完整使用指南（主使用文档）
 │   ├── ARCHITECTURE.md   # 架构文档：分层 / 模块 / 数据流 / 关键常量
-│   ├── TESTING.md        # 测试文档：单元测试清单与运行方式
+│   ├── TESTING.md        # 测试文档：单元测试清单、ctest 运行方式、CI 覆盖范围
 │   └── decisions-engine-path.md  # 决策记录：引擎路径存原始相对值
 ├── config.ini        # 默认配置
-└── CMakeLists.txt    # 构建配置
+└── CMakeLists.txt    # 构建配置（含 OCRQF_BUILD_GUI 开关与 tests 聚合目标）
 ```
 
 ---
@@ -795,6 +826,6 @@ OCR_qf/
 | 本文 `USAGE_GUIDE.md` | 四种形态完整使用指南（GUI/CLI/HTTP/DLL 同等深度 + 统一约定 + 构建部署 + 性能） |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 架构文档：分层设计、GUI 模块拆分、数据流、线程模型、关键常量 |
 | [`API_REFERENCE.md`](API_REFERENCE.md) | **API 参考**：HTTP 路由 / DLL 纯 C ABI / CLI 参数的完整契约、错误码、响应 JSON 字段表 |
-| [`TESTING.md`](TESTING.md) | 测试文档：单元测试清单、构建与运行方式、覆盖范围 |
+| [`TESTING.md`](TESTING.md) | 测试文档：单元测试清单、`ctest` 构建与运行方式、CI 覆盖范围与已知缺口 |
 | [`decisions-engine-path.md`](decisions-engine-path.md) | 决策记录：引擎路径存「原始相对值」，仅在真正使用时解析 |
 | [`engines/onnx/README.md`](../engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、二次识别、性能、验证） |

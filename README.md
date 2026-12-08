@@ -31,7 +31,13 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 - MSVC 14.51.36231（Visual Studio 2022 Insiders）
 - Ninja 构建工具
 - CMake 3.14+
-- EUI-NEO v0.6.7 二进制 SDK（仅 GUI 需要）
+- EUI-NEO v0.6.7 二进制 SDK（**仅 GUI 目标需要**，见下方 `OCRQF_BUILD_GUI` 开关）
+
+> **没有 EUI-NEO SDK 也能构建**：GUI 目标 `OCR_qf` 是全项目唯一依赖 EUI-NEO 的目标，
+> 但 `find_package` 在 configure 阶段就生效，SDK 缺失会导致整个工程无法配置。
+> 故提供开关 `OCRQF_BUILD_GUI`（默认 `ON`）：传 `-DOCRQF_BUILD_GUI=OFF` 即跳过
+> SDK 查找与 GUI 目标，只构建 CLI / HTTP / DLL / bench 与 13 个单元测试。
+> CI（GitHub Actions）就是这么跑的。开关为 `ON` 却找不到 SDK 时**显式报错**而非静默跳过。
 
 ### 构建步骤
 
@@ -47,15 +53,29 @@ export LIB="$MSVC/lib/x64;$SDK/Lib/10.0.26100.0/ucrt/x64;$SDK/Lib/10.0.26100.0/u
 #    否则链接 EUI-NEO 静态库会报 __imp_* 未解析）
 mkdir -p build && cd build
 MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
+# 无 EUI-NEO SDK 的环境改传：
+# MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" -DOCRQF_BUILD_GUI=OFF ..
 
 # 3. 构建（按需选择目标）
-ninja OCR_qf          # GUI
+ninja OCR_qf          # GUI（需 EUI-NEO SDK；OCRQF_BUILD_GUI=OFF 时无此目标）
 ninja ocr_qf_cli      # CLI
 ninja ocr_qf_http     # HTTP 服务
 ninja ocr_qf_api      # DLL
 ninja ocr_qf_dll_test # DLL 验证宿主
 ninja ocr_qf_bench    # 分段性能基准（start/recognize/stop 三段计时）
+ninja tests           # 一次编译全部 13 个单元测试（CI 用同一目标）
 ```
+
+### 测试
+
+```bash
+cd build
+ctest --output-on-failure        # 13 个纯逻辑测试，全部应通过
+# 或逐个运行：./validate_config_test.exe 等，详见 docs/TESTING.md
+```
+
+CI 覆盖 13 个测试目标 + 全量 `/W4` 警告检查（自有代码警告数 > 0 即失败）；
+**GUI 目标不参与 CI 回归**（runner 上拿不到私有 SDK），`app/` 下的编译错误须靠本地构建发现。
 
 ### 部署目录结构
 
@@ -146,6 +166,8 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 ```
 
 > **端口/地址可在 GUI「外部入口」页修改**：`external.http.port`（默认 8080）与 `external.http.bind`（默认 127.0.0.1）写入 `config.ini`，服务启动时读取为默认值；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置后需重启服务生效。端口冲突时服务报 `bind 失败` 退出，改端口即可。
+>
+> **访问令牌**：`bind` 为非回环地址（`0.0.0.0` 或局域网 IP）时**必须**配置令牌（≥8 位），否则拒绝启动。推荐 `--token-file <path>` 或环境变量 `OCR_QF_HTTP_TOKEN`——`--token <t>` 会出现在进程命令行里，同机任何能列进程的用户都看得到。详见 [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) §1.1。
 
 **路由**：
 
@@ -265,10 +287,11 @@ OCR_qf/
 ├── docs/             # 文档
 │   ├── USAGE_GUIDE.md       # 主使用文档：四形态完整指南
 │   ├── ARCHITECTURE.md      # 架构文档：分层 / 模块 / 数据流 / 关键常量
-│   ├── TESTING.md           # 测试文档：单元测试清单与运行方式
+│   ├── TESTING.md           # 测试文档：单元测试清单、ctest 运行方式、CI 覆盖范围
 │   └── decisions-engine-path.md  # 决策记录：引擎路径存原始相对值
+├── .github/workflows/ci.yml  # CI：13 个单测 + /W4 警告门禁（GUI 目标不参与）
 ├── config.ini        # 默认配置（逐行注释）
-└── CMakeLists.txt    # 构建配置
+└── CMakeLists.txt    # 构建配置（含 OCRQF_BUILD_GUI 开关与 tests 聚合目标）
 ```
 
 ## 配置说明
@@ -304,8 +327,9 @@ OCR_qf/
 | `external.cli.enabled` | CLI 外部入口开关（`1` = 开；统一入口 `--cli` 检查此开关） |
 | `external.http.enabled` | HTTP 外部入口开关（`1` = 开；统一入口 `--http` 检查此开关） |
 | `external.dll.enabled` | DLL 外部入口开关（`1` = 开；`ocr_qf_init` 检查此开关） |
-| `external.http.port` | HTTP 监听端口（默认 `8080`，GUI「外部入口」页可修改） |
-| `external.http.bind` | HTTP 绑定地址（默认 `127.0.0.1`，仅本机） |
+| `external.http.port` | HTTP 监听端口（默认 `8080`，GUI「外部入口」页可修改）。**须为 1~65535 的纯数字**，非法值（如 `abc`）回落 8080 并打印告警 |
+| `external.http.bind` | HTTP 绑定地址（默认 `127.0.0.1`，仅本机）。**非回环值必须配置访问令牌**，否则拒绝启动 |
+| `external.http.token` | HTTP 访问令牌（≥8 位）。传参优先级：`--token-file` > 环境变量 `OCR_QF_HTTP_TOKEN` > `--token` > 本配置项。前两者不会把令牌暴露于进程命令行，详见 [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) §1.1 |
 
 其余键（`paths.venv_python` / `paths.tiny_model_dir` / `paths.paddle_model_dir`、`translate.*` 各后端参数、`ai.api_url` / `ai.api_key` / `ai.model`）见 [`config.ini`](config.ini) 逐行注释。
 
@@ -316,6 +340,6 @@ OCR_qf/
 | [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) | **主使用文档**：四种形态（GUI/CLI/HTTP/DLL）同等深度的完整使用指南 + 统一约定 + 构建部署 + 性能对比 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | **架构文档**：分层设计、GUI 模块拆分、数据流、线程模型、关键常量 |
 | [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) | **API 参考**：HTTP 路由 / DLL 纯 C ABI / CLI 参数的完整契约、错误码、响应 JSON 字段表 |
-| [`docs/TESTING.md`](docs/TESTING.md) | **测试文档**：单元测试清单、构建与运行方式、覆盖范围 |
+| [`docs/TESTING.md`](docs/TESTING.md) | **测试文档**：单元测试清单、`ctest` 构建与运行方式、CI 覆盖范围与已知缺口 |
 | [`docs/decisions-engine-path.md`](docs/decisions-engine-path.md) | 决策记录：引擎路径存「原始相对值」，仅在真正使用时解析 |
 | [`engines/onnx/README.md`](engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、二次识别、性能、验证） |

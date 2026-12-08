@@ -269,7 +269,7 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 
 | 目标 | 类型 | 内容 | 说明 |
 |---|---|---|---|
-| `OCR_qf` | EXE（WINDOWS） | `app/` + `ui/` + `core` + `engines` + EUI-NEO | GUI 统一入口，`/MD` 对齐 EUI-NEO 静态库 |
+| `OCR_qf` | EXE（WINDOWS） | `app/` + `ui/` + `core` + `engines` + EUI-NEO | GUI 统一入口，`/MD` 对齐 EUI-NEO 静态库。**唯一依赖 EUI-NEO 的目标**，受 `OCRQF_BUILD_GUI` 开关控制 |
 | `ocr_qf_cli` | EXE（CONSOLE） | `core` + `engines` + `winhttp` | CLI |
 | `ocr_qf_http` | EXE（CONSOLE） | `core` + `engines` + `ws2_32` + `winhttp` | HTTP 服务 |
 | `ocr_qf_api` | SHARED | `core` + `engines` + `winhttp` | DLL |
@@ -291,5 +291,8 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 | `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑（2 场景） |
 | `capture_test` / `capture_phys_test` | EXE | `app/` | 截图管线独立测试 |
 | `make_lowcontrast_img` | EXE | `tools/make_lowcontrast_img.cpp` | 低对比度测试图生成（`rec.enhance` 端到端验证用） |
+| `tests` | 聚合目标 | 上述 13 个测试可执行文件 | `add_custom_target(tests DEPENDS ...)`，一次编译全部单测（只管编译，运行交给 `ctest`）。CI 与本地共用 |
 
-> 所有目标均带 `/utf-8`（中文字面量编码）与 `NOMINMAX`（避免 `min/max` 宏冲突）。GUI 目标额外 `/MD`（对齐 EUI-NEO 静态库的 MD_DynamicRelease）。**全部目标启用 `/W4` 高警告等级**（P2-1），第三方头经 `/external:I` 抑制、`clipper.cpp` 单独禁用 C4828/C4456。构建方式见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §8。
+> **GUI 构建开关 `OCRQF_BUILD_GUI`**（默认 `ON`）：`OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标，但 `find_package` 在 configure 阶段即生效——SDK 缺失时整个工程无法配置。开关为 `OFF` 时跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/13 个测试；为 `ON` 却找不到 SDK 时按 `REQUIRED` **显式失败**（静默跳过会产出「没有 GUI 的可执行文件」，更难排查）。CI runner 上拿不到私有 SDK，故传 `-DOCRQF_BUILD_GUI=OFF`——**代价是 GUI 代码不参与 CI 回归**，`app/` 下的编译错误须靠本地构建发现。
+
+> 所有目标均带 `/utf-8`（中文字面量编码）与 `NOMINMAX`（避免 `min/max` 宏冲突）。GUI 目标额外 `/MD`（对齐 EUI-NEO 静态库的 MD_DynamicRelease）。**全部目标启用 `/W4` 高警告等级**（P2-1），第三方头经 `/external:I` 抑制、`clipper.cpp` 单独禁用 C4828/C4456。CI 对全量编译做警告门禁（自有代码警告数 > 0 即失败）。构建方式见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §8，测试与 CI 见 [`TESTING.md`](TESTING.md) §3。

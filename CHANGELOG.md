@@ -4,12 +4,63 @@
 
 ## [v1.0.4] - 2026-12-08
 
+### 新增
+
+- **CI（GitHub Actions，`.github/workflows/ci.yml`）**：`windows-latest` + MSVC x64，配置 → `--target tests` 编译 13 个测试目标 → `ctest --output-on-failure` → 再做一次干净全量编译并抓取 `/W4` 警告（自有代码警告数 > 0 即失败，排除第三方 `clipper.cpp`）。触发条件为 push / PR 到 `main` 与 `workflow_dispatch`。**已知缺口**：GUI 目标不参与 CI 回归（见下条），`app/` 下的编译错误须靠本地构建发现；核心逻辑（21k 行中的绝大部分）已被完整覆盖。
+- **GUI 构建开关 `OCRQF_BUILD_GUI`**（`CMakeLists.txt`）：GUI 目标 `OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标（`eui_neo_configure_app`），但 `find_package` 在 configure 阶段即生效——SDK 缺失时整个工程无法配置，CI runner 上拿不到这个 28MB 的私有 SDK，测试也就跑不起来。故把 GUI 构建做成开关：**默认 `ON`**（本机构建行为不变）；无 SDK 的环境传 `-DOCRQF_BUILD_GUI=OFF` 即跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/13 个测试。开关为 `ON` 却找不到 SDK 时**按 `REQUIRED` 显式失败**而非静默跳过——否则会产出一个「没有 GUI 的可执行文件」，比直接报错更难排查。配套新增 `tests` 聚合目标（`add_custom_target(tests DEPENDS ...)`，一次编译全部 13 个测试可执行文件，与 `ctest` 分工：目标只管编译、ctest 只管运行），CI 与本地都可用 `cmake --build build --target tests`。
+- **HTTP 令牌支持文件与环境变量（S3）**（`http/main.cpp`）：Windows 下 Process Explorer / `GetProcessImageFileName` 等工具都能看到进程的**完整命令行**，`--token <t>` 等于把令牌暴露给同机任何能列进程的用户。新增两种不暴露令牌的传参途径，优先级链（高 → 低）为 `--token-file <p>`（读文件、去首尾空白）> 环境变量 `OCR_QF_HTTP_TOKEN` > `--token <t>`（会出现在命令行，仅临时调试）> `config.ini` 的 `external.http.token`。`ServerConfig` 新增 `tokenSource` 字段，**启动日志只打印令牌来源、不打印令牌本身**；环境变量经 `_dupenv_s` + RAII 包装读取（`getenv` 在 `/W4` 下触发 C4996）。令牌文件读取失败与短令牌（< 8 位）均退出码 2。完整契约见 [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) §1.1。
+
 ### 修复
 
+- **GUI 忙碌反馈缺失与重启竞态（I1/I2）**（`app/ui/`）：识别进行中三个功能按钮未禁用、状态行无任何「正在处理」提示，用户会重复点击；重启则可能在识别中途打断 worker。现识别页三按钮在 busy 时禁用，状态行 busy 时前置 spinner 图标（`0xF110`）+ 强调色（`icon(0)` 会覆盖文本，故用条件构建而非固定图标位）；`restartApp()` 开头检查 `g_busy`，识别进行中拒绝重启并提示，设置页重启按钮 busy 时禁用。
+- **机器相关硬编码回退移除（I3）**：`venv_python` 的回退路径原为写死的绝对路径，换机即失效。现统一走 `cli::resolveVenvPython()`（`core/cli_utils.*`，内置运行时优先，缺失则留空），GUI `loadConfig`（`app/ui/ui_state.cpp`）与 `core/session` 共用同一解析。
+- **配置落盘防抖（I4）**（`ConfigSaveDebouncer`）：设置页滑块与外部入口输入框每次 onChange 都同步 `saveConfig` 落盘，拖动滑块会连续写盘数十次。新增 300ms 静默期防抖器（最后一次请求必定落盘，`validateConfig` 兜底），设置页 4 个滑块与外部入口输入框改走 `requestConfigSave`，`restartApp` 前 `flushConfigSave` 兜底。实现中修掉三轮死锁：① `flushRequested_` 参与静默期谓词导致 deadline 被无限重置；② 合并落盘时 `doneSeq_` 只 +1 追不上 `requestSeq_`；③ `doneSeq_` 推进须在 `saveConfig` **之后**（保证 flush 返回即数据已落盘），并持锁 notify、`saveConfig` 包 try/catch 防异常杀死 worker。
+- **窗口最小尺寸（L1）**：`dslAppConfig` 增加 `cfg.minWindowSize(520, 380)`——低于此值卡片 `inW` 会变负、性能磁贴与导航按钮宽度变负，用户看到不可用界面；520×380 是能容纳窄屏侧边栏（64）+ 卡片内容（含 16px 内缩）的最小合理值。
 - **网络错误可诊断性**（`engines/translate/translators.cpp`、`engines/ai/ai_engine.cpp`）：WinHTTP 失败原本只回「HTTP 请求失败或超时」这类笼统文案，DNS 解析失败、TLS 证书被拒、连接被重置、超时在用户看来完全一样，无法自助排错。现所有 WinHTTP 失败点都附带 `GetLastError()` 的 `ERROR_WINHTTP_*` 码（如 `WinHttpConnect 失败（WinHTTP 错误码 12002）`）。`httpRequest` 通过可选 out 参数 `DWORD* errCode` 传出，不改返回类型，既有调用点控制流零变化。
 - **CTC 解码吞掉连续重复字符（严重）**（`core/ctc_decode.hpp`）：此前 blank 步只 `continue` 而**不重置** `prev`，导致「字符 + blank + 同一字符」被误判为相邻重复而合并。模型对 `888` 的典型输出是 `8 blank 8 blank 8`，三个 8 因此被吞成 `QingFan8`；`777777` 六个 7 被吞成 `7`。修正为与 PaddleOCR 官方 `CTCDecoder` 一致的 `last_idx` 语义——blank 同样写入 `last_idx`，从而 `a blank a → "aa"`。端到端验证：`QingFan888` / `777777` / `aaa bbb` 三张生成图修复前分别输出 `QingFan8` / `7` / `a b`，修复后全部正确。新增回归用例 `ctc_decode_test` case15~18（888/777777 场景、混合串、无 blank 直接重复仍合并），单测由 14 例增至 18 例；原 case5/case12 锁定的是错误行为，已同步更正期望值。新增测试图生成工具 `make_repeat_test_img`。
 - **安全/可靠性三项（P0）**：paddle/tiny 引擎 `readLine` 改为进程句柄超时读取（新增 `core/pipe_reader.*`，init 120s / recognize 60s 超时即 `stop()`），子进程卡死不再永久阻塞；TLS 默认严格校验，仅 `security.allow_invalid_cert=1` 且目标为 HTTPS 时放宽；`OcrSession` 配置分层，请求级覆盖经 `const AppConfig*` 传入，删除 HTTP/DLL 每请求 `setConfig` 全量覆盖，消除并发配置串扰。
 - **清理四项（P2）**：`config.ini` 含 API key 移出 git 跟踪（保留 `config.example.ini` 模板）；`base64Encode`/`appendUtf8`/`utf8ToWide` 抽取为 `core/pipe_utils.*`，删除四处重复实现（约 600 行）；det 归一化改为 `cv::split` + `convertTo` 仿射预计算 + `memcpy` 平面写入（向量化）；CLI/DLL 版本号改用单一来源 `kAppVersion`。
+- **HTTP 外壳三项 P0**（`core/json_parse.*`、`http/main.cpp`）：
+  - **`jsonField` 子串误命中**：旧实现用纯子串匹配，字段名互为子串时误命中（如查 `port` 会命中 `import`）。新实现只认「处于对象键位置」的键，深度上限 8 层防御畸形输入。
+  - **`Content-Length` UB 与 `recvAll` 返回值**：`contentLength` 改三态返回（`-1` 缺失 / `-2` 非法 / `>=0` 合法），严格数字校验并拒绝负值、非数字与超 16MB；`recvAll` 只有「按声明长度收满」才返回 true。同时修掉 `findHeaderLineStart` 用精确 `find` 导致大小写不敏感匹配失效的 bug。
+  - **认证与连接数上限（fail-closed）**：非回环 `bind` 必须配置令牌否则拒绝启动（退出码 2）；令牌经 `X-OCR-QF-Token` 头或 `?token=` 查询串传递，`/health` 与 `OPTIONS` 豁免；并发限流 `kMaxConcurrentConns = 16`，超限立即回 503 并关闭（不排队，排队会放大占用）。同时修掉 `headerValue` 提取值时未在当前行截断的 bug。
+- **HTTP 纯函数工具集抽取（T2）**（`http/http_util.{hpp,cpp}`）：`base64Decode` / `parseBody` / `jsonField` / `findHeaderLineStart` / `contentLength` / `headerValue` / `queryParam` / `tokenOk` / `parseRequest` / `jsonError` / `httpResponse` 全部从 `http/main.cpp` 抽出，`main.cpp` 由 715 行减到 462 行，只保留 socket 读写 / 路由分发 / 主循环。此前这些逻辑只能手工 curl 验证，现由 `http_util_test` 一键回归。附带 **CORS 预检头补齐（S1）**：`httpResponse` 新增 `Access-Control-Allow-Methods` / `Allow-Headers` / `Max-Age`——此前 OPTIONS 预检缺这些头，浏览器会拦截带自定义头的跨域 POST。
+- **JSON 双轨制收敛（M1 + C3）**：新增 `core/json_extract.{hpp,cpp}`（`jsonExtractString` / `jsonExtractNumber` / `jsonExtractArray` / `jsonParseBlocks`），收敛 `ai_engine::jsonString`、`translators::jsonGetString/Number`、`tiny_engine` 与 `paddle_engine` 的四个同名函数——实际是**四处重复**（原报告漏计 tiny），净删 237 行。与 `core/json_parse.hpp` 分工明确：`json_parse` 面向用户输入 / HTTP 请求体（严格键位置、拒绝非法 JSON），`json_extract` 面向己方协议响应（AI vision / MyMemory / PaddleOCR-json 子进程），宽松提取、容错优先。另 `json_parse` 对字面量与数字增加语法校验（C3）。
+  - **顺手修复既有 bug**：`jsonParseBlocks` 的 `box` 解析旧实现用 `obj[q+1] == '['` 判断内层点，只命中第一个点（外层 `[` 后紧跟内层 `[`），后续 `[x,y]` 因前一字符是 `,` 或 `]` 被跳过 → **bbox 退化为单点**。现改为先定位 box 数组配对 `]`，再逐个解析内层 `[x,y]` 取外接矩形。影响 tiny/paddle 引擎的块坐标（下游 `sortInReadingOrder` / `block_dedup` / UI 渲染均依赖 w/h）。
+- **base64 解码拦截构造输入（S2）**（`http/http_util.cpp`）：`base64Decode` 对非法字符一律静默跳过，恶意构造的输入（16MB 请求体塞满非法字符）会让调用方白烧一遍解码 CPU，最终只得到空或残缺结果。新增 `base64LooksMalformed()`：非法字符占比 > 50% 判为构造输入（整数式 `(n-valid)*2 > n`，避免浮点比较），`base64Decode` 提前返回空。阈值取 50% 是刻意宽松——合法 base64 的 `=` 填充与 MIME 换行都会被 `val()` 判为非法，太紧会误杀。
+- **URL 端口范围校验（C5）**（新增 `core/url_utils.hpp`，header-only）：`translators.cpp` 与 `ai_engine.cpp` 各有一份 `parseUrl`，端口都是 `atoi` 后直接 `static_cast<INTERNET_PORT>`（`unsigned short`）——配置 `local_http_url=http://host:99999/` 时 `atoi` 返回 99999，截断为 34463 后连到错误地址且**无任何提示**。新增 `splitUrl` / `parseUrlPort`（严格校验 1~65535，非数字/前导零/越界判非法返回 0）/ `urlPort`（在 authority 段内找冒号，避免路径带 `:` 误取），两处消费点改用 `url::urlPort`，非法回落默认端口（http 80 / https 443）。顺带完成 M2 的 `parseUrl` 收敛。
+- **HTTP 端口格式校验（C2）**（`config/app_config.*` + `http/main.cpp`）：`external_http_port` 存为字符串（UI 输入框绑定），`http/main.cpp` 用 `atoi` 解析——写 `external.http.port=abc` 时 `atoi` 返回 0，静默回落默认 8080，用户以为配置生效、实际服务跑在默认端口。新增 `validHttpPort()`（纯数字且 1~65535，拒前导零/负号/空白/越界，与 `core/url_utils.hpp` 的 `parseUrlPort` 同源规则），`validateConfig` 在 load/save 双入口自动钳制为 8080；消费点双保险，检测到非法配置时打印告警「external.http.port 配置非法（'abc'），已回落默认端口 8080」。
+- **UI 配置钳制（C1）**（`config/app_config.*`）：`ui.font_size`（10~40）、`ui.toast_duration_sec`（0~10，0 = 不弹）、`ui.toast_font_size_line1` / `ui.toast_font_size`（8~48）纳入 `validateConfig`，与设置页 slider `.range()` 一一对应——手改 config.ini 的越界值（如 `font_size=1000`）在 load 末尾被钳制，`saveConfig` 落盘前兜底。NaN 防护：`std::min/max` 对 NaN 行为不确定，先 `isfinite` 判断，非有限值回落默认（13/3/11/12）。新增 `kClamp*` 常量 6 个，`AppConfig` 字段注释标注合法域。
+- **AI 引擎置信度恒为 1.0 导致低置信度警示失效（P1-4）**（`engines/ai/ai_engine.cpp`）：AI 引擎不返回置信度却硬填 1.0，`has_confidence` 永真、黄色警示横幅永不触发。现改为 `confidence = 0.0`（无置信度语义），`session.cpp` 的 `fillConfidence` 见全 0 即置 `has_confidence = false`，UI 同步 `hasConfidence = confidence > 0.0`。
+- **llama.cpp 临时文件 ACL 与超时终止时序（P1-2）**：翻译提示词原经临时文件传给子进程，磁盘上留下带 ACL 暴露面的明文；现改经 **stdin** 传递（去掉临时文件）。读循环加超时，终止改「先 `Wait` 5s 再 `TerminateProcess`」防止进程泄漏；输出上限 4MB 保留（防异常进程撑爆内存）。
+- **openAiChat JSON 转义不全（P1-3）**：旧实现只转义 `"` 与 `\`，不处理控制字符（换行/制表符会破坏 JSON）。现改用 `cli::jsonStr` 转义所有用户可控字符串。
+- **`total_ms` 语义修正（P1-1）**：HTTP 层 `doOcr` 组合路径（识别 + 翻译）的 `total_ms` 原只含识别耗时，现含翻译耗时，与 CLI/DLL 口径一致。
+- **HTTP 引擎名校验漏掉 onnx（D1）**：引擎名白名单循环漏了索引 3 的 `onnx`，通过 HTTP 指定 `engine=onnx` 被误判为非法引擎。
+- **清零 9 条 `/W4` 警告**（`app/screen_capture.cpp` + `app/tray.cpp`）：全量构建（此前只跑过局部 `--target`，GUI 编译单元从未检查）暴露 9 条——`std::to_string((int)hwnd)` 的指针截断 8 条（C4311/C4302），改为新增的 `hwndStr(HWND)` 经 `uintptr_t` + `%llx` 输出完整十六进制（替换 overlay/hit/fgWin/`m.hwnd` 四处）；`wcsncpy(nii.szTip, kTooltip, 127)` + 手写 `[127] = L'\0'` 改为 `wcsncpy_s(nii.szTip, _countof(nii.szTip), kTooltip, _TRUNCATE)`（跟随 `WIN128` 定义，不再硬编码长度）。修复后全量构建 9 → 0。
+- **诊断日志开关与上限（P2-5）**：新增 `core/diag_switch.hpp`（跨层共享开关）与 `diag.enabled` 配置键（默认关），`diag_log.hpp` / `refineDiagLog` 受控；单文件超 2MB 自动轮转为 `.log.1`。
+- **pipe_reader 逐字节读取改 4KB 块读取（P2-3）**：语义不变（`\n` 行结束、`\r` 跳过、16MB 上限、超时/EOF 判定）。
+- **分块常量单一来源（P2-4）**：`ort_engine.cpp` 的 `kTileMin` / `kTileMax` 改为引用 `config` 的 `kClampTileMin` / `kClampTileMax`，消除两处边界值各写一份的漂移风险。
+- **全项目开启 `/W4`（P2-1）**：修复 tiny/paddle 的 C4244（`1e9` → 整数字面量）、删除 `openAiChat` 残留 `prompt` 参数（C4100）、`fopen` → `fopen_s`（C4996）、`getenv` → `_dupenv_s`；`clipper.cpp`（第三方）单独禁用 C4828/C4456。
+
+### 重构 / 清理
+
+- **GUI 去重（P1-C1/P1-C2）**：抽取 `addClampedInput` 模板（`app/ui/ui_widgets.hpp`，int / float 两个重载），设置页三段重复的「数值输入 + clamp + saveConfig」收口为模板调用；抽取 `readIniBoolEarly` 公共 ini 布尔读取（`config/app_config.*`），`app/main.cpp` 的 `readTrayOnClose` 与 `app/launcher.cpp` 的 `externalEnabled` 共用，消除两份手写 ini 解析。
+- **死代码清理**：删除 `countAvailableEngines`、`kAiProviderNames`，简化 `valueColorOverride` 残留分支，删除空目录 `backends/`、`ui/`；主题分段控件改用中文显示名 `uiThemeDisplayNames`（蓝/绿/紫/橙/红/深色），配置键仍用 `uiThemeNames` 英文名。
+- **CTest 集成（T1）**（`CMakeLists.txt`）：新增 `enable_testing()`，注册 13 个纯逻辑 / 低依赖测试目标（`reading_order` / `text_fix` / `cli_utils` / `http_util` / `json_extract` / `tile_dedup` / `refine_select` / `block_dedup` / `ctc_decode` / `refine_crop` / `validate_config` / `session_json` / `enhance_crop`）。截图类测试（`capture_*`）依赖真实鼠标输入，不注册 CTest，文档注明手动运行。
+
+### 测试
+
+- 新增 3 个测试目标：`http_util_test`（115 断言，覆盖 HTTP 纯函数工具集 + P0-2/P0-3/S1 回归 + S2 base64 阈值 + C3 JSON 字面量校验）、`json_extract_test`（52 断言，四函数 + 转义还原 + `\uXXXX` + 引号数字 + 嵌套数组 + 块解析与 box 外接矩形）、`cli_utils_test`（20 断言）。
+- 断言数按实测增长：`validate_config_test` 52 → **116**（C1 UI 字号/时长钳制 + C2 端口校验 + load/save 全链路，中间经 C1 首轮升至 98）、`http_util_test` 87 → **115**（T2 首轮 87 + S2 阈值 10 条 + C3）、`session_json_test` 31 → **44**（引擎名表项数与枚举项数一致性，D1 回归）。
+- 全量 `ctest` **13/13 通过**；全量构建零编译错误、零 `/W4` 警告（GUI 目标的 9 条已清零）。
+- 测试文档同步：[`docs/TESTING.md`](docs/TESTING.md) 断言数全部按实际运行值更正（此前 `validate_config` 记 52、`http_util` 记 87、`session_json` 记 31、`ctc_decode` 记 15 等均已过时），并新增 §3.3「CI（GitHub Actions）」小节（步骤表 + 覆盖范围与已知缺口）、§3.1 补 `tests` 聚合目标与 `OCRQF_BUILD_GUI=OFF` 说明、§3.2 补 `ctest` 一键运行与 4 个此前漏记的测试可执行文件、§1 表格补 CTest 注册情况说明。
+
+### 文档
+
+- 新增 [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md)（D1）：HTTP 路由 / DLL 纯 C ABI / CLI 参数的完整契约、错误码、响应 JSON 字段表、令牌四级优先级链、并发模型与 CORS 说明、配置键合法域、常见故障排查表。
+- **修正 `docs/API_REFERENCE.md` §5 的描述错误**：原文称 `external.cli.enabled` / `external.http.enabled`「未生效」是错的——`app/launcher.cpp:159,166` 用 `readIniBoolEarly` 读 exe 同目录 `config.ini`，为假时弹框并 `return 2`。改为「已生效（launcher 转发层）」，并补真实前提：直接调用 `ocr_qf_cli.exe` / `ocr_qf_http.exe` 会绕过 launcher，开关不生效。
+- `README.md` / `docs/USAGE_GUIDE.md` / `docs/ARCHITECTURE.md` / `QuickStart.md`：构建章节补 `OCRQF_BUILD_GUI` 开关（含 `ON`/`OFF` 行为表、`EUI_NEO_DIR` 覆盖、`REQUIRED` 显式失败的取舍）与 `tests` 聚合目标、CI 步骤表与已知缺口；USAGE_GUIDE §6.3 命令行表补 `--token-file`，§5.1 补令牌四级优先级链与 `external.http.port` 合法域；README / QuickStart 配置表同步端口与令牌说明；目录树补 `.github/workflows/ci.yml`。
+- `config.example.ini` 的 `external.http.token` 注释补 `--token-file` 与环境变量 `OCR_QF_HTTP_TOKEN` 两种传参途径（键本身在 S3 之前的提交中已入库）。
 
 ## [v1.0.3] - 2026-12-08
 
