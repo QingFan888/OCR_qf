@@ -82,10 +82,14 @@ OCR_qf-vX.Y.Z-win64/
    - `config.example.ini` 第 5 行是 `engine=Tiny`，但 **Tiny 引擎依赖 `runtime/python/`（773MB，不入库）**。
    - 不改的话用户双击 exe 会走到 tiny 引擎 → 找不到解释器 → 启动失败。
    - v1.0.2 包能用恰恰是因为有人手工改过这一步，**不能靠记性，必须写进清单**。
+   - **[踩坑 2026-12-08]** 该文件写法是 `engine=Tiny`（**等号两边无空格**）。
+     若照搬 `sed 's/engine = Paddle/engine = Onnx/'` 这种带空格的模板，**匹配不上、静默不生效**，
+     包里就留着 `engine=Tiny`。正确写法：`sed -i 's/^engine=.*/engine=Onnx/' config.ini`，
+     改完必须 `grep -n "^engine" config.ini` 回读确认。
 3. `paths.venv_python` 留空（onnx 引擎不需要 Python）。
 4. 其余键保持 example 默认值。
 
-校验：`grep -E "E:/|C:/|D:/" config.ini` 应**零命中**。
+校验：`grep -E "E:/|C:/|D:/" config.ini` 应**零命中**，且 `grep -n "^engine"` 显示 `engine=Onnx`。
 
 `paths.onnx_model_dir=assets/models/PP-OCRv6_tiny` 保持 example 里的相对值即可——
 `session.cpp:77` / `ui_state.cpp:79` 会在真正使用时经 `cli::resolvePath(baseDir, ...)` 相对 exe 目录解析，
@@ -161,8 +165,27 @@ MSYS2_ARG_CONV_EXCL="*" cmake --build . --target OCR_qf ocr_qf_cli ocr_qf_http o
       grep -ohE "\]\([^)#]+\.md[^)]*\)" README.md QuickStart.md docs/*.md | sed 's/.*](//;s/)$//' | sort -u
       # 逐条确认对应文件存在（注意 docs/ 内部的 ../ 是相对该文件所在目录）
       ```
+      一条命令版（零输出即通过）：
+      ```bash
+      for f in *.md docs/*.md; do d=$(dirname "$f")
+        grep -o '](\([^)#]*\.md\))' "$f" 2>/dev/null | sed 's/](//;s/)//' | while read -r l; do
+          case "$l" in http*) continue;; esac
+          [ -f "$d/$l" ] || echo "死链: $f -> $l"; done; done
+      ```
+- [ ] **禁止项零命中**：
+      ```bash
+      find . \( -name "*.log" -o -name "*_test.exe" -o -name "inference.*" -o -name "*.ttf" \) \
+        -o -type d \( -name engines -o -name runtime \)
+      ```
+- [ ] **exe 内嵌图标已生效**：解析 PE 的 `.rsrc` 段虚拟大小，嵌了图标应为几百 KB
+      （与 `assets/icon.ico` 同量级），没嵌只剩几 KB 空壳。**不要**用「exe 里能搜到
+      `ICON` 字样」当证据——那是误判来源。
+- [ ] **包内图标与仓库源同源**：`assets/icon.ico` 的 MD5 应与 `assets/icons/icon.ico` 一致
+      （两者不同源会导致托盘静默用错图，见 §1 图标说明）。
 - [ ] 解压到**不含中文和空格**的路径，双击 `OCR_qf.exe` 能起来。
 - [ ] 识别一张图，确认 onnx 引擎工作（默认引擎应为 Onnx，不是 Tiny）。
+- [ ] **三处图标肉眼核对**：资源管理器、任务栏/标题栏、系统托盘均显示新图标。
+      若某处仍是默认图，先清 Windows 图标缓存（`ie4uinit -show`）再下结论。
 - [ ] 确认 exe 同目录**没有**生成 `OCR_qf_diagnose.log`（除非 `diag.enabled=1`）。
 - [ ] 确认 `config.ini` 里没有本机路径。
 
