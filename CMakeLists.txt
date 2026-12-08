@@ -122,8 +122,8 @@ add_custom_command(TARGET OCR_qf POST_BUILD
     VERBATIM
 )
 
-# WinHTTP（翻译后端）、shell32（CommandLineToArgvW）、GDI+（截图剪贴板）、OpenCV world（OnnxEngine）
-target_link_libraries(OCR_qf PRIVATE winhttp shell32 ${OCRQF_OPENCV_LIB})
+# WinHTTP（翻译后端）、shell32（CommandLineToArgvW）、GDI+（截图剪贴板 + 托盘图标）、OpenCV world（OnnxEngine）
+target_link_libraries(OCR_qf PRIVATE winhttp shell32 gdiplus ${OCRQF_OPENCV_LIB})
 
 # 右键菜单无需管理员权限（uac manifest 由 SDK 处理）
 

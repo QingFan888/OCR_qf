@@ -24,6 +24,7 @@
 // windows.h 提前完整包含（SDK 头以 WIN32_LEAN_AND_MEAN 引入，但本文件自包含 Win32 符号）。
 #include <windows.h>
 #include <shellapi.h>
+#include <gdiplus.h>
 #include <string>
 #include <atomic>
 
@@ -82,9 +83,69 @@ std::wstring resolveIconPathW(const std::string& path) {
 
 HICON LoadTrayIcon(const std::string& path) {
     const std::wstring wpath = resolveIconPathW(path);
+    // 尝试加载 .ico 格式（IMAGE_ICON 原生支持）
     HICON icon = reinterpret_cast<HICON>(
         LoadImageW(nullptr, wpath.c_str(), IMAGE_ICON, 0, 0,
                    LR_LOADFROMFILE | LR_DEFAULTSIZE));
+    if (!icon) {
+        // .ico 加载失败，尝试用 GDI+ 加载 PNG 并转 HICON
+        // GDI+ 原生支持 PNG，且能正确处理 alpha 通道
+        Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+        ULONG_PTR gdiplusToken;
+        Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, nullptr);
+        
+        Gdiplus::Bitmap* bmp = Gdiplus::Bitmap::FromFile(wpath.c_str());
+        if (bmp != nullptr) {
+            // 获取位图尺寸
+            INT width = bmp->GetWidth();
+            INT height = bmp->GetHeight();
+            
+            // 创建 32 位 DIB（带 alpha）
+            HDC hdcScreen = GetDC(nullptr);
+            HDC hdcMem = CreateCompatibleDC(hdcScreen);
+            BITMAPV5HEADER bi{};
+            bi.bV5Size = sizeof(bi);
+            bi.bV5Width = width;
+            bi.bV5Height = -height;  //  top-down
+            bi.bV5Planes = 1;
+            bi.bV5BitCount = 32;
+            bi.bV5Compression = BI_BITFIELDS;
+            bi.bV5RedMask = 0x00FF0000;
+            bi.bV5GreenMask = 0x0000FF00;
+            bi.bV5BlueMask = 0x000000FF;
+            bi.bV5AlphaMask = 0xFF000000;
+            
+            void* bits = nullptr;
+            HBITMAP hbmColor = CreateDIBSection(hdcScreen, (BITMAPINFO*)&bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (hbmColor) {
+                HGDIOBJ hbmOld = SelectObject(hdcMem, hbmColor);
+                // 用 GDI+ 绘制到位图
+                Gdiplus::Graphics graphics(hdcMem);
+                graphics.DrawImage(bmp, 0, 0, width, height);
+                SelectObject(hdcMem, hbmOld);
+                
+                // 创建掩码（全白 = 完全可见）
+                HBITMAP hbmMask = CreateBitmap(width, height, 1, 1, nullptr);
+                HDC hdcMask = CreateCompatibleDC(hdcScreen);
+                HGDIOBJ hbmMaskOld = SelectObject(hdcMask, hbmMask);
+                PatBlt(hdcMask, 0, 0, width, height, WHITENESS);
+                SelectObject(hdcMask, hbmMaskOld);
+                DeleteDC(hdcMask);
+                
+                // 创建图标
+                ICONINFO ii{};
+                ii.fIcon = TRUE;
+                ii.hbmColor = hbmColor;
+                ii.hbmMask = hbmMask;
+                icon = CreateIconIndirect(&ii);
+                // CreateIconIndirect 拥有 hbmColor 和 hbmMask，不要手动删除
+            }
+            DeleteDC(hdcMem);
+            ReleaseDC(nullptr, hdcScreen);
+            delete bmp;
+        }
+        Gdiplus::GdiplusShutdown(gdiplusToken);
+    }
     if (!icon) {
         // 回退到系统默认图标，保证托盘始终可见。
         // IDI_APPLICATION 本质是 MAKEINTRESOURCE(0x7F00)（LPSTR），与 LoadIconW 的
