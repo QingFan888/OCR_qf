@@ -34,3 +34,8 @@ engines/paddle/onnxruntime.dll
 engines/paddle/paddle2onnx.dll
 engines/paddle/models/*/*.pdiparams
 engines/paddle/models/*/*.pdmodel
+
+# 用户运行时配置（2026-12-08，P2-SEC3）：含 translate.online_api_key /
+# ai.api_key 等敏感字段，绝不入库；首次运行由程序从 config.example.ini
+# 复制生成。仓库内只保留模板 config.example.ini。
+/config.ini

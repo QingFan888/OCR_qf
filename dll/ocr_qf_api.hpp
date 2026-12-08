@@ -72,7 +72,8 @@ OQR_API int ocr_qf_translate(const char* text, const char* src_lang,
                              char* out, size_t out_size, size_t* out_len);
 
 // ── 杂项 ──
-// 版本 JSON（如 {"tool":"ocr_qf_dll","version":"1.0.0"}），写入 out。
+// 版本 JSON（如 {"tool":"ocr_qf_dll","version":"v1.0.3"}），写入 out。
+// 版本号来自 kAppVersion（config/app_config.hpp），与 GUI/CLI 同源。
 OQR_API int ocr_qf_version(char* out, size_t out_size);
 
 // 最近一次错误描述（UTF-8）。指针仅在下次调用前有效，需自行拷贝。

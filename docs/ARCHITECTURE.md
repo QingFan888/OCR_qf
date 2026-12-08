@@ -38,17 +38,17 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 | 层 | 内容 | 说明 |
 |---|---|---|
-| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，41 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用 |
-| **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥） |
+| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项/TLS 开关），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，43 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用。`config.ini` 不入库（含 api_key），仓库只留 `config.example.ini` 模板 |
+| **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥；请求级配置经 `recognize/translate` 参数传入，不污染基线，并发隔离） |
 | **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
-| **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*`（分块几何）、`enhance_crop.hpp`（增强预处理）纯逻辑辅助 |
+| **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*`（分块几何）、`enhance_crop.hpp`（增强预处理）纯逻辑辅助；`core/pipe_reader.*`（带超时管道读，防子进程卡死）、`core/pipe_utils.*`（base64/utf8ToWide 共享实现） |
 | **后处理** | `core/types.hpp`、`core/text_fix.cpp` | `OcrResult`（阅读顺序排序 `sortInReadingOrder`、分段渲染 `buildSegmented`）、`looksLikeOneForEll`（l/1 混淆检测） |
 | **纯逻辑单元** | `core/ctc_decode.hpp`、`core/refine_crop.hpp`、`core/refine_select.hpp`、`core/block_dedup.hpp` | 从 `ort_engine.cpp` 抽出的无 ORT/UI 依赖单元：CTC 解码、refine 放大裁剪几何、二次识别候选选择/合并、文本级去重；各有独立测试目标 |
 | **外壳层** | `app/`（GUI）、`cli/`、`http/`、`dll/` | 四种形态各自的入口，复用核心层 |
 
 ### 2.1 配置键（`config/app_config.cpp`）
 
-`AppConfig` 共 41 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
+`AppConfig` 共 43 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
 
 | 分组 | key | 说明 |
 |---|---|---|
@@ -59,10 +59,13 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | 识别 | `rec.refine`、`rec.refine_threshold`、`rec.enhance` | onnx 低置信度二次识别开关（默认关）与阈值（默认 0.75，0.1~0.99）；二次识别 crop 的灰度化 + CLAHE 增强预处理开关（默认关，需配合 `rec.refine=1`） |
 | 性能 | `rec.intra_threads`、`rec.graph_opt` | onnx 会话选项：推理线程数（0=自动）与图优化等级（0=ORT_ALL，1=ORT_EXTENDED）；改后需重启引擎 |
 | 外部入口 | `external.*` | CLI/HTTP/DLL 开关 + HTTP 端口/绑定地址 |
+| 安全 | `security.allow_invalid_cert` | TLS 证书校验放宽开关（默认 `0`=严格校验；`1` 仅企业代理/自签场景，只影响 HTTPS。P0-SEC1 修复：旧代码无条件忽略证书错误） |
 
 > **路径不污染原则**（见 `docs/decisions-engine-path.md`）：`cfg` 保留**原始相对值**；仅在真正需要绝对路径处（引擎可用性检测、`doWork` 启动引擎）用 `resolvedEnginePaths()` 临时解析。`saveConfig` 永远写相对值，config.ini 不被绝对路径污染，目录搬迁后仍可用。
 
-> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、字号/toast 等），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（52 断言）。
+> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、字号/toast 等），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（56 断言）。
+>
+> **配置不入库**（2026-12-08，P2-SEC3）：`config.ini` 含 API key 敏感字段，已从 git 跟踪移除（`.gitignore` 忽略 `/config.ini`），仓库只保留 `config.example.ini` 模板；历史提交从未包含非空 key，无泄露记录。
 
 ---
 

@@ -42,6 +42,8 @@ add_executable(OCR_qf
     core/translator.cpp
     core/text_fix.cpp
     core/cli_utils.cpp     # resolveVenvPython（GUI 与 CLI/DLL 共用 Python 解释器解析）
+    core/pipe_reader.cpp   # 带超时的子进程管道读取（paddle/tiny 防卡死，P0-REL1/REL2）
+    core/pipe_utils.cpp    # base64/utf8ToWide/appendUtf8 共享实现（P2-MAINT1）
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
     engines/ai/ai_engine.cpp
@@ -91,6 +93,8 @@ add_executable(ocr_qf_cli
     core/translator.cpp
     core/cli_utils.cpp
     core/text_fix.cpp
+    core/pipe_reader.cpp
+    core/pipe_utils.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -113,6 +117,8 @@ add_executable(ocr_qf_http
     core/translator.cpp
     core/cli_utils.cpp
     core/text_fix.cpp
+    core/pipe_reader.cpp
+    core/pipe_utils.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -135,6 +141,8 @@ add_library(ocr_qf_api SHARED
     core/translator.cpp
     core/cli_utils.cpp
     core/text_fix.cpp
+    core/pipe_reader.cpp
+    core/pipe_utils.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp
@@ -183,6 +191,8 @@ add_executable(ocr_qf_bench
     core/translator.cpp
     core/cli_utils.cpp
     core/text_fix.cpp
+    core/pipe_reader.cpp
+    core/pipe_utils.cpp
     config/app_config.cpp
     engines/tiny/tiny_engine.cpp
     engines/paddle/paddle_engine.cpp

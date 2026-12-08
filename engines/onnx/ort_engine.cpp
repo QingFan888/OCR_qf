@@ -77,6 +77,39 @@ std::wstring toWide(const std::string& s) {
     return w;
 }
 
+// ── det 归一化（2026-12-08，P2-PERF1 向量化）──
+// 旧实现逐像素 at<Vec3b> 取像素 + 3 次除/减，每像素约 9 次浮点运算且
+// at<> 带边界检查，1200px 级大图单次归一化可达数十毫秒。
+// 新实现：
+//   1. 预计算仿射系数 (v * scale - mean) / std = v * a + b，消除逐像素除法；
+//   2. cv::split 拆 BGR 三通道 + cv::Mat::convertTo 整通道仿射变换
+//      （OpenCV 内部按 SIMD 批处理，无逐像素开销）；
+//   3. 逐通道 memcpy 进 CHW 平面（平面间无交叉，内存拷贝即可）。
+// 通道顺序与旧实现严格一致：chw 平面 0=R, 1=G, 2=B（旧代码 px[2]=R、
+// px[1]=G、px[0]=B），split 的 BGR 序经 kChIdx 映射后写入。
+// 数值上与旧实现等价（kDetScale 转 float 引入约 1e-7 相对误差，
+// 远在 det 二值化阈值 0.2 的容忍范围内）。
+void detNormalizeCHW(const cv::Mat& bgr, std::vector<float>& chw) {
+    const int nh = bgr.rows, nw = bgr.cols;
+    const size_t plane = static_cast<size_t>(nh) * nw;
+    chw.assign(3 * plane, 0.0f);
+    cv::Mat planes[3];
+    cv::split(bgr, planes); // planes[0]=B, [1]=G, [2]=R
+    // 仿射系数：v * (scale/std_c) - mean_c/std_c（按 RGB 通道序）
+    static const float kA[3] = { static_cast<float>(kDetScale) / kStd[0],
+                                 static_cast<float>(kDetScale) / kStd[1],
+                                 static_cast<float>(kDetScale) / kStd[2] };
+    static const float kB[3] = { -kMean[0] / kStd[0], -kMean[1] / kStd[1], -kMean[2] / kStd[2] };
+    // split 的 BGR 序 → CHW 的 RGB 序：chw 平面 0 取 R(planes[2])、
+    // 平面 1 取 G(planes[1])、平面 2 取 B(planes[0])。
+    static const int kChIdx[3] = { 2, 1, 0 };
+    for (int c = 0; c < 3; ++c) {
+        cv::Mat f;
+        planes[kChIdx[c]].convertTo(f, CV_32F, kA[c], kB[c]);
+        std::memcpy(chw.data() + c * plane, f.data, plane * sizeof(float));
+    }
+}
+
 // det resize（paddlex resize_image_type0, limit_type="max", round-to-32）
 OnnxEngine::DetResize detResize(int h, int w) {
     double ratio = 1.0;
@@ -462,15 +495,9 @@ bool OnnxEngine::detectOneTile(const det_tile::TileRect& tile, const cv::Mat& im
     const cv::Mat& r = needResize ? resized : sub;
     int nh = r.rows, nw = r.cols;
 
-    // 3. normalize（HWC→CHW，BGR→RGB）+ ORT det
-    std::vector<float> chw(static_cast<size_t>(3) * nh * nw);
-    for (int y = 0; y < nh; ++y)
-        for (int x = 0; x < nw; ++x) {
-            cv::Vec3b px = r.at<cv::Vec3b>(y, x);
-            chw[0 * nh * nw + y * nw + x] = (static_cast<float>(px[2]) * kDetScale - kMean[0]) / kStd[0];
-            chw[1 * nh * nw + y * nw + x] = (static_cast<float>(px[1]) * kDetScale - kMean[1]) / kStd[1];
-            chw[2 * nh * nw + y * nw + x] = (static_cast<float>(px[0]) * kDetScale - kMean[2]) / kStd[2];
-        }
+    // 3. normalize（HWC→CHW，BGR→RGB）+ ORT det（向量化，P2-PERF1）
+    std::vector<float> chw;
+    detNormalizeCHW(r, chw);
     OrtValue* detOut = runSession(detSession_, chw.data(), chw.size() * sizeof(float),
                                   {1, 3, nh, nw});
     if (!detOut) return false;
@@ -777,15 +804,10 @@ OcrResult OnnxEngine::recognize(const std::vector<unsigned char>& image_data) {
         cv::resize(img, resized, cv::Size(rs.nw, rs.nh), 0, 0, cv::INTER_LINEAR);
 
         int nh = rs.nh, nw = rs.nw;
-        std::vector<float> chw(static_cast<size_t>(3) * nh * nw);
         const cv::Mat& r = resized;
-        for (int y = 0; y < nh; ++y)
-            for (int x = 0; x < nw; ++x) {
-                cv::Vec3b px = r.at<cv::Vec3b>(y, x);
-                chw[0 * nh * nw + y * nw + x] = (static_cast<float>(px[2]) * kDetScale - kMean[0]) / kStd[0];
-                chw[1 * nh * nw + y * nw + x] = (static_cast<float>(px[1]) * kDetScale - kMean[1]) / kStd[1];
-                chw[2 * nh * nw + y * nw + x] = (static_cast<float>(px[0]) * kDetScale - kMean[2]) / kStd[2];
-            }
+        // normalize（HWC→CHW，BGR→RGB）：向量化实现（P2-PERF1）
+        std::vector<float> chw;
+        detNormalizeCHW(r, chw);
 
         // ORT det（dataLen 为字节数 = 元素数 * sizeof(float)）
         OrtValue* detOut = runSession(detSession_, chw.data(), chw.size() * sizeof(float),

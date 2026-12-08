@@ -276,8 +276,9 @@ else:
 ### 5.1 配置
 
 - 四者默认都读 **自身所在目录**（exe 目录 / DLL 目录）的 `config.ini`；CLI/HTTP 可用 `--config` 覆盖，DLL 在 `ocr_qf_init` 时传入路径，GUI 读 exe 目录。
+- **config.ini 不入库**：含 `translate.online_api_key` / `ai.api_key` 等敏感字段，仓库只保留 `config.example.ini` 模板（`.gitignore` 已忽略 `/config.ini`）；首次运行程序会按默认值生成，或从模板复制后修改。
 - 相对路径（引擎、模型、Python、onnx）一律按自身目录解析（`resolvePath(baseDir, value)`），从任意工作目录启动都能找到依赖。
-- Python 回退：`runtime/python/Scripts/python.exe` 优先，缺失时回退 `E:/Functional/ppocr_venv/Scripts/python.exe`。
+- Python 回退：`runtime/python/Scripts/python.exe` 优先，缺失时回退 `paths.venv_python` 配置值（相对路径按 exe 目录解析；不再硬编码机器专属绝对路径）。
 - **onnx 路径**：`paths.onnx_model_dir`（含 `det/det.onnx` + `rec/rec.onnx`）与 `paths.onnx_runtime`（`onnxruntime.dll` 路径，空时按 `runtime/onnxruntime.dll`、`engines/onnx/runtime/onnxruntime.dll`、`onnxruntime.dll` 自动探测）。
 - 配置均不热更新：CLI 一次性进程无此问题；HTTP 改配置需重启；DLL 需 `shutdown` + `init` 重载。
 - **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`（默认 `1`）；`external.http.port`（默认 `8080`）/ `external.http.bind`（默认 `127.0.0.1`）。
@@ -312,6 +313,7 @@ else:
 | `paths.venv_python` | Tiny 引擎 Python 解释器（默认 `runtime/python/Scripts/python.exe`） |
 | `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled` | 外部入口开关（`1` = 开） |
 | `external.http.port` / `external.http.bind` | HTTP 监听端口 / 绑定地址 |
+| `security.allow_invalid_cert` | TLS 证书校验放宽开关（`0` = 默认严格校验，防中间人截获 API key；`1` = 仅企业代理/自签场景放宽，只影响 HTTPS） |
 | `translate.*` / `ai.*` | 各翻译后端与 AI 服务商参数（URL / Key / 模型名） |
 
 ### 5.2 统一错误码 / 状态体系
@@ -547,7 +549,8 @@ int  ocr_qf_translate(const char* text, const char* src_lang, const char* tgt_la
 
 // ── 杂项 ──
 int  ocr_qf_version(char* out, size_t out_size);
-// 版本 JSON，如 {"tool":"ocr_qf_dll","version":"1.0.0"}。
+// 版本 JSON，如 {"tool":"ocr_qf_dll","version":"v1.0.3"}。
+// 版本号来自 kAppVersion（config/app_config.hpp），与 GUI/CLI 同源。
 
 const char* ocr_qf_last_error(void);
 // 最近一次错误描述（UTF-8）。指针仅在下次调用前有效，需自行拷贝。

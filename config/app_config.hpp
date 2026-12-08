@@ -84,6 +84,13 @@ struct AppConfig {
     std::string local_http_url, local_http_model;
     std::string llamacpp_exe, llamacpp_model;
     std::string ai_api_url, ai_api_key, ai_model;
+    // ── TLS 证书校验开关（2026-12-08，P0-SEC1）──
+    // 旧代码对所有 HTTPS 请求无条件设置 SECURITY_FLAG_IGNORE_UNKNOWN_CA|
+    // CERT_DATE_INVALID|CERT_CN_INVALID，等于全局禁用证书校验：
+    // 中间人可伪造证书截获 api_key（翻译在线 API / AI OCR 均携带 Bearer key）。
+    // 现在默认严格校验（false）；仅当用户明确配置 security.allow_invalid_cert=1
+    //（企业代理/自签证书场景）才放宽，且只对 HTTPS 生效（http:// 无证书概念）。
+    bool allow_invalid_cert = false;
     // ── 外部入口开关（由 UI「外部入口」设置页控制）──
     // 关闭后：统一入口 OCR_qf.exe 拒绝分发到对应形态；DLL 的 ocr_qf_init 拒绝初始化。
     // 默认全部开启，保证旧 config.ini（无这些键）行为不变。

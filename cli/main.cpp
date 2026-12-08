@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "config/app_config.hpp"   // kAppVersion：版本号单一来源（P2-MAINT5）
 #include "core/session.hpp"
 
 namespace {
@@ -155,7 +156,9 @@ int main(int argc, char** argv) {
     if (!parseArgs(argc, argv, opt)) return 2;
     if (opt.wantHelp)  { printHelp(); return 0; }
     if (opt.wantVersion) {
-        ocr_qf::cli::printJson("{\"tool\":\"ocr_qf_cli\",\"version\":\"1.0.0\"}");
+        // 版本号引用 kAppVersion（config/app_config.hpp），与 GUI 水印同源
+        ocr_qf::cli::printJson("{\"tool\":\"ocr_qf_cli\",\"version\":\""
+            + std::string(ocr_qf::kAppVersion) + "\"}");
         return 0;
     }
 

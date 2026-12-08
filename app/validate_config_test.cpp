@@ -266,6 +266,30 @@ int main() {
         std::remove(iniPath2.c_str());
     }
 
+    // ── 用例 13：security.allow_invalid_cert 开关（2026-12-08，P0-SEC1）──
+    // 默认 false（严格校验）；显式 1 落盘后 round-trip 稳定为 true。
+    {
+        AppConfig c;
+        check(c.allow_invalid_cert == false,
+              "case13: default allow_invalid_cert is false (strict TLS)");
+        c.allow_invalid_cert = true;
+        saveConfig(iniPath, c);
+        AppConfig back;
+        loadConfig(iniPath, back);
+        check(back.allow_invalid_cert == true,
+              "case13b: saved allow_invalid_cert=1 round-trips to true");
+        writeIni(iniPath, "security.allow_invalid_cert=0\n");
+        AppConfig back2;
+        loadConfig(iniPath, back2);
+        check(back2.allow_invalid_cert == false,
+              "case13c: explicit 0 -> false (strict TLS)");
+        writeIni(iniPath, "security.allow_invalid_cert=1\n");
+        AppConfig back3;
+        loadConfig(iniPath, back3);
+        check(back3.allow_invalid_cert == true,
+              "case13d: explicit 1 -> true (user opted in)");
+    }
+
     std::remove(iniPath.c_str());
     std::printf("\n=== %d failure(s) ===\n", g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -1,6 +1,7 @@
 // engines/tiny/tiny_engine.cpp
 // PP-OCRv6_tiny 引擎实现：stdin/stdout 逐行 JSON 协议
 #include "tiny_engine.hpp"
+#include "../../core/pipe_utils.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -8,30 +9,9 @@
 namespace ocr_qf {
 namespace {
 
-std::wstring toWide(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
-    return w;
-}
-
-void appendUtf8(std::string& out, unsigned int cp) {
-    if (cp < 0x80) out += static_cast<char>(cp);
-    else if (cp < 0x800) {
-        out += static_cast<char>(0xC0 | (cp >> 6));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-        out += static_cast<char>(0xE0 | (cp >> 12));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else {
-        out += static_cast<char>(0xF0 | (cp >> 18));
-        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    }
-}
+// 注：base64Encode / appendUtf8 / utf8ToWide 已收敛到 core/pipe_utils
+//（P2-MAINT1，消除 paddle/tiny/ai/translators 四处重复），本文件只保留
+// tiny 协议特有的 JSON 解析（jsonStr/jsonCode/jsonArray/parseBlocks）。
 
 std::string jsonStr(const std::string& json, const std::string& key) {
     std::string pat = "\"" + key + "\":";
@@ -125,25 +105,6 @@ std::vector<OcrBlock> parseBlocks(const std::string& arr) {
 
 } // namespace
 
-std::string TinyEngine::base64Encode(const std::vector<unsigned char>& data) {
-    static const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    size_t i = 0;
-    for (; i + 2 < data.size(); i += 3) {
-        unsigned int v = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
-        out += tbl[(v >> 18) & 63]; out += tbl[(v >> 12) & 63];
-        out += tbl[(v >> 6) & 63];  out += tbl[v & 63];
-    }
-    if (i < data.size()) {
-        unsigned int v = data[i] << 16;
-        if (i + 1 < data.size()) v |= data[i + 1] << 8;
-        out += tbl[(v >> 18) & 63]; out += tbl[(v >> 12) & 63];
-        out += (i + 1 < data.size()) ? tbl[(v >> 6) & 63] : '=';
-        out += '=';
-    }
-    return out;
-}
-
 TinyEngine::~TinyEngine() { stop(); }
 
 bool TinyEngine::sendLine(const std::string& line) {
@@ -153,20 +114,19 @@ bool TinyEngine::sendLine(const std::string& line) {
     return WriteFile(hStdIn_, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) != 0;
 }
 
-std::string TinyEngine::readLine() {
-    std::string out;
-    char c; DWORD n = 0;
-    while (hStdOut_ && ReadFile(hStdOut_, &c, 1, &n, nullptr) && n > 0) {
-        if (c == '\n') break;
-        out += c;
-    }
-    return out;
+// 带超时读一行：委托 core/pipe_reader::readLineTimed（等待依据进程句柄）。
+// 返回 false 表示未读到完整行：*timeout=true 为超时（worker 卡死），
+// false 为管道断开/worker 退出。调用方据此终止 worker。
+bool TinyEngine::readLineTimed(std::string& out, DWORD timeoutMs, bool* timeout) {
+    PipeReadStatus st = ::ocr_qf::readLineTimed(hStdOut_, hProcess_, out, timeoutMs);
+    if (timeout) *timeout = (st == PipeReadStatus::Timeout);
+    return st == PipeReadStatus::Ok;
 }
 
 bool TinyEngine::start(const AppConfig& cfg) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (running_) return true;
-    std::wstring cmd = L"\"" + toWide(cfg.venv_python) + L"\" \"" + toWide(cfg.tiny_worker) + L"\"";
+    std::wstring cmd = L"\"" + utf8ToWide(cfg.venv_python) + L"\" \"" + utf8ToWide(cfg.tiny_worker) + L"\"";
     SECURITY_ATTRIBUTES sa{}; sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
     HANDLE rin = nullptr, win = nullptr, rout = nullptr, wout = nullptr;
     if (!CreatePipe(&rin, &win, &sa, 0)) return false;
@@ -191,7 +151,13 @@ bool TinyEngine::start(const AppConfig& cfg) {
     // 内置轻量运行时为 CPU 版 PaddlePaddle（无 CUDA），固定走 CPU。
     // 如需 GPU 加速，把 config.ini 的 venv_python 指向外部 GPU venv 即可。
     if (!sendLine("{\"cmd\":\"init\",\"config\":{\"device\":\"cpu\"}}")) { stop(); return false; }
-    if (jsonCode(readLine()) != 100) { stop(); return false; }
+    // 带超时等 init 响应：worker 启动/模型加载卡死时不再无限等待（P0-REL2）。
+    std::string resp;
+    bool timedOut = false;
+    if (!readLineTimed(resp, kInitTimeoutMs, &timedOut) || jsonCode(resp) != 100) {
+        stop();
+        return false;
+    }
     return true;
 }
 
@@ -203,7 +169,16 @@ OcrResult TinyEngine::recognize(const std::vector<unsigned char>& pngBytes) {
     if (!sendLine("{\"cmd\":\"ocr\",\"type\":\"base64\",\"data\":\"" + b64 + "\"}")) {
         r.error = "写入 worker 失败"; return r;
     }
-    std::string resp = readLine();
+    // 带超时读响应：worker 卡死（推理挂起/崩溃未关管道）时不再永久阻塞，
+    // 超时即终止 worker 并返回错误（P0-REL2）。
+    std::string resp;
+    bool timedOut = false;
+    if (!readLineTimed(resp, kRecognizeTimeoutMs, &timedOut)) {
+        stop();
+        r.error = timedOut ? "tiny worker 响应超时（进程已终止）"
+                           : "tiny worker 管道断开（进程可能已崩溃）";
+        return r;
+    }
     int code = jsonCode(resp);
     if (code == 101) { r.ok = true; return r; }
     if (code != 100) { r.error = "worker 返回码 " + std::to_string(code); return r; }

@@ -1,6 +1,7 @@
 // engines/ai/ai_engine.cpp
 // AI OCR 引擎：OpenAI 兼容 vision 接口（支持 OpenAI/豆包/Kimi/智谱/Ollama）
 #include "ai_engine.hpp"
+#include "../../core/pipe_utils.hpp"
 #include <windows.h>
 #include <winhttp.h>
 #include <sstream>
@@ -11,30 +12,9 @@
 namespace ocr_qf {
 namespace {
 
-std::wstring utf8ToWide(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
-    return w;
-}
-
-void appendUtf8(std::string& out, unsigned int cp) {
-    if (cp < 0x80) out += static_cast<char>(cp);
-    else if (cp < 0x800) {
-        out += static_cast<char>(0xC0 | (cp >> 6));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-        out += static_cast<char>(0xE0 | (cp >> 12));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else {
-        out += static_cast<char>(0xF0 | (cp >> 18));
-        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    }
-}
+// 注：base64Encode / appendUtf8 / utf8ToWide 已收敛到 core/pipe_utils
+//（P2-MAINT1，消除 paddle/tiny/ai/translators 四处重复），本文件只保留
+// AI 协议特有的 JSON 提取与 URL 解析。
 
 // 提取 JSON 字符串值（支持 \uXXXX；注意匹配最后一个 message.content 更简单，这里取第一个 content）
 std::string jsonString(const std::string& json, const std::string& key) {
@@ -60,25 +40,6 @@ std::string jsonString(const std::string& json, const std::string& key) {
             p += 2; continue;
         }
         out += c; ++p;
-    }
-    return out;
-}
-
-std::string base64Encode(const std::vector<unsigned char>& data) {
-    static const char* tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    size_t i = 0;
-    for (; i + 2 < data.size(); i += 3) {
-        unsigned int v = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
-        out += tbl[(v >> 18) & 63]; out += tbl[(v >> 12) & 63];
-        out += tbl[(v >> 6) & 63];  out += tbl[v & 63];
-    }
-    if (i < data.size()) {
-        unsigned int v = data[i] << 16;
-        if (i + 1 < data.size()) v |= data[i + 1] << 8;
-        out += tbl[(v >> 18) & 63]; out += tbl[(v >> 12) & 63];
-        out += (i + 1 < data.size()) ? tbl[(v >> 6) & 63] : '=';
-        out += '=';
     }
     return out;
 }
@@ -133,10 +94,16 @@ OcrResult AIEngine::recognize(const std::vector<unsigned char>& pngBytes) {
         r.error = "WinHttpOpenRequest 失败"; return r;
     }
     WinHttpSetTimeouts(hReq, 60000, 60000, 60000, 60000);
-    DWORD flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
-                  SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                  SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
-    WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
+    // P0-SEC1：默认严格校验 TLS 证书（请求携带 Bearer api_key，
+    // 旧代码无条件忽略证书错误可被中间人截获）。仅当用户显式配置
+    // security.allow_invalid_cert=1（企业代理/自签场景）且目标是 HTTPS
+    // 时才放宽。
+    if (cfg_.allow_invalid_cert && u.https) {
+        DWORD flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                      SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                      SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
+    }
     std::string headers = "Content-Type: application/json\r\n";
     if (!cfg_.ai_api_key.empty()) headers += "Authorization: Bearer " + cfg_.ai_api_key + "\r\n";
     std::wstring wh = utf8ToWide(headers);

@@ -253,6 +253,12 @@ SessionResult runOcrAndTranslate(const AppConfig& cfg,
 }
 
 // ════════════════════ 常驻会话（HTTP / DLL 用）════════════════════
+//
+// 配置分层（2026-12-08，P0-ARCH1）：
+//   · cfg_ 只存「基线配置」，由启动时的 setConfig 写入；
+//   · 请求级覆盖（engine/backend/语种）经 recognize/translate 的
+//     cfgOverride 参数传入，在锁内构造局部 effective 配置使用，
+//     绝不回写 cfg_——并发请求互不串扰。
 
 void OcrSession::setConfig(const AppConfig& cfg) {
     std::lock_guard<std::mutex> lk(mtx_);
@@ -263,6 +269,7 @@ bool OcrSession::ensureEngine() {
     std::lock_guard<std::mutex> lk(mtx_);
     if (!engine_) engine_ = createOcrEngine(cfg_);
     if (!engine_) return false;
+    engineName_ = engineName(cfg_);
     return engine_->start(cfg_);
 }
 
@@ -270,23 +277,32 @@ bool OcrSession::ensureTranslator() {
     std::lock_guard<std::mutex> lk(mtx_);
     if (!translator_) translator_ = createTranslator(cfg_);
     if (!translator_) return false;
+    translatorName_ = backendName(cfg_);
     return translator_->start(cfg_);
 }
 
-SessionResult OcrSession::recognize(const std::vector<unsigned char>& img) {
+SessionResult OcrSession::recognize(const std::vector<unsigned char>& img,
+                                    const AppConfig* cfgOverride) {
     SessionResult r;
     r.input = "image";
-    // 读配置快照（配置本身在 setConfig 时加锁写入，这里只读引用不再改）
-    r.engine = engineName(cfg_);
-    r.translate_backend = backendName(cfg_);
     r.timestamp = nowIso();
 
     const auto t0 = Clock::now();
     {
         // 整个识别过程串行化，保护常驻引擎不被并发访问
         std::lock_guard<std::mutex> lk(mtx_);
-        if (!engine_) engine_ = createOcrEngine(cfg_);
-        if (!engine_ || !engine_->start(cfg_)) {
+        // 有效配置 = 请求覆盖 ?? 基线；不回写 cfg_（并发隔离的关键）
+        const AppConfig& eff = cfgOverride ? *cfgOverride : cfg_;
+        r.engine = engineName(eff);
+        r.translate_backend = backendName(eff);
+
+        // 引擎按名字缓存：同名复用（常驻），不同名重建（HTTP 请求可切引擎）
+        if (!engine_ || engineName_ != r.engine) {
+            if (engine_) { engine_->stop(); engine_.reset(); }
+            engine_ = createOcrEngine(eff);
+            engineName_ = r.engine;
+        }
+        if (!engine_ || !engine_->start(eff)) {
             r.error = "OCR 引擎启动失败 (" + r.engine + ")";
             r.error_code = 4;
             r.total_ms = msSince(t0);
@@ -312,39 +328,40 @@ SessionResult OcrSession::recognize(const std::vector<unsigned char>& img) {
 
 SessionResult OcrSession::translate(const std::string& text,
                                     const std::string& src,
-                                    const std::string& tgt) {
+                                    const std::string& tgt,
+                                    const AppConfig* cfgOverride) {
     SessionResult r;
     r.input = "text";
-    r.engine = engineName(cfg_);
-    r.translate_backend = backendName(cfg_);
     r.original_text = text;
     r.timestamp = nowIso();
 
     const auto t0 = Clock::now();
     {
         std::lock_guard<std::mutex> lk(mtx_);
-        // src / tgt 覆盖只影响本次调用，写入 cfg_ 后翻译完成后还原
-        //（cfg_ 为会话级配置，不能被单次请求永久污染）
-        const std::string oldSrc = cfg_.source_lang;
-        const std::string oldTgt = cfg_.target_lang;
-        if (!src.empty()) cfg_.source_lang = src;
-        if (!tgt.empty()) cfg_.target_lang = tgt;
+        // 有效配置 = 请求覆盖 ?? 基线；src/tgt 只改局部 effective，
+        // 不写 cfg_（旧实现写 cfg_ 再还原，异常/并发下会污染基线）。
+        AppConfig eff = cfgOverride ? *cfgOverride : cfg_;
+        if (!src.empty()) eff.source_lang = src;
+        if (!tgt.empty()) eff.target_lang = tgt;
+        r.engine = engineName(eff);
+        r.translate_backend = backendName(eff);
 
-        if (!translator_) translator_ = createTranslator(cfg_);
-        if (!translator_ || !translator_->start(cfg_)) {
-            cfg_.source_lang = oldSrc;
-            cfg_.target_lang = oldTgt;
+        // 翻译器按后端名缓存：同后端复用（常驻），不同后端重建
+        //（翻译器构造/start 很轻——MyMemory 无状态、localhttp 仅存 URL）
+        if (!translator_ || translatorName_ != r.translate_backend) {
+            if (translator_) { translator_->stop(); translator_.reset(); }
+            translator_ = createTranslator(eff);
+            translatorName_ = r.translate_backend;
+        }
+        if (!translator_ || !translator_->start(eff)) {
             r.error = "翻译器启动失败";
             r.error_code = 6;
             r.total_ms = msSince(t0);
             return r;
         }
         const auto tTr = Clock::now();
-        TranslateResult res = translator_->translate(
-            text, cfg_.source_lang, cfg_.target_lang);
+        TranslateResult res = translator_->translate(text, eff.source_lang, eff.target_lang);
         r.translate_ms = msSince(tTr);
-        cfg_.source_lang = oldSrc;
-        cfg_.target_lang = oldTgt;
         if (!res.ok) {
             r.error = res.error;
             r.error_code = 6;
@@ -365,10 +382,12 @@ void OcrSession::shutdown() {
         engine_->stop();
         engine_.reset();
     }
+    engineName_.clear();
     if (translator_) {
         translator_->stop();
         translator_.reset();
     }
+    translatorName_.clear();
 }
 
 } // namespace ocr_qf

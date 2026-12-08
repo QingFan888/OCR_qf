@@ -233,7 +233,9 @@ std::string doOcr(const std::string& body, bool withTranslate) {
     std::vector<unsigned char> img = base64Decode(b64);
     if (img.empty()) return jsonError("image_base64 解码失败或为空", 400);
 
-    // 每个请求使用本地配置副本，避免并发修改全局配置（数据竞争）。
+    // 请求级配置：本地副本承载本请求的覆盖项（engine/语种/翻译开关），
+    // 经 recognize/translate 参数传入会话——不写全局基线配置，
+    // 并发请求互不串扰（2026-12-08，P0-ARCH1）。
     ocr_qf::AppConfig cfg = g_cfg;
 
     std::string eng = jsonField(body, "engine");
@@ -252,10 +254,7 @@ std::string doOcr(const std::string& body, bool withTranslate) {
     std::string tgt = jsonField(body, "target_lang");
     if (!tgt.empty()) cfg.target_lang = tgt;
 
-    // 设置本次会话配置（会话内部加锁，保护常驻引擎）
-    g_session.setConfig(cfg);
-
-    ocr_qf::SessionResult r = g_session.recognize(img);
+    ocr_qf::SessionResult r = g_session.recognize(img, &cfg);
     if (!r.ok) {
         int code = (r.error_code == 5) ? 500 : 500;
         return jsonError(r.error, code);
@@ -263,7 +262,7 @@ std::string doOcr(const std::string& body, bool withTranslate) {
 
     // 翻译：门面内部复用常驻翻译器，失败不覆盖识别结果
     if (translate && !r.original_text.empty()) {
-        ocr_qf::SessionResult t = g_session.translate(r.original_text, src, tgt);
+        ocr_qf::SessionResult t = g_session.translate(r.original_text, src, tgt, &cfg);
         r.translate_backend = t.translate_backend;
         r.translated_text = t.translated_text;
         r.translation_ok = t.translation_ok;
@@ -290,8 +289,8 @@ std::string doTranslate(const std::string& body) {
     std::string tgt = jsonField(body, "target_lang");
     if (!tgt.empty()) cfg.target_lang = tgt;
 
-    g_session.setConfig(cfg);
-    ocr_qf::SessionResult r = g_session.translate(text, src, tgt);
+    // 请求级配置经参数传入会话，不写全局基线（P0-ARCH1）
+    ocr_qf::SessionResult r = g_session.translate(text, src, tgt, &cfg);
 
     // 翻译失败：仍返回 502 错误响应（与原 HTTP 契约一致）
     if (!r.translation_ok) return jsonError("翻译失败: " + r.error, 502);

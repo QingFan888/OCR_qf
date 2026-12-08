@@ -1,6 +1,7 @@
 // engines/translate/translators.cpp
 // 四种翻译后端实现：MyMemory / 在线 API / 本地 HTTP / llama.cpp
 #include "translators.hpp"
+#include "../../core/pipe_utils.hpp"
 #include <windows.h>
 #include <winhttp.h>
 #include <sstream>
@@ -14,6 +15,10 @@ namespace {
 
 // ─────────── 通用工具 ───────────
 
+// 注：utf8ToWide / appendUtf8 已收敛到 core/pipe_utils（P2-MAINT1，
+// 消除 paddle/tiny/ai/translators 四处重复），本文件只保留翻译协议
+// 特有的 URL 编码与 JSON 提取。
+
 // URL percent 编码
 std::string urlEncode(const std::string& s) {
     std::ostringstream os;
@@ -26,33 +31,6 @@ std::string urlEncode(const std::string& s) {
         }
     }
     return os.str();
-}
-
-// UTF-8 字符串转宽字符（用于 WinHTTP）
-std::wstring utf8ToWide(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
-    return w;
-}
-
-// \uXXXX 转义还原为 UTF-8
-void appendUtf8(std::string& out, unsigned int cp) {
-    if (cp < 0x80) out += static_cast<char>(cp);
-    else if (cp < 0x800) {
-        out += static_cast<char>(0xC0 | (cp >> 6));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-        out += static_cast<char>(0xE0 | (cp >> 12));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else {
-        out += static_cast<char>(0xF0 | (cp >> 18));
-        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    }
 }
 
 // 从 JSON 中提取字符串值（支持 \uXXXX）
@@ -134,10 +112,14 @@ UrlParts parseUrl(const std::string& url) {
     return u;
 }
 
-// HTTP 请求（GET/POST）；headers 为 null 表示无额外头
+// HTTP 请求（GET/POST）；headers 为 null 表示无额外头。
+// allowInvalidCert：是否放宽 TLS 证书校验（仅对 https 生效）。
+// 默认 false=严格校验（P0-SEC1：旧代码无条件忽略证书错误，
+// 中间人可伪造证书截获 Authorization 头里的 api_key）。
+// 企业代理/自签证书场景由配置 security.allow_invalid_cert=1 显式开启。
 std::string httpRequest(const std::string& url, const std::string& method,
                         const std::string& body, const std::string& headers,
-                        int timeoutMs = 20000) {
+                        int timeoutMs = 20000, bool allowInvalidCert = false) {
     UrlParts u = parseUrl(url);
     HINTERNET hOpen = WinHttpOpen(L"OCR_qf/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -150,11 +132,14 @@ std::string httpRequest(const std::string& url, const std::string& method,
     if (!hReq) { WinHttpCloseHandle(hConn); WinHttpCloseHandle(hOpen); return ""; }
 
     WinHttpSetTimeouts(hReq, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
-    // 忽略证书错误（企业代理/自签场景），保证可用性
-    DWORD flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
-                  SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                  SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
-    WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
+    // 仅当用户显式允许且目标是 HTTPS 时才放宽证书校验；
+    // 否则保持 WinHTTP 默认严格校验（证书链/有效期/域名全部验证）。
+    if (allowInvalidCert && u.https) {
+        DWORD flags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                      SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                      SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+        WinHttpSetOption(hReq, WINHTTP_OPTION_SECURITY_FLAGS, &flags, sizeof(flags));
+    }
 
     std::wstring wh = utf8ToWide(headers);
     LPCWSTR hdrv = headers.empty() ? nullptr : wh.c_str();
@@ -184,7 +169,8 @@ std::string httpRequest(const std::string& url, const std::string& method,
 // OpenAI 兼容 chat/completions 调用（在线 API / 本地 HTTP 共用）
 TranslateResult openAiChat(const std::string& url, const std::string& apiKey,
                            const std::string& model, const std::string& prompt,
-                           const std::string& text, const std::string& tgt) {
+                           const std::string& text, const std::string& tgt,
+                           bool allowInvalidCert = false) {
     TranslateResult r;
     std::string sys = "You are a translator. Translate the user's text into " + tgt
                     + ". Output ONLY the translation, no explanation.";
@@ -199,7 +185,7 @@ TranslateResult openAiChat(const std::string& url, const std::string& apiKey,
         + "\"},{\"role\":\"user\",\"content\":\"" + esc + "\"}],\"temperature\":0}";
     std::string headers = "Content-Type: application/json\r\n";
     if (!apiKey.empty()) headers += "Authorization: Bearer " + apiKey + "\r\n";
-    std::string resp = httpRequest(url, "POST", body, headers, 60000);
+    std::string resp = httpRequest(url, "POST", body, headers, 60000, allowInvalidCert);
     if (resp.empty()) { r.error = "HTTP 请求失败或超时"; return r; }
     std::string content = jsonGetString(resp, "content");
     if (content.empty()) { r.error = "响应中未找到 content"; return r; }
@@ -229,7 +215,8 @@ TranslateResult MyMemoryTranslator::translate(const std::string& text,
     for (const auto& ch : chunks) {
         std::string url = "https://api.mymemory.translated.net/get?q=" + urlEncode(ch)
                         + "&langpair=" + urlEncode(srcPart) + "|" + urlEncode(tgt);
-        std::string resp = httpRequest(url, "GET", "", "");
+        // P0-SEC1：默认严格校验证书；仅用户显式配置时放宽
+        std::string resp = httpRequest(url, "GET", "", "", 20000, cfg_.allow_invalid_cert);
         if (resp.empty()) { r.error = "MyMemory 请求失败（网络错误或超时）"; return r; }
         int status = jsonGetNumber(resp, "responseStatus");
         if (status == 429) {
@@ -259,8 +246,9 @@ void OnlineApiTranslator::stop() {}
 TranslateResult OnlineApiTranslator::translate(const std::string& text,
                                                const std::string&,
                                                const std::string& tgt) {
+    // P0-SEC1：在线 API 携带 Bearer key，默认严格校验证书
     return openAiChat(cfg_.online_api_url, cfg_.online_api_key, cfg_.ai_model,
-                      "translate", text, tgt);
+                      "translate", text, tgt, cfg_.allow_invalid_cert);
 }
 
 // ─────────── 本地 HTTP ───────────

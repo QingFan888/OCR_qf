@@ -231,6 +231,10 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.ai_api_key = val;
         } else if (key == "ai.model") {
             cfg.ai_model = val;
+        } else if (key == "security.allow_invalid_cert") {
+            // TLS 证书校验放宽开关（P0-SEC1）。默认 false=严格校验；
+            // 仅企业代理/自签场景显式写 1 才放宽（只影响 HTTPS 请求）。
+            cfg.allow_invalid_cert = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "external.cli.enabled") {
             cfg.external_cli = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "external.http.enabled") {
@@ -249,7 +253,7 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
     return true;
 }
 
-// 将配置写入 key=value 文本文件（全部 42 个 key）
+// 将配置写入 key=value 文本文件（全部 43 个 key，含 security.allow_invalid_cert）
 bool saveConfig(const std::string& path, const AppConfig& cfg) {
     std::ofstream fout(path);
     if (!fout) return false;
@@ -297,6 +301,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "ai.api_url=" << safe.ai_api_url << "\n";
     fout << "ai.api_key=" << safe.ai_api_key << "\n";
     fout << "ai.model=" << safe.ai_model << "\n";
+    fout << "security.allow_invalid_cert=" << (safe.allow_invalid_cert ? "1" : "0") << "\n";
     fout << "external.cli.enabled=" << (safe.external_cli ? "1" : "0") << "\n";
     fout << "external.http.enabled=" << (safe.external_http ? "1" : "0") << "\n";
     fout << "external.dll.enabled=" << (safe.external_dll ? "1" : "0") << "\n";

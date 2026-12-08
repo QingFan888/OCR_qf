@@ -75,22 +75,37 @@ std::string toJson(const SessionResult& r);
 std::string toTranslateJson(const SessionResult& r);
 
 // ─── 常驻会话：HTTP / DLL 复用，避免反复启停引擎 ───
+//
+// 配置分层（2026-12-08，P0-ARCH1 修复）：
+//  · cfg_ 是「基线配置」：启动时 setConfig 一次（或显式更新）。
+//  · 请求级覆盖（engine / backend / 语种）不再经 setConfig 写入 cfg_，
+//    而是作为参数传给 recognize/translate——旧实现每个请求都
+//    setConfig(请求副本)，并发时后到请求的全量覆盖会串扰先到请求，
+//    且 translate 里「写 cfg_ 再还原」在异常/并发下会污染基线。
+//  · 实例常驻性：engine 按「引擎名」缓存，translate_backend 变化时
+//    重建翻译器（翻译器轻量，HTTP 每请求一次开销可忽略）。
 class OcrSession {
     std::unique_ptr<IOcrEngine> engine_;
     std::unique_ptr<ITranslator> translator_;
+    std::string engineName_;      // 已创建引擎的名字（判重建）
+    std::string translatorName_; // 已创建翻译器的名字（判重建）
     std::mutex mtx_;
     AppConfig cfg_;
 
 public:
     OcrSession() = default;
     ~OcrSession() = default;
+    // 设置基线配置（仅启动时调用一次；请求级覆盖走 recognize/translate 参数）
     void setConfig(const AppConfig& cfg);
     const AppConfig& config() const { return cfg_; }
     bool ensureEngine();
     bool ensureTranslator();
     // 常驻引擎：不 stop，识别/翻译时复用（HTTP / DLL 用）。
-    SessionResult recognize(const std::vector<unsigned char>& img);
-    SessionResult translate(const std::string& text, const std::string& src, const std::string& tgt);
+    // cfgOverride：请求级配置覆盖（引擎/语种等）；为空则用基线 cfg_。
+    SessionResult recognize(const std::vector<unsigned char>& img,
+                            const AppConfig* cfgOverride = nullptr);
+    SessionResult translate(const std::string& text, const std::string& src, const std::string& tgt,
+                            const AppConfig* cfgOverride = nullptr);
     void shutdown();  // stop + reset 引擎与翻译器
 };
 

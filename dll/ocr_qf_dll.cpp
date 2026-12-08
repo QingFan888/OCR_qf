@@ -18,6 +18,9 @@
 #include "core/session.hpp"
 #include "core/cli_utils.hpp"
 
+// 注：kAppVersion（config/app_config.hpp）为版本号单一来源，
+// ocr_qf_version 不再硬编码 "1.0.0"（P2-MAINT5）。
+
 namespace {
 
 // ── 全局状态（会话常驻，OCR / 翻译逻辑收敛到 core/session.cpp）──
@@ -65,9 +68,9 @@ int runOcr(const ocr_qf::AppConfig& cfg, const std::vector<unsigned char>& img,
         return OQR_ERR_INPUT;
     }
 
-    g_session.setConfig(cfg);
+    // 请求级配置经参数传入会话（P0-ARCH1：不写全局基线，并发隔离）
     std::lock_guard<std::mutex> lk(g_mutex);
-    ocr_qf::SessionResult r = g_session.recognize(img);
+    ocr_qf::SessionResult r = g_session.recognize(img, &cfg);
 
     if (!r.ok) {
         setError(r.error);
@@ -76,7 +79,7 @@ int runOcr(const ocr_qf::AppConfig& cfg, const std::vector<unsigned char>& img,
 
     // 翻译：失败不覆盖识别结果，但按契约返回 6
     if (do_translate && !r.original_text.empty()) {
-        ocr_qf::SessionResult t = g_session.translate(r.original_text, "", "");
+        ocr_qf::SessionResult t = g_session.translate(r.original_text, "", "", &cfg);
         r.translate_backend = t.translate_backend;
         r.translated_text = t.translated_text;
         r.translation_ok = t.translation_ok;
@@ -178,9 +181,9 @@ OQR_API int ocr_qf_translate(const char* text, const char* src_lang,
     if (src_lang && src_lang[0]) cfg.source_lang = src_lang;
     if (tgt_lang && tgt_lang[0]) cfg.target_lang = tgt_lang;
 
-    g_session.setConfig(cfg);
+    // 请求级配置经参数传入会话（P0-ARCH1：不写全局基线，并发隔离）
     std::lock_guard<std::mutex> lk(g_mutex);
-    ocr_qf::SessionResult r = g_session.translate(text, "", "");
+    ocr_qf::SessionResult r = g_session.translate(text, "", "", &cfg);
     if (!r.translation_ok) {
         setError(r.error.empty() ? "翻译失败" : r.error);
         return OQR_ERR_TRANSLATE;
@@ -200,7 +203,9 @@ OQR_API int ocr_qf_translate(const char* text, const char* src_lang,
 }
 
 OQR_API int ocr_qf_version(char* out, size_t out_size) {
-    const std::string j = "{\"tool\":\"ocr_qf_dll\",\"version\":\"1.0.0\"}";
+    // 版本号引用 kAppVersion（与 GUI 水印/CHANGELOG 同源，P2-MAINT5）
+    const std::string j = "{\"tool\":\"ocr_qf_dll\",\"version\":\""
+        + std::string(ocr_qf::kAppVersion) + "\"}";
     writeOut(j, out, out_size, nullptr);
     return OQR_OK;
 }
