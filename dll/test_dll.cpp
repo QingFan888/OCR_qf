@@ -32,6 +32,9 @@ int  (*pOcrFile)(const char*, int, const char*, char*, size_t, size_t*) = nullpt
 int  (*pTranslate)(const char*, const char*, const char*, char*, size_t, size_t*) = nullptr;
 int  (*pVersion)(char*, size_t) = nullptr;
 const char* (*pLastError)() = nullptr;
+// 抓屏导出（2026-12-09）
+int  (*pCapture)(const OqrCaptureRequest*, unsigned char*, size_t, size_t*) = nullptr;
+int  (*pCaptureOcr)(const OqrCaptureRequest*, int, const char*, char*, size_t, size_t*) = nullptr;
 
 bool readBytes(const std::string& path, std::vector<unsigned char>& out) {
     HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -63,8 +66,12 @@ int main(int argc, char** argv) {
     pTranslate = reinterpret_cast<int (*)(const char*, const char*, const char*, char*, size_t, size_t*)>(GetProcAddress(dll, "ocr_qf_translate"));
     pVersion   = reinterpret_cast<int (*)(char*, size_t)>(GetProcAddress(dll, "ocr_qf_version"));
     pLastError = reinterpret_cast<const char* (*)()>(GetProcAddress(dll, "ocr_qf_last_error"));
-    check("GetProcAddress 全部 7 个导出函数",
+    pCapture     = reinterpret_cast<int (*)(const OqrCaptureRequest*, unsigned char*, size_t, size_t*)>(GetProcAddress(dll, "ocr_qf_capture"));
+    pCaptureOcr  = reinterpret_cast<int (*)(const OqrCaptureRequest*, int, const char*, char*, size_t, size_t*)>(GetProcAddress(dll, "ocr_qf_capture_ocr"));
+    check("GetProcAddress 全部 7 个基础导出函数",
           pInit && pShutdown && pOcrImage && pOcrFile && pTranslate && pVersion && pLastError);
+    check("GetProcAddress 抓屏导出（ocr_qf_capture / ocr_qf_capture_ocr）",
+          pCapture && pCaptureOcr);
 
     char out[65536]; size_t len = 0;
 
@@ -130,7 +137,108 @@ int main(int argc, char** argv) {
     if (r5 == OQR_OK)
         check("translate 结果含 translated_text", s5.find("\"translated_text\"") != std::string::npos, s5);
 
-    // ── 12. shutdown 后调用 → OQR_ERR_PARAM ──
+    // ── 12. 抓屏导出（2026-12-09，无头抓屏）──
+    // 注意：ocr_qf_capture **不要求** init（抓屏与引擎无关），故在 shutdown 后
+    // 也能调用——这里放在 init 之后测，顺带验证「init 不影响抓屏」。
+    if (pCapture) {
+        // 12a: 参数错误 —— req 为 NULL
+        std::vector<unsigned char> capBuf(1 << 20);   // 1MB 缓冲（局部矩形足够）
+        size_t capLen = 0;
+        check("ocr_qf_capture NULL req → 2",
+              pCapture(nullptr, capBuf.data(), capBuf.size(), &capLen) == OQR_ERR_PARAM);
+
+        // 12b: 参数错误 —— 输出缓冲区为空
+        OqrCaptureRequest rqFull = {};
+        rqFull.source = OQR_CAPTURE_FULL;
+        check("ocr_qf_capture 空缓冲区 → 2",
+              pCapture(&rqFull, nullptr, 0, &capLen) == OQR_ERR_PARAM);
+
+        // 12c: 参数错误 —— 未知 source
+        OqrCaptureRequest rqBad = {};
+        rqBad.source = 99;
+        check("ocr_qf_capture 未知 source → 2",
+              pCapture(&rqBad, capBuf.data(), capBuf.size(), &capLen) == OQR_ERR_PARAM);
+
+        // 12d: 抓屏失败 —— 窗口不存在（局部小矩形，避免整屏 14MB 溢出缓冲）
+        OqrCaptureRequest rqWin = {};
+        rqWin.source = OQR_CAPTURE_WINDOW;
+        rqWin.window = "ZZZ_NoSuchWindow_9f3a2b1c_ZZZ";
+        check("ocr_qf_capture 窗口不存在 → 8",
+              pCapture(&rqWin, capBuf.data(), capBuf.size(), &capLen) == OQR_ERR_CAPTURE);
+        check("last_error 含「未找到」", strstr(pLastError(), "未找到") != nullptr, pLastError());
+
+        // 12e: 抓屏失败 —— monitor 未实现
+        OqrCaptureRequest rqMon = {};
+        rqMon.source = OQR_CAPTURE_MONITOR;
+        rqMon.monitor = 0;
+        check("ocr_qf_capture monitor 未实现 → 8",
+              pCapture(&rqMon, capBuf.data(), capBuf.size(), &capLen) == OQR_ERR_CAPTURE);
+
+        // 12f: 抓屏失败 —— 矩形完全在屏幕外
+        OqrCaptureRequest rqOut = {};
+        rqOut.source = OQR_CAPTURE_RECT;
+        rqOut.x = 99999; rqOut.y = 0; rqOut.w = 10; rqOut.h = 10;
+        check("ocr_qf_capture 矩形越界 → 8",
+              pCapture(&rqOut, capBuf.data(), capBuf.size(), &capLen) == OQR_ERR_CAPTURE);
+
+        // 12g: 成功 —— 局部小矩形（0,0,200,150），BMP 约 90KB，1MB 缓冲足够
+        OqrCaptureRequest rqRect = {};
+        rqRect.source = OQR_CAPTURE_RECT;
+        rqRect.x = 0; rqRect.y = 0; rqRect.w = 200; rqRect.h = 150;
+        capLen = 0;
+        const int rc = pCapture(&rqRect, capBuf.data(), capBuf.size(), &capLen);
+        check("ocr_qf_capture 局部矩形 → 0", rc == OQR_OK, "rc=" + std::to_string(rc) + " err=" + pLastError());
+        check("抓屏输出是合法 BMP（BM 魔数）",
+              rc == OQR_OK && capLen >= 54 && capBuf[0] == 'B' && capBuf[1] == 'M',
+              "len=" + std::to_string(capLen));
+        if (rc == OQR_OK) {
+            // BMP 头 biWidth/biHeight 应为 200 / -150（负 = 自上而下）
+            auto u32 = [&](size_t off) {
+                return static_cast<unsigned int>(capBuf[off])
+                     | (static_cast<unsigned int>(capBuf[off+1]) << 8)
+                     | (static_cast<unsigned int>(capBuf[off+2]) << 16)
+                     | (static_cast<unsigned int>(capBuf[off+3]) << 24);
+            };
+            check("BMP 头 biWidth=200", u32(18) == 200, std::to_string(u32(18)));
+            check("BMP 头 biHeight=-150", static_cast<int>(u32(22)) == -150, std::to_string(static_cast<int>(u32(22))));
+        }
+    }
+
+    // ── 13. ocr_qf_capture_ocr（抓屏 + 识别一步到位）──
+    if (pCaptureOcr) {
+        char ocrOut[65536]; size_t ocrLen = 0;
+        // 13a: 未 init 时 → 2（识别需要引擎）
+        pShutdown();
+        OqrCaptureRequest rq = {};
+        rq.source = OQR_CAPTURE_RECT;
+        rq.x = 0; rq.y = 0; rq.w = 200; rq.h = 150;
+        check("未 init 调 ocr_qf_capture_ocr → 2",
+              pCaptureOcr(&rq, 0, nullptr, ocrOut, sizeof(ocrOut), &ocrLen) == OQR_ERR_PARAM);
+
+        // 13b: init 后 → 0 或 5（识别可能因画面无文字而失败，但抓屏应成功）
+        check("重新 init → 0", pInit(nullptr) == OQR_OK);
+        ocrLen = 0;
+        const int rc2 = pCaptureOcr(&rq, 0, nullptr, ocrOut, sizeof(ocrOut), &ocrLen);
+        // 变量名 capOcrJson：避开上方第 7 节的 s2（/W4 下 C4456 遮蔽警告）
+        std::string capOcrJson(ocrOut, ocrLen < sizeof(ocrOut) ? ocrLen : sizeof(ocrOut));
+        check("ocr_qf_capture_ocr → 0 或 5", rc2 == OQR_OK || rc2 == OQR_ERR_OCR,
+              "rc=" + std::to_string(rc2) + " err=" + pLastError());
+        if (rc2 == OQR_OK) {
+            check("capture_ocr 结果 input 标注 capture:",
+                  capOcrJson.find("\"input\":\"capture:2\"") != std::string::npos,
+                  capOcrJson.substr(0, 200));
+        }
+
+        // 13c: 窗口不存在 → 8（抓屏阶段就失败，不进识别）
+        OqrCaptureRequest rqBadWin = {};
+        rqBadWin.source = OQR_CAPTURE_WINDOW;
+        rqBadWin.window = "ZZZ_NoSuchWindow_9f3a2b1c_ZZZ";
+        ocrLen = 0;
+        check("ocr_qf_capture_ocr 窗口不存在 → 8",
+              pCaptureOcr(&rqBadWin, 0, nullptr, ocrOut, sizeof(ocrOut), &ocrLen) == OQR_ERR_CAPTURE);
+    }
+
+    // ── 14. shutdown 后调用 → OQR_ERR_PARAM ──
     pShutdown();
     check("shutdown 后 ocr_qf_ocr_file → 2", pOcrFile(imgPath.c_str(), 0, nullptr, out, sizeof(out), &len) == OQR_ERR_PARAM);
     check("shutdown 后可重新 init → 0", pInit(nullptr) == OQR_OK);

@@ -104,7 +104,7 @@ OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
 | **执行卡** | 三个输入源按钮：截图 / 剪贴板图 / 剪贴板文字。截图框选覆盖窗的选区外按 `kDim = 150`（≈0.59 亮度）暗化，取景时仍能看清屏幕内容 |
 | **结果卡** | 顶部三按钮「复制OCR内容 / 复制翻译 / **清空**」（清空：原文、译文、识别块、分段、可信度、警示标志与性能磁贴一并归零，状态栏提示「已清空识别结果」）；识别文本（按阅读顺序排序 + 段落聚合拼接）+ 译文，整段复制走顶部按钮，原文与译文各带独立「折叠 / 展开」按钮；识别块（bbox + 置信度）、性能指标（引擎启动 / OCR / 翻译 / 总耗时）、自动复制开关、识别成功提示弹窗（toast，字号可调）；**低置信度/疑似 l/1 混淆时顶部黄色警示横幅，原文仅对问题块按段渲染警示黄** |
 | **设置页** | 「界面」卡（**界面主题**（`ui.theme`：蓝/绿/紫/橙/红/深色 6 套配色，切换即时生效，「复制成功」提示弹窗配色随主题适配；全局默认字体为微软雅黑）/ 字号 / 关闭时最小化到托盘）、「识别后行为」卡（**识别后自动复制**、**复制成功提示弹窗开关**（`ui.toast_enabled`）/ 弹窗持续时长 / 弹窗两行字号）、「AI 识别」卡（服务商与 API 配置，仅已配置时显示）、「引擎路径」卡（onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**、**低置信度二次识别开关与阈值**、**低置信块增强预处理开关**、**推理线程数与扩展图优化**）、「翻译参数」卡；仅列已安装引擎与当前后端相关项；数值输入非法/越界自动钳制（与 CLI 读配置同一套规则，见 §5.1）；末尾「应用」卡提供**重启**按钮（保存配置并重启应用，让会话级设置生效） |
-| **外部入口页** | 开关 CLI / HTTP / DLL 三种外部形态（自动检测产物是否就绪、HTTP 服务是否运行），修改 HTTP 端口 / 绑定地址 |
+| **外部入口页** | 开关 CLI / HTTP / DLL 三种外部形态（自动检测产物是否就绪、HTTP 服务是否运行），修改 HTTP 端口 / 绑定地址 / **交互式截图开关与超时**（`external.http.interactive_capture` / `external.http.capture_timeout_sec`，2026-12-09 新增）；HTTP 卡片提供**「启动服务 / 停止服务」按钮**（2026-12-09 新增）直接拉起或关闭 `ocr_qf_http.exe` 进程——启动前做端口预检（占用即提示不盲启），服务以**独立进程**运行（GUI 关闭后继续存活，需手动停止），启停结果在状态行提示（错误用警示色） |
 
 ### 3.3 交互流程
 
@@ -148,7 +148,7 @@ OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
 |---|---|
 | **GUI 子系统无 stdout** | 错误提示用 `MessageBox`（双击与命令行都可见）；无法直接管道 |
 | **依赖 EUI-NEO** | 构建需 EUI-NEO v0.6.7 二进制 SDK，且 GUI 目标需显式 `/MD`（见 §6） |
-| **截图源需交互式覆盖窗** | 截图依赖交互式覆盖窗，CLI 天然规避（只接受文件/剪贴板/文本） |
+| **截图源需交互式覆盖窗** | 交互式框选截图依赖覆盖窗；非 GUI 形态用**无头抓屏**（`--capture-*` / `/capture` / `ocr_qf_capture*`，2026-12-09 新增）替代——调用即返回，无需用户操作 |
 | **单实例** | 一个 GUI 进程一份引擎实例，多配置场景用 CLI/HTTP |
 
 ### 3.7 使用
@@ -180,7 +180,7 @@ OCR_qf.exe --http --port 8080
 | **进程隔离** | CLI 崩溃不拖垮 GUI，生命周期完全独立 |
 | **轻量** | 可执行文件约 182 KB，启动快、占用小 |
 | **易被调用** | 标准 `CreateProcess` / `system()` / Python `subprocess` 即可；输出单行 JSON，天然适配管道（`| jq`、`json.loads`） |
-| **无显示器依赖** | 只接受文件 / 剪贴板 / 文本输入，不需要 GUI 的交互式覆盖窗 |
+| **无显示器依赖** | 接受文件 / 剪贴板 / 文本输入，也可用**无头抓屏**（`--capture-full` / `--capture-window` / `--capture-rect`，2026-12-09 新增）直接截屏识别，不需要 GUI 的交互式覆盖窗 |
 | **退出码规范** | 0/2/4/5/6/7 精确表达失败原因 |
 | **配置独立** | `--config` 可指向任意配置文件，不影响 GUI |
 
@@ -197,7 +197,7 @@ OCR_qf.exe --http --port 8080
 ocr_qf_cli.exe [输入] [选项]
 ```
 
-**输入来源（四选一，必须提供其一）**
+**输入来源（五选一，必须提供其一）**
 
 | 参数 | 说明 |
 |---|---|
@@ -205,6 +205,11 @@ ocr_qf_cli.exe [输入] [选项]
 | `--clipboard-image` | 系统剪贴板中的图片（走 OCR） |
 | `--text <string>` | 直接传入待翻译文本（跳过 OCR） |
 | `--clipboard-text` | 系统剪贴板中的文字（跳过 OCR） |
+| `--capture-full` | **服务器抓屏**：截取整个主屏后识别（2026-12-09 新增，无头抓屏） |
+| `--capture-window <标题>` | **服务器抓屏**：截取标题匹配的窗口后识别（子串匹配、大小写不敏感，取最顶层可见窗口；跳过不可见/工具窗/自身进程窗口） |
+| `--capture-rect X,Y,W,H` | **服务器抓屏**：截取指定屏幕矩形后识别（四个逗号分隔整数，越界自动钳制到屏幕内） |
+
+> **抓屏参数说明**：三个 `--capture-*` 参数互斥（与 `--image` 等冲突时报退出码 `2`）；抓到的画面直接进 OCR，无需先落盘。抓屏失败退出码 `8`（详见 §4.4）。`--capture-rect` 的格式解析是**严格模式**：`12abc` 这类非纯数字会被拒绝（不像 `atoi` 那样静默截断）。
 
 **选项**
 
@@ -230,6 +235,12 @@ ocr_qf_cli.exe [输入] [选项]
 ./build/ocr_qf_cli.exe --text "你好世界" --backend mymemory --target-lang zh-CN
 # 指定自定义配置文件
 ./build/ocr_qf_cli.exe --image shot.png --config D:/cfg.ini
+# 服务器抓屏（整屏 → 识别，2026-12-09 新增）
+./build/ocr_qf_cli.exe --capture-full --engine onnx --no-translate
+# 截取指定窗口后识别（标题子串匹配）
+./build/ocr_qf_cli.exe --capture-window 记事本 --engine onnx --no-translate
+# 截取指定屏幕矩形后识别
+./build/ocr_qf_cli.exe --capture-rect 0,0,800,600 --engine onnx --no-translate
 ```
 
 > **注意**：`ocr_qf_cli.exe` 双击打开会闪退——这是**正常状态**：无参数时打印帮助并以 exit 2 退出，控制台窗口一闪而过。它只应在命令行 / 脚本中被调用。
@@ -242,11 +253,12 @@ ocr_qf_cli.exe [输入] [选项]
 |---|---|
 | `0` | 成功 |
 | `1` | 未分类错误（异常） |
-| `2` | 参数/用法错误（缺参数、未知参数、输入来源冲突） |
+| `2` | 参数/用法错误（缺参数、未知参数、输入来源冲突、`--capture-rect` 格式非法） |
 | `4` | OCR 引擎启动失败 |
 | `5` | OCR 识别失败 |
 | `6` | 翻译失败（识别成功但翻译失败；仍输出识别结果） |
 | `7` | 输入读取失败（文件不存在 / 剪贴板为空） |
+| `8` | 抓屏失败（`--capture-*` 现场抓屏失败：抓屏 API 失败 / 窗口未找到 / 矩形越界钳制后为空；与 `7` 的区分——`7` 是「你给我的输入我读不到」，`8` 是「你要我现场抓，我抓不到」） |
 
 ### 4.5 Python 调用
 
@@ -277,8 +289,8 @@ else:
 - **config.ini 不入库**：含 `translate.online_api_key` / `ai.api_key` 等敏感字段，仓库只保留 `config.example.ini` 模板（`.gitignore` 已忽略 `/config.ini`）；首次运行程序会按默认值生成，或从模板复制后修改。
 - 相对路径（引擎、模型、onnx）一律按自身目录解析（`resolvePath(baseDir, value)`），从任意工作目录启动都能找到依赖。
 - **onnx 路径**：`paths.onnx_model_dir`（含 `det/det.onnx` + `rec/rec.onnx`）与 `paths.onnx_runtime`（`onnxruntime.dll` 路径，空时按 `runtime/onnxruntime.dll`、`engines/onnx/runtime/onnxruntime.dll`、`onnxruntime.dll` 自动探测）。
-- 配置均不热更新：CLI 一次性进程无此问题；HTTP 改配置需重启；DLL 需 `shutdown` + `init` 重载。
-- **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.dll.enabled` / `external.http.enabled`（默认 `1`）；`external.http.port`（默认 `8080`，**须为 1~65535 的纯数字**，非法值回落 8080 并打印告警）/ `external.http.bind`（默认 `127.0.0.1`）/ `external.http.token`（非回环 bind 时必填，见下）。
+- 配置均不热更新：CLI 一次性进程无此问题；HTTP 改配置需重启；DLL 需 `shutdown` + `init` 重载。**唯一例外是 GUI**：设置页改动走「写内存态 + 落盘」双通道，当次会话立即生效（`rec.refine` / `rec.enhance` 等引擎内开关在下次识别时即用新值，无需重启）。手改 `config.ini` 文件对已运行的 GUI 同样不生效，需重启。
+- **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.dll.enabled` / `external.http.enabled`（默认 `1`）；`external.http.port`（默认 `8080`，**须为 1~65535 的纯数字**，非法值回落 8080 并打印告警）/ `external.http.bind`（默认 `127.0.0.1`）/ `external.http.token`（非回环 bind 时必填，见下）；**抓屏开关**（2026-12-09 新增）：`external.http.interactive_capture`（默认 `0`，交互式截图总开关）与 `external.http.capture_timeout_sec`（默认 `60`，合法域 10~300）。
 - **HTTP 认证（fail-closed）**：`bind` 为回环地址（`127.0.0.1`/`localhost`/`::1`）时令牌可选；为非回环地址（`0.0.0.0` 或局域网 IP）时**必须**配置令牌（≥8 字符），否则服务拒绝启动。客户端经 `X-OCR-QF-Token` 请求头或 `?token=` 查询串传递；`/health` 与 `OPTIONS` 预检豁免。并发连接上限 16，超限回 `503`。
 - **令牌传参优先级**（高 → 低）：`--token-file <p>`（读文件、去首尾空白，**推荐**）> 环境变量 `OCR_QF_HTTP_TOKEN` > `--token <t>`（会出现在进程命令行，仅临时调试）> `external.http.token`。前两种途径不会把令牌暴露给同机能列进程的用户（Windows 下 Process Explorer 等可见完整命令行）。启动日志只打印实际生效的**来源**，不打印令牌本身。完整契约见 [`API_REFERENCE.md`](API_REFERENCE.md) §1.1。
 
@@ -300,9 +312,9 @@ else:
 | `ui.toast_duration_sec` | 识别成功提示弹窗持续秒数（`0` = 不弹；范围 0~10，超范围自动钳制） |
 | `ui.toast_font_size` / `ui.toast_font_size_line1` | 提示弹窗字号（范围 8~48，超范围自动钳制） |
 | `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；推荐 `512`；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效 |
-| `rec.refine` | onnx 低置信度二次识别开关（`1` = 开；默认 `0`），仅 onnx 引擎生效 |
-| `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别（范围 0.1~0.99，默认 `0.75`） |
-| `rec.enhance` | onnx 低置信块定向增强预处理开关（`1` = 开；默认 `0`）：二次识别的 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度场景准确率；需配合 `rec.refine=1`，仅 onnx 引擎生效 |
+| `rec.refine` | onnx 低置信度二次识别开关（`1` = 开；默认 `0`），仅 onnx 引擎生效。**生效时机分模式**：GUI 设置页勾选即时生效；CLI/HTTP/DLL 启动时读取一次，运行中改配置需重启进程 |
+| `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别（范围 0.1~0.99，默认 `0.75`）。生效时机同 `rec.refine` |
+| `rec.enhance` | onnx 低置信块定向增强预处理开关（`1` = 开；默认 `0`）：二次识别的 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度场景准确率；需配合 `rec.refine=1`，仅 onnx 引擎生效。生效时机同 `rec.refine` |
 | `rec.intra_threads` | ORT 推理线程数（`0` = 自动/物理核数）；物理核多时设 `4~8` 可避免超线程争抢（实测 32 核机器 8 倍提速）；范围 1~256，需重启引擎 |
 | `rec.graph_opt` | ORT 图优化等级（`0` = 默认 ORT_ALL；`1` = 扩展 ORT_EXTENDED）；需重启引擎 |
 | `paths.onnx_model_dir` | Onnx 模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
@@ -310,6 +322,9 @@ else:
 | `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled` | 外部入口开关（`1` = 开） |
 | `external.http.port` / `external.http.bind` | HTTP 监听端口（须为 1~65535 纯数字）/ 绑定地址（非回环值触发令牌强制校验） |
 | `external.http.token` | HTTP 服务访问令牌（≥8 位，非回环 bind 时必填，fail-closed；客户端经 `X-OCR-QF-Token` 头或 `?token=` 传递。传参优先级见 §5.1） |
+| `external.http.interactive_capture` | HTTP 交互式截图开关（`1` = 允许客户端触发服务器屏幕框选截图；默认 `0` 关闭。**第二步覆盖层接入的开关**，第一版无头抓屏不受此开关限制） |
+| `external.http.capture_timeout_sec` | 交互式截图等待用户框选的超时秒数（默认 `60`，合法域 `10~300`，超范围/非法值自动钳制回落；超时返回 `408`。仅 `interactive_capture=1` 时有意义） |
+| `external.http.no_window` | HTTP 服务控制台窗口隐藏开关（`1` = 隐藏黑色控制台窗口；默认 `0` 显示窗口）。仅影响下一次启动的服务进程——GUI「启动服务」按钮与统一入口 `--http` 转发都读此键；排查问题时临时关闭看窗口，或开 `diag.enabled=1` 写日志文件 |
 | `diag.enabled` | 诊断日志开关（`1` = 开；默认 `0`）。开启后写 exe 同目录 `OCR_qf_diagnose.log`，单文件超 2MB 自动轮转 |
 | `security.allow_invalid_cert` | TLS 证书校验放宽开关（`0` = 默认严格校验，防中间人截获 API key；`1` = 仅企业代理/自签场景放宽，只影响 HTTPS） |
 | `translate.*` / `ai.*` | 各翻译后端与 AI 服务商参数（URL / Key / 模型名） |
@@ -321,11 +336,12 @@ CLI 退出码、DLL 返回值、HTTP `error_code` 使用同一套语义：
 | 码 | CLI 退出码 | DLL 返回值 | HTTP 状态 | 含义 |
 |---|---|---|---|---|
 | `0` | 0 | `OQR_OK` | 200 | 成功 |
-| `2` | 2 | `OQR_ERR_PARAM` | 400 | 参数 / 用法错误（CLI/DLL：未 init、空参；HTTP：缺字段、未知引擎） |
+| `2` | 2 | `OQR_ERR_PARAM` | 400 | 参数 / 用法错误（CLI/DLL：未 init、空参；HTTP：缺字段、未知引擎/源） |
 | `4` | 4 | `OQR_ERR_ENGINE` | 500 | OCR 引擎启动失败 |
 | `5` | 5 | `OQR_ERR_OCR` | 500 | OCR 识别失败 |
 | `6` | 6 | `OQR_ERR_TRANSLATE` | 502（`/translate`） | 翻译失败——**识别 JSON 仍完整返回**，`translation_ok:false` + `translation_error` |
 | `7` | 7 | `OQR_ERR_INPUT` | 400 | 输入读取失败（文件不存在 / 剪贴板为空） |
+| `8` | 8 | `OQR_ERR_CAPTURE` | 404 / 500 | 抓屏失败（`--capture-*` / `/capture` / `ocr_qf_capture*`：目标未找到→404，其余抓屏失败→500） |
 | — | 1 | — | 404 / 500 | CLI 未分类异常；HTTP 未知路由 / 内部错误（含处理线程异常，服务存活） |
 
 **翻译失败降级约定**（四形态一致）：翻译失败不丢弃识别结果——CLI/DLL 仍输出完整识别 JSON，HTTP 的 `/ocr*` 路由仍返回 200 + 识别数据（仅 `/translate` 单独路由返回 502）。
@@ -337,7 +353,7 @@ CLI 退出码、DLL 返回值、HTTP `error_code` 使用同一套语义：
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `ok` | bool | 恒为 `true`（成功路径） |
-| `input` | string | 输入描述（仅 CLI，如 `image:shot.png`） |
+| `input` | string | 输入描述（仅 CLI，如 `image:shot.png`、`capture:full`、`capture:window:记事本`、`capture:rect:0,0,800,600`；HTTP `/ocr_capture` 为 `capture:<source>`） |
 | `engine` | string | 所用 OCR 引擎 |
 | `translate_backend` | string | 所用翻译后端 |
 | `original_text` | string | 识别结果 / 原文（块间换行拼接） |
@@ -392,6 +408,12 @@ CLI 退出码、DLL 返回值、HTTP `error_code` 使用同一套语义：
 
 ### 6.3 启动与命令行
 
+**三种启动方式**：
+
+1. **GUI「外部入口」页点「启动服务」按钮**（2026-12-09 新增，最省事）：自动读 `config.ini` 的端口/地址，启动前做端口预检（被占用直接提示，不盲启），服务以独立进程运行（GUI 关闭后继续存活）。停止同理点「停止服务」。
+2. **命令行直接起**：`ocr_qf_http.exe`
+3. **统一入口转发**：`OCR_qf.exe --http`（受 `external.http.enabled` 开关约束）
+
 ```bash
 ocr_qf_http.exe [--port <n>] [--bind <ip>] [--token <t> | --token-file <p>] [--config <path>]
 ```
@@ -408,7 +430,7 @@ ocr_qf_http.exe [--port <n>] [--bind <ip>] [--token <t> | --token-file <p>] [--c
 > **令牌传参优先级**（高 → 低）：`--token-file` > 环境变量 `OCR_QF_HTTP_TOKEN` > `--token` > `config.ini` 的 `external.http.token`。
 > 令牌长度不足 8 位时拒绝启动（退出码 `2`）。启动日志打印实际生效的**来源**，不打印令牌本身。
 
-> **端口/地址可在 GUI「外部入口」页修改**（`external.http.port` / `external.http.bind`）；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置需重启服务。
+> **端口/地址/抓屏开关可在 GUI「外部入口」页修改**（`external.http.port` / `external.http.bind` / `external.http.interactive_capture` / `external.http.capture_timeout_sec` / `external.http.no_window`）；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置需重启服务。其中 `external.http.no_window=1` 可隐藏 HTTP 服务的黑色控制台窗口（服务仍后台运行，仅无窗口可看）。
 
 > **认证（fail-closed）**：`--bind` 为非回环地址（如 `0.0.0.0`）时必须提供令牌（`--token` 或 `external.http.token`，≥8 字符），否则服务拒绝启动（退出码 `2`）。请求经 `X-OCR-QF-Token` 头或 `?token=` 查询串携带令牌；`/health` 与 `OPTIONS` 豁免。无令牌/令牌错误回 `401`；并发连接超 16 回 `503`。
 
@@ -422,6 +444,8 @@ ocr_qf_http.exe [--port <n>] [--bind <ip>] [--token <t> | --token-file <p>] [--c
 | `POST` | `/ocr` | 图片 OCR（base64） |
 | `POST` | `/translate` | 纯文本翻译 |
 | `POST` | `/ocr_translate` | 图片 OCR + 翻译（组合） |
+| `POST` | `/capture` | **服务器抓屏**，返回 base64 BMP + 尺寸（2026-12-09 新增，无头抓屏） |
+| `POST` | `/ocr_capture` | **服务器抓屏 + 识别**（可选翻译）一步到位（2026-12-09 新增） |
 | `OPTIONS` | `*` | CORS 预检 |
 | 其他 | — | `404 Not Found` |
 
@@ -431,10 +455,15 @@ ocr_qf_http.exe [--port <n>] [--bind <ip>] [--token <t> | --token-file <p>] [--c
 |---|---|---|---|
 | `image_base64` | `/ocr`、`/ocr_translate` | base64 编码的 PNG/BMP（**必填**） | — |
 | `text` | `/translate` | 待翻译文本（**必填**） | — |
-| `engine` | `/ocr`、`/ocr_translate` | `ai` \| `onnx`（`onnx` = 原生 C++ ONNX Runtime） | 读 `config.ini` |
+| `source` | `/capture`、`/ocr_capture` | 抓屏范围：`full` \| `window` \| `rect`（**必填**；`monitor` 在 HTTP 侧不注册，传入回 400） | — |
+| `window` | `/capture`、`/ocr_capture` | `source=window` 时的标题子串（大小写不敏感，**必填**） | — |
+| `rect` | `/capture`、`/ocr_capture` | `source=rect` 时的屏幕矩形，格式 `"x,y,w,h"`（四个逗号分隔整数，与 CLI `--capture-rect` 一致，**必填**） | — |
+| `engine` | `/ocr`、`/ocr_translate`、`/ocr_capture` | `ai` \| `onnx`（`onnx` = 原生 C++ ONNX Runtime） | 读 `config.ini` |
 | `backend` | `/translate` | `mymemory` \| `onlineapi` \| `localhttp` \| `llamacpp` | 读 `config.ini` |
 | `source_lang` / `target_lang` | 全部 | 源 / 目标语言 | 读 `config.ini` |
-| `translate` | `/ocr` | 是否附带翻译 | `false` |
+| `translate` | `/ocr`、`/ocr_capture` | 是否附带翻译 | `false` |
+
+> **`/capture` 响应**：`{"ok":true,"image_base64":"<base64 BMP>","width":N,"height":N,"format":"bmp"}`。字段名与 `/ocr` 的 `image_base64` 对称。
 
 > 每请求的字段只作用于**该请求的本地配置副本**，不改变服务全局配置。
 
@@ -444,9 +473,10 @@ ocr_qf_http.exe [--port <n>] [--bind <ip>] [--token <t> | --token-file <p>] [--c
 
 | 场景 | HTTP 状态 | 说明 |
 |---|---|---|
-| 缺 `image_base64` / `text`、解码失败、未知引擎/后端、body 不完整 | `400` | 请求本身有问题 |
+| 缺 `image_base64` / `text` / `source`、解码失败、未知引擎/后端/源、`rect` 格式非法、body 不完整 | `400` | 请求本身有问题 |
 | 未知路由 | `404` | — |
-| 引擎启动失败 / OCR 失败 / 处理线程异常 | `500` | 服务进程存活 |
+| 抓屏目标未找到（窗口标题无匹配 / `monitor` 源） | `404` | `/capture`、`/ocr_capture` 专属 |
+| 引擎启动失败 / OCR 失败 / 抓屏失败 / 处理线程异常 | `500` | 服务进程存活 |
 | `/ocr*` 翻译失败（识别成功） | `200` | 识别数据完整，`translation_ok:false` + `translation_error` |
 | `/translate` 翻译失败 | `502` | 上游翻译服务失败 |
 
@@ -466,6 +496,15 @@ curl -s -X POST http://127.0.0.1:8080/translate \
 # OCR + 翻译
 curl -s -X POST http://127.0.0.1:8080/ocr_translate \
   -d "{\"image_base64\":\"$B64\",\"target_lang\":\"en\"}"
+# 服务器抓屏（只抓图，返回 base64 BMP）
+curl -s -X POST http://127.0.0.1:8080/capture \
+  -d '{"source":"full"}'
+# 抓屏 + 识别一步到位（可选翻译）
+curl -s -X POST http://127.0.0.1:8080/ocr_capture \
+  -d '{"source":"rect","rect":"0,0,800,600","engine":"onnx","translate":"true","target_lang":"en"}'
+# 截取标题匹配的窗口
+curl -s -X POST http://127.0.0.1:8080/ocr_capture \
+  -d '{"source":"window","window":"记事本","engine":"onnx"}'
 ```
 
 ```python
@@ -523,7 +562,9 @@ const j = await r.json();
 
 ### 7.3 接口（`dll/ocr_qf_api.hpp`）
 
-**错误码宏**：`OQR_OK`(0) / `OQR_ERR_PARAM`(2) / `OQR_ERR_ENGINE`(4) / `OQR_ERR_OCR`(5) / `OQR_ERR_TRANSLATE`(6) / `OQR_ERR_INPUT`(7)。
+**错误码宏**：`OQR_OK`(0) / `OQR_ERR_PARAM`(2) / `OQR_ERR_ENGINE`(4) / `OQR_ERR_OCR`(5) / `OQR_ERR_TRANSLATE`(6) / `OQR_ERR_INPUT`(7) / `OQR_ERR_CAPTURE`(8)。
+
+**抓屏源常量**（`OqrCaptureRequest::source` 用，与 `core/screen_grab` 的 `grab::Source` 一一对应，用 `int` 常量便于宿主语言封送）：`OQR_CAPTURE_FULL`(0) 整屏 / `OQR_CAPTURE_WINDOW`(1) 按窗口标题 / `OQR_CAPTURE_RECT`(2) 指定矩形 / `OQR_CAPTURE_MONITOR`(3) 指定显示器序号（第一版未实现，返回 `OQR_ERR_CAPTURE`）。
 
 ```c
 // ── 生命周期 ──
@@ -547,6 +588,28 @@ int  ocr_qf_ocr_file(const char* path, int do_translate, const char* target_lang
                      char* out, size_t out_size, size_t* out_len);
 // 便捷封装：读文件并识别；相对路径按 DLL 目录解析。文件读取失败返回 7。
 
+// ── 抓屏（2026-12-09 新增，无头抓屏）──
+// 抓屏请求 C 结构体（按值传递，字段平铺，无 std 类型）：
+typedef struct OqrCaptureRequest {
+    int source;          // OQR_CAPTURE_FULL/WINDOW/RECT/MONITOR 之一
+    const char* window;  // source==WINDOW 时的标题子串（UTF-8，可为 NULL）
+    int x, y, w, h;      // source==RECT 时的屏幕坐标与尺寸
+    int monitor;         // source==MONITOR 时的显示器序号（第一版未实现）
+} OqrCaptureRequest;
+
+int  ocr_qf_capture(const OqrCaptureRequest* req,
+                    unsigned char* out, size_t out_size, size_t* out_len);
+// 按 req 抓屏，BMP 文件字节写入 out（二进制，非 JSON）。
+// **不需要 ocr_qf_init**——抓屏与 OCR 引擎无关，未初始化也可调用。
+// 返回：0 成功；2 参数错误（req/out/out_len 为空、source 未知）；8 抓屏失败。
+
+int  ocr_qf_capture_ocr(const OqrCaptureRequest* req, int do_translate,
+                        const char* target_lang, char* out, size_t out_size, size_t* out_len);
+// 抓屏 + 识别一步到位（内部走 ocr_qf_capture + ocr_qf_ocr_image）。
+// 结果 JSON 写入 out（与 ocr_qf_ocr_image 同格式），input 字段为 "capture:<source>"。
+// **要求先 ocr_qf_init**（识别需要引擎）。do_translate/target_lang 语义同 ocr_qf_ocr_image。
+// 返回：0 成功；2 参数错误/未初始化；4 引擎启动失败；5 OCR 失败；6 翻译失败（识别 JSON 仍写入）；8 抓屏失败。
+
 // ── 翻译 ──
 int  ocr_qf_translate(const char* text, const char* src_lang, const char* tgt_lang,
                       char* out, size_t out_size, size_t* out_len);
@@ -561,7 +624,7 @@ const char* ocr_qf_last_error(void);
 // 最近一次错误描述（UTF-8）。指针仅在下次调用前有效，需自行拷贝。
 ```
 
-**返回值约定**（所有函数）：`0` 成功（out 有完整 JSON）；`2` 参数错误（未 init / 空指针 / 空缓冲区）；`4` 引擎启动失败；`5` OCR 识别失败；`6` 翻译失败（**识别 JSON 仍完整写入 out**）；`7` 输入读取失败。成功 JSON 字段见 §5.3。
+**返回值约定**（所有函数）：`0` 成功（out 有完整 JSON）；`2` 参数错误（未 init / 空指针 / 空缓冲区）；`4` 引擎启动失败；`5` OCR 识别失败；`6` 翻译失败（**识别 JSON 仍完整写入 out**）；`7` 输入读取失败；`8` 抓屏失败（`ocr_qf_capture*`，详情见 `ocr_qf_last_error()`）。成功 JSON 字段见 §5.3。
 
 ### 7.4 使用示例
 
@@ -581,6 +644,25 @@ if (rc == 0) {
 }
 ocr_qf_shutdown();
 FreeLibrary(dll);
+```
+
+**抓屏调用（C ABI）**——`ocr_qf_capture` 不需要 init，`ocr_qf_capture_ocr` 需要：
+
+```c
+#include "dll/ocr_qf_api.hpp"
+
+// 只抓屏（无需 init）：BMP 字节直接拿去做别的
+OqrCaptureRequest req = {OQR_CAPTURE_RECT, NULL, 0, 0, 800, 600, 0};
+unsigned char bmp[1 << 22]; size_t bmpLen = 0;
+int rc = ocr_qf_capture(&req, bmp, sizeof(bmp), &bmpLen);
+if (rc == 0) { /* bmp[0..bmpLen) 是 BMP 文件字节 */ }
+
+// 抓屏 + 识别（需先 init）：JSON 一步到位
+ocr_qf_init(NULL);
+char json[65536]; size_t jsonLen = 0;
+rc = ocr_qf_capture_ocr(&req, 1, "en", json, sizeof(json), &jsonLen);
+if (rc == 0) { /* json 是识别 JSON，input 字段为 "capture:rect" */ }
+ocr_qf_shutdown();
 ```
 
 **Python（ctypes）**——注意：`WinDLL` 需绝对路径；字符串参数须传 `bytes`。
@@ -666,10 +748,10 @@ ninja ocr_qf_http     # HTTP 服务
 ninja ocr_qf_api      # DLL
 ninja ocr_qf_dll_test # DLL 验证宿主
 ninja ocr_qf_bench    # 分段性能基准（start/recognize/stop 三段计时）
-ninja tests           # 一次编译全部 13 个单元测试（CI 用同一目标）
+ninja tests           # 一次编译全部 17 个单元测试（CI 用同一目标）
 
 # 4. 跑测试
-ctest --output-on-failure        # 13/13 应通过，详见 docs/TESTING.md §3
+ctest --output-on-failure        # 本地 dll 齐全 18/18；CI（无 dll）16/16，详见 docs/TESTING.md §3
 ```
 
 **CMake 目标要点**（`CMakeLists.txt`）：
@@ -677,7 +759,7 @@ ctest --output-on-failure        # 13/13 应通过，详见 docs/TESTING.md §3
 - **`ocr_qf_cli` / `ocr_qf_http` / `ocr_qf_api`（SHARED）/ `ocr_qf_bench`**：均只含 `core + engines`（不链接 EUI-NEO），外加 `winhttp`（HTTP 另加 `ws2_32`）与 `${OCRQF_OPENCV_LIB}`（`engines/onnx/runtime/opencv_world455.lib`，静态链接，运行期依赖 `opencv_world455.dll`）。
 - **OnnxEngine 源码**：`engines/onnx/ort_engine.cpp` + `engines/onnx/deps/src/pyclipper/clipper.cpp`（ORT C API 动态加载 + pyclipper 多边形裁剪）。
 - **`/utf-8`**：CLI/HTTP/DLL/bench 加 `target_compile_options(... /utf-8)` + `NOMINMAX`，保证中文字符串编码与 `min/max` 宏冲突。
-- **`tests`（聚合目标）**：`add_custom_target(tests DEPENDS ${OCRQF_TEST_TARGETS})`，一次编译 13 个测试可执行文件。与 `ctest` 分工——**目标只管编译，ctest 只管运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。
+- **`tests`（聚合目标）**：`add_custom_target(tests DEPENDS ${OCRQF_TEST_TARGETS})`，一次编译 17 个测试可执行文件。与 `ctest` 分工——**目标只管编译，ctest 只管运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。`screen_grab_test`（无头抓屏）已纳入聚合目标。
 - **`OCRQF_BUILD_GUI`（开关，默认 `ON`）**：见 §8.5。
 
 ### 8.3 部署目录结构（扁平布局）
@@ -715,12 +797,12 @@ build/
 
 ### 8.5 GUI 构建开关 `OCRQF_BUILD_GUI`
 
-GUI 目标 `OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标（`eui_neo_configure_app`），其余目标（cli / http / dll / bench / 13 个测试）都不链接它。但 `find_package(EuiNeo ...)` 在 **configure 阶段**就生效——SDK 缺失时整个工程无法配置，连测试都跑不起来。
+GUI 目标 `OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标（`eui_neo_configure_app`），其余目标（cli / http / dll / bench / 17 个测试）都不链接它。但 `find_package(EuiNeo ...)` 在 **configure 阶段**就生效——SDK 缺失时整个工程无法配置，连测试都跑不起来。
 
 | 取值 | 行为 |
 |---|---|
 | `ON`（默认） | 本机构建行为不变：查找 SDK 并构建 `OCR_qf.exe` |
-| `OFF` | 跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/13 个测试。**不生成 `OCR_qf.exe`** |
+| `OFF` | 跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/17 个测试。**不生成 `OCR_qf.exe`** |
 
 ```bash
 cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" -DOCRQF_BUILD_GUI=OFF ..
@@ -767,7 +849,10 @@ OCR_qf/
 │   ├── block_dedup.hpp     # 分块后文本级重复框去重纯逻辑（空白归一化 / 几何近似判定 / 高置信保留）
 │   ├── ctc_decode.hpp      # CTC 解码纯逻辑（blank/相邻重复合并 / 置信度均值）
 │   ├── refine_crop.hpp     # 二次识别放大裁剪矩形几何（中心扩展 / 越界裁剪）
-│   └── cli_utils.cpp/.hpp   # 共享工具函数（resolvePath / fileExists）
+│   ├── cli_utils.cpp/.hpp   # 共享工具函数（resolvePath / fileExists）
+│   └── screen_grab/        # 无头抓屏模块（2026-12-09 新增，CLI/HTTP/DLL 共用）
+│       ├── screen_grab.hpp/.cpp  # grabScreenRegion / clampRect / regionToBmp / findWindowRect / grabFullScreen
+│       └── screen_grab_test.cpp  # 无头抓屏单元测试（58 断言：clampRect 14 / regionToBmp 26 / findWindowRect 3 / grabFullScreen 3 / grabScreenRegion 12）
 ├── engines/          # OCR + 翻译引擎实现（注册表模式）
 │   ├── ai/             # AI 大模型（多服务商）
 │   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）
@@ -797,8 +882,10 @@ OCR_qf/
 ├── docs/             # 文档
 │   ├── USAGE_GUIDE.md    # 本文：四种形态完整使用指南（主使用文档）
 │   ├── ARCHITECTURE.md   # 架构文档：分层 / 模块 / 数据流 / 关键常量
+│   ├── API_REFERENCE.md  # API 参考：HTTP 路由 / DLL 纯 C ABI / CLI 参数完整契约
 │   ├── TESTING.md        # 测试文档：单元测试清单、ctest 运行方式、CI 覆盖范围
-│   └── decisions-engine-path.md  # 决策记录：引擎路径存原始相对值
+│   ├── decisions-engine-path.md  # 决策记录：引擎路径存原始相对值
+│   └── decisions-capture-capability.md  # 决策记录：无头抓屏能力接入（第一步/第二步方案）
 ├── config.ini        # 默认配置
 └── CMakeLists.txt    # 构建配置（含 OCRQF_BUILD_GUI 开关与 tests 聚合目标）
 ```
@@ -815,4 +902,5 @@ OCR_qf/
 | [`API_REFERENCE.md`](API_REFERENCE.md) | **API 参考**：HTTP 路由 / DLL 纯 C ABI / CLI 参数的完整契约、错误码、响应 JSON 字段表 |
 | [`TESTING.md`](TESTING.md) | 测试文档：单元测试清单、`ctest` 构建与运行方式、CI 覆盖范围与已知缺口 |
 | [`decisions-engine-path.md`](decisions-engine-path.md) | 决策记录：引擎路径存「原始相对值」，仅在真正使用时解析 |
+| [`decisions-capture-capability.md`](decisions-capture-capability.md) | 决策记录：无头抓屏能力接入（第一步无头抓屏已落地，第二步覆盖层接入方案定稿） |
 | [`engines/onnx/README.md`](../engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、二次识别、性能、验证） |

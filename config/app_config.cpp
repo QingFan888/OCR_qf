@@ -130,6 +130,15 @@ float clampToastFontSize(float v) {
     return std::max(kClampToastFsMin, std::min(kClampToastFsMax, v));
 }
 
+int clampCaptureTimeout(int v) {
+    // HTTP 交互式截图超时（2026-12-09）：非正值回落默认 60 秒
+    // （语义同 clampTileSize 的「0=关闭→回落默认」：负值/零都是无意义输入）；
+    // 正数钳 10~300。下限 10 秒保证用户来得及看清覆盖层并开始框选，
+    // 上限 300 秒避免 HTTP 连接线程被长期占用。
+    if (v <= 0) return kClampCaptureTimeoutDefault;
+    return std::max(kClampCaptureTimeoutMin, std::min(kClampCaptureTimeoutMax, v));
+}
+
 // ── external.http.port 格式校验（2026-12-08，C2）──
 bool validHttpPort(const std::string& portStr) {
     // 规则：纯数字（无前导零/空白/符号）、1~65535。
@@ -167,6 +176,9 @@ void validateConfig(AppConfig& cfg) {
     // 回落默认 8080。该字段存为字符串供 UI 输入框绑定，但落盘/消费前
     // 必须保证合法——否则 HTTP 服务 atoi 后静默回落，用户无感知。
     if (!validHttpPort(cfg.external_http_port)) cfg.external_http_port = std::to_string(kHttpPortDefault);
+    // external.http.capture_timeout_sec（2026-12-09）：交互式截图超时，
+    // 钳 10~300（手改 config.ini 的越界值在此被收敛）。
+    cfg.external_http_capture_timeout_sec = clampCaptureTimeout(cfg.external_http_capture_timeout_sec);
 }
 
 // 从 key=value 文本文件加载配置
@@ -308,6 +320,20 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             // HTTP 服务访问令牌（P0-1）。非回环 bind 时必填，
             // 由 http/main.cpp 启动时强制校验（fail-closed）。
             cfg.external_http_token = val;
+        } else if (key == "external.http.interactive_capture") {
+            // HTTP 交互式截图开关（2026-12-09）。默认 false；
+            // 旧配置无此键保持默认（关闭），行为与旧版一致。
+            cfg.external_http_interactive_capture =
+                (val == "1" || val == "true" || val == "True" || val == "yes");
+        } else if (key == "external.http.capture_timeout_sec") {
+            // 交互式截图超时秒数（2026-12-09）。非法文本（atoi→0）交给
+            // clampCaptureTimeout 回落默认 60——「abc」与「99999」走同一条
+            // 钳制路径，语义恰好都对（0 视为无意义输入），不必引入额外校验函数。
+            cfg.external_http_capture_timeout_sec = atoi(val.c_str());
+        } else if (key == "external.http.no_window") {
+            // HTTP 服务控制台窗口隐藏（2026-12-09）。默认 false=显示窗口；
+            // 旧配置无此键保持默认（显示），行为与旧版一致。
+            cfg.external_http_no_window = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "diag.enabled") {
             // 诊断日志开关（P2-5）。默认 false；旧配置无此键保持默认。
             cfg.diag_enabled = (val == "1" || val == "true" || val == "True" || val == "yes");
@@ -370,6 +396,15 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "external.http.port=" << safe.external_http_port << "\n";
     fout << "external.http.bind=" << safe.external_http_bind << "\n";
     fout << "external.http.token=" << safe.external_http_token << "\n";
+    // HTTP 交互式截图（2026-12-09）：开关 + 超时秒数。
+    // 超时值已由 validateConfig 钳制到 10~300，落盘必合法。
+    fout << "external.http.interactive_capture="
+         << (safe.external_http_interactive_capture ? "1" : "0") << "\n";
+    fout << "external.http.capture_timeout_sec="
+         << safe.external_http_capture_timeout_sec << "\n";
+    // HTTP 服务控制台窗口隐藏（2026-12-09）：默认 false=显示窗口。
+    fout << "external.http.no_window="
+         << (safe.external_http_no_window ? "1" : "0") << "\n";
     fout << "diag.enabled=" << (safe.diag_enabled ? "1" : "0") << "\n";
 
     return true;

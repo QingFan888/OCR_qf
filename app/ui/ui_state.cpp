@@ -45,6 +45,9 @@ RenderState snapshotState(const AppState& st) {
     rs.translationOk = st.translationOk;
     rs.collapseOrig = st.collapseOrig;
     rs.collapseTrans = st.collapseTrans;
+    rs.httpSvcStarting = st.httpSvcStarting;
+    rs.httpSvcMsg = st.httpSvcMsg;
+    rs.httpSvcMsgError = st.httpSvcMsgError;
     return rs;
 }
 

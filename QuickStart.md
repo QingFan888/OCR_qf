@@ -43,7 +43,8 @@ ocr_qf_cli.exe --engine onnx --image icon.png --no-translate
 - 输出单行 JSON：`{"ok":true,"original_text":"...","blocks":[{"text":"...","confidence":0.95,"box":[x,y,w,h]},...],...}`
 - `--engine`：`ai` / `onnx`（缺省读 `config.ini`）
 - `--no-translate`：跳过翻译，仅识别
-- 退出码：`0` 成功 / `2` 参数错误 / `4` 引擎启动失败 / `5` OCR 失败 / `6` 翻译失败（识别结果仍返回）/ `7` 输入读取失败
+- **无头抓屏**（2026-12-09 新增）：`--capture-full`（整屏）/ `--capture-window <标题>`（窗口）/ `--capture-rect X,Y,W,H`（矩形）直接截屏识别，无需先存图
+- 退出码：`0` 成功 / `2` 参数错误 / `4` 引擎启动失败 / `5` OCR 失败 / `6` 翻译失败（识别结果仍返回）/ `7` 输入读取失败 / `8` 抓屏失败
 
 ## 第三步：HTTP 服务
 
@@ -53,9 +54,25 @@ B64=$(base64 -w 0 icon.png)
 curl -s -X POST http://localhost:8080/ocr \
   -H "Content-Type: application/json" \
   -d "{\"image_base64\":\"$B64\",\"engine\":\"onnx\"}"
+
+# 服务器抓屏 + 识别一步到位（2026-12-09 新增）
+curl -s -X POST http://localhost:8080/ocr_capture \
+  -H "Content-Type: application/json" \
+  -d '{"source":"full","engine":"onnx"}'
+
+# 第三方工具直连（2026-12-09 新增兼容路由）
+# Umi-OCR 兼容：StarPie 等工具「自定义 HTTP」填 http://localhost:8080/api/ocr
+curl -s -X POST http://localhost:8080/api/ocr \
+  -H "Content-Type: application/json" \
+  -d "{\"base64\":\"$B64\"}"
+# OpenAI 兼容：各类 AI 客户端当 vision 端点连（注意 OCR_qf 无 VLM，只返回识别文本）
+curl -s -X POST http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d "{\"model\":\"ocr-qf\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$B64\"}}]}]}"
 ```
 
 返回与 CLI 相同结构的 JSON。详见 [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) §6。
+兼容路由的完整契约（字段 / 状态码 / 能力边界）见 [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) §1.12 / §1.13。
 
 > **访问令牌**：默认 `bind=127.0.0.1`（仅本机）时令牌可选；改成 `0.0.0.0` 或局域网 IP 时**必须**配置令牌（≥8 位），否则服务拒绝启动。推荐 `--token-file <path>` 或环境变量 `OCR_QF_HTTP_TOKEN`，客户端经 `X-OCR-QF-Token` 请求头传递——`--token <t>` 会出现在进程命令行里，同机任何能列进程的用户都看得到。详见 [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) §1.1。
 
@@ -103,7 +120,7 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 [`docs/USAGE
 ```bash
 cd build
 cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..   # 无 EUI-NEO SDK 时加 -DOCRQF_BUILD_GUI=OFF
-ninja tests && ctest --output-on-failure          # 13 个单元测试
+ninja tests && ctest --output-on-failure          # 17 个单元测试目标（ctest 18 项）
 ```
 
 `OCRQF_BUILD_GUI=OFF` 会跳过 GUI 目标（`OCR_qf.exe` 不生成），其余 CLI/HTTP/DLL 与全部单元测试照常构建——CI 用的就是这个组合。

@@ -87,6 +87,22 @@ set(OCRQF_ENGINE_SOURCES
     ${OCRQF_ONNX_SOURCES}
 )
 
+# ── 无头抓屏静态库（2026-12-09，docs/decisions-capture-capability.md 第一步）──
+# 从 app/screen_capture.cpp 提取的无交互抓屏能力（整屏 / 指定窗口 / 指定矩形），
+# 供 CLI / HTTP / DLL 三个非 GUI 入口共用。零 EUI-NEO 依赖，只链 user32 + gdi32。
+#
+# 为什么用静态库而不是把 .cpp 塞进各目标的源列表：
+# OCRQF_ENGINE_SOURCES 变量已被 4 个目标重复引用，再加一个同样的变量会让
+# CMakeLists 更臃肿；静态库让「链接 user32 gdi32」只写一次，且
+# target_link_libraries(... PUBLIC) 自动把链接依赖传播给使用方。
+add_library(ocr_qf_screen_grab STATIC
+    core/screen_grab/screen_grab.cpp
+)
+target_include_directories(ocr_qf_screen_grab PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(ocr_qf_screen_grab PRIVATE /utf-8)
+target_compile_definitions(ocr_qf_screen_grab PRIVATE NOMINMAX)
+target_link_libraries(ocr_qf_screen_grab PUBLIC user32 gdi32)
+
 # ── 运行时 DLL 自动部署（2026-12-09，修 CI 红叉）──
 # enhance_crop_test / session_json_test 静态链接 opencv_world455.lib，进程启动
 # 时即需 opencv_world455.dll；CI（GitHub runner）上该 dll 不入库（.gitignore
@@ -187,7 +203,9 @@ if(MSVC AND OCRQF_GUI_ENABLED)
 endif()
 
 # WinHTTP（翻译后端）、shell32（CommandLineToArgvW）、GDI+（截图剪贴板 + 托盘图标）、OpenCV world（OnnxEngine）
-target_link_libraries(OCR_qf PRIVATE winhttp shell32 gdiplus ${OCRQF_OPENCV_LIB})
+# ocr_qf_screen_grab：无头抓屏静态库（2026-12-09，为第二步覆盖层接入预链接；
+# 当前 GUI 仍用 app/screen_capture.cpp 的交互框选，尚未切换到本库）
+target_link_libraries(OCR_qf PRIVATE winhttp shell32 gdiplus ocr_qf_screen_grab ${OCRQF_OPENCV_LIB})
 
 # 右键菜单无需管理员权限（uac manifest 由 SDK 处理）
 
@@ -213,7 +231,7 @@ add_executable(ocr_qf_cli
 target_include_directories(ocr_qf_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
 target_compile_options(ocr_qf_cli PRIVATE /utf-8)
 target_compile_definitions(ocr_qf_cli PRIVATE NOMINMAX)
-target_link_libraries(ocr_qf_cli PRIVATE winhttp ${OCRQF_OPENCV_LIB})
+target_link_libraries(ocr_qf_cli PRIVATE winhttp ocr_qf_screen_grab ${OCRQF_OPENCV_LIB})
 
 # ── HTTP API 服务（ocr_qf_http）──
 # 独立于 GUI：复用 core / engines（OCR + 翻译），Winsock 原生 socket 实现 RESTful 服务，
@@ -221,6 +239,7 @@ target_link_libraries(ocr_qf_cli PRIVATE winhttp ${OCRQF_OPENCV_LIB})
 add_executable(ocr_qf_http
     http/main.cpp
     http/http_util.cpp   # HTTP 纯函数工具集（T2 抽取，可单测）
+    http/compat_layer.cpp # 外部客户端兼容层（Umi / OpenAI，2026-12-09 方案 3）
     core/session.cpp
     core/ocr_engine.cpp
     core/translator.cpp
@@ -236,7 +255,7 @@ add_executable(ocr_qf_http
 target_include_directories(ocr_qf_http PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
 target_compile_options(ocr_qf_http PRIVATE /utf-8)
 target_compile_definitions(ocr_qf_http PRIVATE NOMINMAX)
-target_link_libraries(ocr_qf_http PRIVATE winhttp ws2_32 ${OCRQF_OPENCV_LIB})
+target_link_libraries(ocr_qf_http PRIVATE winhttp ws2_32 ocr_qf_screen_grab ${OCRQF_OPENCV_LIB})
 
 # ── DLL 动态链接库（ocr_qf_api.dll）──
 # 独立于 GUI：复用 core / engines（OCR + 翻译），导出纯 C ABI（ocr_qf_api.hpp），
@@ -257,7 +276,7 @@ add_library(ocr_qf_api SHARED
 target_include_directories(ocr_qf_api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
 target_compile_options(ocr_qf_api PRIVATE /utf-8)
 target_compile_definitions(ocr_qf_api PRIVATE NOMINMAX)
-target_link_libraries(ocr_qf_api PRIVATE winhttp ${OCRQF_OPENCV_LIB})
+target_link_libraries(ocr_qf_api PRIVATE winhttp ocr_qf_screen_grab ${OCRQF_OPENCV_LIB})
 
 # DLL 集成验证宿主（动态 LoadLibrary + GetProcAddress）
 add_executable(ocr_qf_dll_test
@@ -286,6 +305,14 @@ target_include_directories(capture_cancel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 target_compile_options(capture_cancel_test PRIVATE /utf-8)
 target_compile_definitions(capture_cancel_test PRIVATE NOMINMAX)
 target_link_libraries(capture_cancel_test PRIVATE user32 gdi32)
+
+# 无头抓屏模块单元测试（2026-12-09，docs/decisions-capture-capability.md §4.6）：
+# clampRect / regionToBmp 纯函数用例无需桌面会话；findWindowRect / grabFullScreen /
+# grabScreenRegion 的实机用例在无桌面环境（纯 CI 容器）下打印 SKIP 不计失败。
+add_executable(screen_grab_test
+    core/screen_grab/screen_grab_test.cpp
+)
+target_link_libraries(screen_grab_test PRIVATE ocr_qf_screen_grab)
 
 # 分段性能基准：对每个引擎分别测量 start/recognize/stop 三段耗时
 add_executable(ocr_qf_bench
@@ -426,6 +453,22 @@ target_include_directories(http_util_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_options(http_util_test PRIVATE /utf-8)
 target_compile_definitions(http_util_test PRIVATE NOMINMAX)
 
+# 外部客户端兼容层契约测试（2026-12-09，方案 3 标准化）：验证
+# http/compat_layer.cpp 的 Umi-OCR 兼容（toUmiJson / sessionToUmiJson）
+# 与 OpenAI 兼容（extractOpenAiImageBase64 / toOpenAiJson / toOpenAiErrorJson）
+# 的**对外契约**——字段名、类型、状态码、单位换算（ms→秒）。
+# 第三方客户端按文档直连，字段一变即破坏兼容，故用契约测试钉死。
+# 零外部依赖（不链接引擎 / OpenCV / Winsock），任意机器可跑。
+add_executable(compat_layer_test
+    app/compat_layer_test.cpp
+    http/compat_layer.cpp
+    core/json_parse.cpp
+    core/cli_utils.cpp
+)
+target_include_directories(compat_layer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(compat_layer_test PRIVATE /utf-8)
+target_compile_definitions(compat_layer_test PRIVATE NOMINMAX)
+
 # 引擎 JSON 字段提取测试（M1，2026-12-08）：验证 core/json_extract.cpp 的
 # jsonExtractString / jsonExtractNumber / jsonExtractArray / jsonParseBlocks
 # （从 ai/translators/tiny/paddle 四处重复实现收敛），含转义还原、\uXXXX、
@@ -524,6 +567,9 @@ target_link_libraries(capture_phys_test PRIVATE user32 gdi32)
 #   · 截图类测试（capture_test / capture_cancel_test / capture_phys_test）
 #     依赖覆盖窗与真实鼠标输入，无法无人值守运行，不注册；
 #     如需运行，手动执行对应 exe（见 docs/DEVELOPMENT.md 的测试说明）。
+#   · 无头抓屏测试（screen_grab_test，2026-12-09）：纯函数部分（clampRect /
+#     regionToBmp）任意机器可跑；实机部分（findWindowRect / grabFullScreen /
+#     grabScreenRegion）在无桌面会话环境下打印 SKIP 不计失败，故可安全注册。
 #   · 依赖 OpenCV 运行库的测试（enhance_crop_test / session_json_test）
 #     仅在 configure 阶段检测到 engines/onnx/runtime/ 下有运行时 dll 时才注册
 #     （2026-12-09：CI runner 上 dll 不入库，无条件注册会让 ctest 直接
@@ -535,6 +581,7 @@ add_test(NAME reading_order   COMMAND reading_order_test)
 add_test(NAME text_fix        COMMAND text_fix_test)
 add_test(NAME cli_utils       COMMAND cli_utils_test)
 add_test(NAME http_util       COMMAND http_util_test)
+add_test(NAME compat_layer    COMMAND compat_layer_test)
 add_test(NAME json_extract    COMMAND json_extract_test)
 add_test(NAME tile_dedup      COMMAND tile_dedup_test)
 add_test(NAME refine_select   COMMAND refine_select_test)
@@ -544,6 +591,7 @@ add_test(NAME refine_crop     COMMAND refine_crop_test)
 add_test(NAME validate_config COMMAND validate_config_test)
 add_test(NAME settings_input COMMAND settings_input_test)
 add_test(NAME instance_control COMMAND instance_control_test)
+add_test(NAME screen_grab     COMMAND screen_grab_test)
 
 # ── 依赖 OpenCV / 引擎链接的测试（仅在运行时 dll 可用时注册）──
 if(OCRQF_RUNTIME_DLLS)
@@ -552,7 +600,7 @@ if(OCRQF_RUNTIME_DLLS)
 endif()
 
 # ── 测试聚合目标（2026-12-08，CI 用）──
-# 一次构建全部 13 个测试可执行文件，避免 CI 里重复罗列 -t 参数。
+# 一次构建全部测试可执行文件，避免 CI 里重复罗列 -t 参数。
 # 本地也可用：cmake --build build --target tests
 # 注：与 ctest 的分工——本目标只负责「编译」，ctest 负责「运行」。
 set(OCRQF_TEST_TARGETS
@@ -560,6 +608,7 @@ set(OCRQF_TEST_TARGETS
     json_extract_test tile_dedup_test refine_select_test block_dedup_test
     ctc_decode_test refine_crop_test validate_config_test settings_input_test
     session_json_test enhance_crop_test instance_control_test status_layout_test
+    screen_grab_test compat_layer_test
 )
 add_custom_target(tests DEPENDS ${OCRQF_TEST_TARGETS})
 

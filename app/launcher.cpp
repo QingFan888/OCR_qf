@@ -78,8 +78,10 @@ void showError(const std::wstring& msg) {
 }
 
 // 转发给 console 子进程，等待结束并透传退出码。
+// hideWindow=true 时传 CREATE_NO_WINDOW 隐藏子进程的控制台窗口
+//（用于 HTTP 服务的 external.http.no_window，2026-12-09）。
 int forwardTo(const wchar_t* exeName, const wchar_t* label,
-              LPWSTR* wargv, int wargc, int first) {
+              LPWSTR* wargv, int wargc, int first, bool hideWindow = false) {
     const std::wstring exe = moduleDir() + exeName;
     std::wstring cmd = L"\"" + exe + L"\"";
     for (int i = first; i < wargc; ++i) cmd += L" " + quoteArg(wargv[i]);
@@ -105,9 +107,12 @@ int forwardTo(const wchar_t* exeName, const wchar_t* label,
     }
     PROCESS_INFORMATION pi = {};
     std::wstring mutableCmd = cmd;   // CreateProcessW 可能改写缓冲区
+    // hideWindow：隐藏子进程控制台窗口（CREATE_NO_WINDOW）。stdout/stderr 句柄
+    // 仍按 forwardStd 转发，只是无处显示——服务照常运行。
+    const DWORD createFlags = hideWindow ? CREATE_NO_WINDOW : 0;
     const BOOL ok = CreateProcessW(
         exe.c_str(), mutableCmd.data(), nullptr, nullptr, TRUE,
-        0, nullptr, nullptr, &si, &pi);
+        createFlags, nullptr, nullptr, &si, &pi);
     if (!ok) {
         const DWORD err = GetLastError();
         showError(std::wstring(L"无法启动 ") + label + L"：\n" + exe
@@ -167,7 +172,11 @@ int main() {
             showError(L"HTTP 外部入口已在设置中关闭。\n请在 OCR_qf.exe →「外部入口」页开启。");
             rc = 2;
         } else {
-            rc = forwardTo(L"ocr_qf_http.exe", L"HTTP 服务", wargv, n, 2);
+            // external.http.no_window（2026-12-09）：隐藏 HTTP 服务控制台窗口。
+            // 与 GUI「启动服务」按钮共用同一配置键，行为一致。
+            const bool noWin = ocr_qf::readIniBoolEarly(
+                moduleDirA() + "config.ini", "external.http.no_window");
+            rc = forwardTo(L"ocr_qf_http.exe", L"HTTP 服务", wargv, n, 2, noWin);
         }
     } else if (mode == L"--help" || mode == L"-h" || mode == L"/?") {
         showHelp();

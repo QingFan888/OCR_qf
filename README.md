@@ -32,6 +32,7 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 - **引擎热缓存**：常驻引擎避免重复初始化，第二次调用耗时降低约 90%
 - **线程安全**：互斥锁 + 每请求本地配置副本，支持并发请求
 - **统一错误码**：CLI 退出码 / DLL 返回值 / HTTP `error_code` 三处一致（0/2/4/5/6/7）
+- **HTTP 接口标准化（2026-12-09）**：除自有 `/ocr` 外，新增 **Umi-OCR 兼容**（`POST /api/ocr`）与 **OpenAI 兼容**（`POST /v1/chat/completions`）两条路由——StarPie 等第三方工具不改代码即可直连。注意 OCR_qf 是 OCR 引擎而非视觉大模型，OpenAI 端点只返回识别文本。契约见 [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) §1.12 / §1.13
 - **零外部依赖**：HTTP 服务仅依赖 Winsock（`ws2_32`），CLI/DLL 仅依赖 WinHTTP（`winhttp`）
 - **应用重启**：设置页「应用」卡与系统托盘菜单（显示 / 重启 / 退出）均提供重启入口，安全保存配置后重启应用，让会话级设置（推理线程数 / 图优化等级 / 分块块大小）重新加载
 
@@ -48,7 +49,7 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 > **没有 EUI-NEO SDK 也能构建**：GUI 目标 `OCR_qf` 是全项目唯一依赖 EUI-NEO 的目标，
 > 但 `find_package` 在 configure 阶段就生效，SDK 缺失会导致整个工程无法配置。
 > 故提供开关 `OCRQF_BUILD_GUI`（默认 `ON`）：传 `-DOCRQF_BUILD_GUI=OFF` 即跳过
-> SDK 查找与 GUI 目标，只构建 CLI / HTTP / DLL / bench 与 13 个单元测试。
+> SDK 查找与 GUI 目标，只构建 CLI / HTTP / DLL / bench 与 17 个单元测试。
 > CI（GitHub Actions）就是这么跑的。开关为 `ON` 却找不到 SDK 时**显式报错**而非静默跳过。
 
 ### 构建步骤
@@ -75,18 +76,18 @@ ninja ocr_qf_http     # HTTP 服务
 ninja ocr_qf_api      # DLL
 ninja ocr_qf_dll_test # DLL 验证宿主
 ninja ocr_qf_bench    # 分段性能基准（start/recognize/stop 三段计时）
-ninja tests           # 一次编译全部 13 个单元测试（CI 用同一目标）
+ninja tests           # 一次编译全部 17 个单元测试（CI 用同一目标）
 ```
 
 ### 测试
 
 ```bash
 cd build
-ctest --output-on-failure        # 13 个纯逻辑测试，全部应通过
+ctest --output-on-failure        # 18 个测试（本地 dll 齐全），全部应通过
 # 或逐个运行：./validate_config_test.exe 等，详见 docs/TESTING.md
 ```
 
-CI 覆盖 13 个测试目标 + 全量 `/W4` 警告检查（自有代码警告数 > 0 即失败）；
+CI 覆盖 17 个测试目标 + 全量 `/W4` 警告检查（自有代码警告数 > 0 即失败）；
 **GUI 目标不参与 CI 回归**（runner 上拿不到私有 SDK），`app/` 下的编译错误须靠本地构建发现。
 
 ### 部署目录结构
@@ -163,10 +164,15 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 
 # 识别 + 翻译（图像）
 ./ocr_qf_cli.exe --image path/to/image.png --translate --target-lang zh-CN
+
+# 服务器抓屏（无头抓屏，2026-12-09 新增）：整屏 / 窗口 / 矩形
+./ocr_qf_cli.exe --capture-full --engine onnx --no-translate
+./ocr_qf_cli.exe --capture-window 记事本 --engine onnx --no-translate
+./ocr_qf_cli.exe --capture-rect 0,0,800,600 --engine onnx --no-translate
 ```
 
 **输出**：stdout 输出单行 JSON，日志走 stderr。
-**退出码**：`0`=成功，`2`=参数错误，`4`=引擎错误，`5`=OCR 失败，`6`=翻译失败（识别结果仍返回），`7`=输入文件不存在。
+**退出码**：`0`=成功，`2`=参数错误，`4`=引擎错误，`5`=OCR 失败，`6`=翻译失败（识别结果仍返回），`7`=输入文件不存在，`8`=抓屏失败（`--capture-*` 现场抓屏失败）。
 
 详见 [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) §4（CLI 形态）。
 
@@ -188,6 +194,8 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 | `/ocr` | POST | OCR 识别（JSON body，`image_base64` 字段） |
 | `/translate` | POST | 文本翻译（JSON body，`text` / `source_lang` / `target_lang`） |
 | `/ocr_translate` | POST | OCR + 翻译组合 |
+| `/capture` | POST | **服务器抓屏**，返回 base64 BMP + 尺寸（JSON body，`source` / `window` / `rect` 字段，2026-12-09 新增） |
+| `/ocr_capture` | POST | **服务器抓屏 + 识别**一步到位（同上，另可带 `engine` / `translate` / `target_lang`，2026-12-09 新增） |
 
 **curl 示例**：
 
@@ -215,10 +223,14 @@ rc = ocr_qf_ocr_file("path/to/image.png", 0, NULL, out, sizeof(out), &out_len);
 // 3. 翻译
 rc = ocr_qf_translate(b"hello world", NULL, NULL, out, sizeof(out), &out_len);
 
-// 4. 错误信息
+// 4. 抓屏 + 识别一步到位（2026-12-09 新增；ocr_qf_capture 只抓屏则不需要 init）
+OqrCaptureRequest req = {OQR_CAPTURE_FULL, NULL, 0, 0, 0, 0, 0};
+rc = ocr_qf_capture_ocr(&req, 0, NULL, out, sizeof(out), &out_len);
+
+// 5. 错误信息
 const char* err = ocr_qf_last_error();
 
-// 5. 释放资源
+// 6. 释放资源
 ocr_qf_shutdown();
 ```
 
@@ -264,7 +276,10 @@ OCR_qf/
 │   ├── text_fix.cpp/.hpp   # OCR 文本后处理（l/1 混淆检测）
 │   ├── refine_select.hpp   # 二次识别候选选择与合并纯逻辑（低置信块筛选 / 更可信才替换）
 │   ├── block_dedup.hpp     # 分块后文本级重复框去重纯逻辑（文本归一化 / 几何近似 / 合并策略）
-│   └── cli_utils.cpp/.hpp   # 共享工具函数
+│   ├── cli_utils.cpp/.hpp   # 共享工具函数
+│   └── screen_grab/        # 无头抓屏模块（2026-12-09 新增，CLI/HTTP/DLL 共用）
+│       ├── screen_grab.hpp/.cpp  # grabScreenRegion / clampRect / regionToBmp / findWindowRect / grabFullScreen
+│       └── screen_grab_test.cpp  # 无头抓屏单元测试（58 断言）
 ├── engines/          # OCR + 翻译引擎实现（注册表模式，见 core/ocr_engine.hpp）
 │   ├── ai/             # AI 大模型（多服务商）
 │   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）

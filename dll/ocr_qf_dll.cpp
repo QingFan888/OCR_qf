@@ -17,6 +17,7 @@
 #include "config/app_config.hpp"
 #include "core/session.hpp"
 #include "core/cli_utils.hpp"
+#include "core/screen_grab/screen_grab.hpp"   // 无头抓屏（2026-12-09）
 
 // 注：kAppVersion（config/app_config.hpp）为版本号单一来源，
 // ocr_qf_version 不再硬编码 "1.0.0"（P2-MAINT5）。
@@ -60,9 +61,12 @@ void writeOut(const std::string& json, char* out, size_t out_size, size_t* out_l
 }
 
 // 识别 + 翻译共用主体。逻辑收敛到 OcrSession，此处只做错误码映射与缓冲写入。
+// inputDesc：写入 SessionResult::input 的来源描述（默认 "image"）。
+//   抓屏路径传 "capture:<source>"，便于宿主区分「抓屏识别」与「传图识别」。
 int runOcr(const ocr_qf::AppConfig& cfg, const std::vector<unsigned char>& img,
            int do_translate,
-           char* out, size_t out_size, size_t* out_len) {
+           char* out, size_t out_size, size_t* out_len,
+           const std::string& inputDesc = "image") {
     if (img.empty()) {
         setError("图片数据为空");
         return OQR_ERR_INPUT;
@@ -87,6 +91,8 @@ int runOcr(const ocr_qf::AppConfig& cfg, const std::vector<unsigned char>& img,
         r.translate_ms = t.translate_ms;
     }
 
+    // 来源描述覆盖：recognize 内部固定写 "image"，抓屏路径需标注真实来源
+    r.input = inputDesc;
     writeOut(ocr_qf::toJson(r), out, out_size, out_len);
 
     if (do_translate && !r.translation_ok) {
@@ -95,6 +101,28 @@ int runOcr(const ocr_qf::AppConfig& cfg, const std::vector<unsigned char>& img,
     }
     setError("");
     return OQR_OK;
+}
+
+// ── C 结构体 → grab::Request 转换（2026-12-09）──
+// 返回 false 表示 source 非法或 req 为空（调用方报 OQR_ERR_PARAM）。
+// 用出参而非返回值：避免裸 new/delete（值语义，无泄漏风险）。
+// 为什么显式做整数→枚举映射而不在头文件 static_assert 校验顺序：
+// OqrCaptureRequest 的 source 是 int 常量（OQR_CAPTURE_*），与 grab::Source
+// 的枚举顺序是**约定**而非类型绑定。显式 switch 映射后，将来枚举顺序变了
+// 也会在此处编译期暴露（default 分支兜住未知值），不会静默错位。
+bool toGrabRequest(const OqrCaptureRequest* req, ocr_qf::grab::Request& out) {
+    if (!req) return false;
+    switch (req->source) {
+    case OQR_CAPTURE_FULL:    out.source = ocr_qf::grab::Source::Full;   break;
+    case OQR_CAPTURE_WINDOW:  out.source = ocr_qf::grab::Source::Window; break;
+    case OQR_CAPTURE_RECT:    out.source = ocr_qf::grab::Source::Rect;   break;
+    case OQR_CAPTURE_MONITOR: out.source = ocr_qf::grab::Source::Monitor; break;
+    default: return false;
+    }
+    if (req->window) out.windowTitle = req->window;
+    out.x = req->x; out.y = req->y; out.w = req->w; out.h = req->h;
+    out.monitorIndex = req->monitor;
+    return true;
 }
 
 } // namespace
@@ -200,6 +228,69 @@ OQR_API int ocr_qf_translate(const char* text, const char* src_lang,
     writeOut(ocr_qf::toTranslateJson(translated), out, out_size, out_len);
     setError("");
     return OQR_OK;
+}
+
+// ── 抓屏（2026-12-09，无头抓屏）──
+// 注意：本函数**不要求** ocr_qf_init——抓屏与 OCR 引擎无关，
+// 未初始化时也可调用（便于「只截图不识别」的轻量场景）。
+OQR_API int ocr_qf_capture(const OqrCaptureRequest* req,
+                           unsigned char* out, size_t out_size, size_t* out_len) {
+    if (out_len) *out_len = 0;
+    if (!req) { setError("抓屏请求为空"); return OQR_ERR_PARAM; }
+    if (!out || out_size == 0) { setError("输出缓冲区为空"); return OQR_ERR_PARAM; }
+
+    ocr_qf::grab::Request r;
+    if (!toGrabRequest(req, r)) {
+        setError("未知抓屏源 " + std::to_string(req->source)
+                 + "（支持 FULL/WINDOW/RECT/MONITOR）");
+        return OQR_ERR_PARAM;
+    }
+
+    const ocr_qf::grab::Shot shot = ocr_qf::grab::grabScreenRegion(r);
+    if (!shot.ok) {
+        // 抓屏失败统一映射为 OQR_ERR_CAPTURE(8)，细节进 last_error
+        setError("抓屏失败: " + shot.error);
+        return OQR_ERR_CAPTURE;
+    }
+
+    // 二进制写入：与 writeOut 同语义（可能截断，out_len 返回真实长度）
+    if (out_len) *out_len = shot.bmp.size();
+    const size_t n = shot.bmp.size() < out_size ? shot.bmp.size() : out_size;
+    memcpy(out, shot.bmp.data(), n);
+    setError("");
+    return OQR_OK;
+}
+
+OQR_API int ocr_qf_capture_ocr(const OqrCaptureRequest* req,
+                               int do_translate, const char* target_lang,
+                               char* out, size_t out_size, size_t* out_len) {
+    // 识别需要引擎，故本函数要求先 init（与 ocr_qf_ocr_image 一致）
+    if (!g_initialized) { setError("未调用 ocr_qf_init"); return OQR_ERR_PARAM; }
+    if (out_len) *out_len = 0;
+    if (!out || out_size == 0) { setError("输出缓冲区为空"); return OQR_ERR_PARAM; }
+
+    ocr_qf::grab::Request r;
+    if (!toGrabRequest(req, r)) {
+        setError("未知抓屏源 " + std::to_string(req ? req->source : -1)
+                 + "（支持 FULL/WINDOW/RECT/MONITOR）");
+        return OQR_ERR_PARAM;
+    }
+
+    const ocr_qf::grab::Shot shot = ocr_qf::grab::grabScreenRegion(r);
+    if (!shot.ok) {
+        setError("抓屏失败: " + shot.error);
+        return OQR_ERR_CAPTURE;
+    }
+
+    ocr_qf::AppConfig cfg = g_cfg;   // 本地副本，避免并发修改全局配置
+    if (target_lang && target_lang[0]) cfg.target_lang = target_lang;
+
+    // 复用 runOcr（内部已做互斥 + 错误码映射 + 缓冲写入）。
+    // inputDesc 标注抓屏来源，让宿主从 JSON 的 input 字段就能区分
+    // 「抓屏识别」与「传图识别」——否则 recognize 内部固定写 "image"，
+    // 宿主看不出这批结果是截屏来的还是用户传的文件。
+    const std::string desc = "capture:" + std::to_string(req->source);
+    return runOcr(cfg, shot.bmp, do_translate, out, out_size, out_len, desc);
 }
 
 OQR_API int ocr_qf_version(char* out, size_t out_size) {

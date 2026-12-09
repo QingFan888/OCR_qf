@@ -6,7 +6,7 @@
 >
 > 相关文档：[`ARCHITECTURE.md`](ARCHITECTURE.md)（分层架构）、[`USAGE_GUIDE.md`](USAGE_GUIDE.md)（使用指南）、[`TESTING.md`](TESTING.md)（测试）。
 >
-> **版本**：本文档对应 `kAppVersion = v1.0.4`（定义于 `config/app_config.hpp`，GUI / CLI / HTTP / DLL 四端同源）。
+> **版本**：本文档对应 `kAppVersion = v1.0.5`（定义于 `config/app_config.hpp`，GUI / CLI / HTTP / DLL 四端同源）。
 
 ---
 
@@ -96,10 +96,16 @@ POST /ocr?token=<token>
 | `POST` | `/ocr` | 是 | 图片 OCR（base64），默认不翻译 |
 | `POST` | `/translate` | 是 | 纯文本翻译 |
 | `POST` | `/ocr_translate` | 是 | 图片 OCR + 翻译（组合） |
+| `POST` | `/capture` | 是 | **服务器抓屏**，返回 base64 BMP + 尺寸（2026-12-09 新增） |
+| `POST` | `/ocr_capture` | 是 | **服务器抓屏 + 识别**（可选翻译）一步到位（2026-12-09 新增） |
+| `POST` | `/api/ocr` | 是 | **Umi-OCR 兼容**：第三方 OCR 工具直连（2026-12-09 新增，见 §1.12） |
+| `POST` | `/v1/chat/completions` | 是 | **OpenAI 兼容**：vision 风格端点（2026-12-09 新增，见 §1.13） |
 | `OPTIONS` | 任意 | 否 | CORS 预检 |
 | 其他 | 任意 | — | `404`，`{"ok":false,"error":"未知路由 <METHOD> <path>","error_code":404}` |
 
 **方法与路径必须同时匹配**：`GET /ocr` 会落到 404 分支（而非 405），因为路由判定是 `method == "POST" && path == "/ocr"` 的合取。
+
+> **兼容路由的响应格式与原生路由不同**：`/api/ocr` 返回 Umi 契约（`code`/`data`/`time`/`timestamp`），`/v1/chat/completions` 返回 OpenAI 契约（`choices`/`usage`）。它们**不含** `ok` 字段，详见各自章节。
 
 ### 1.4 `GET /health`
 
@@ -128,11 +134,14 @@ curl http://127.0.0.1:8080/health
 |---|---|---|---|
 | `image_base64` | `/ocr`、`/ocr_translate` | string | base64 编码的 PNG/BMP。**必需**，缺失或解码为空 → 400 |
 | `text` | `/translate` | string | 待翻译文本。**必需**，缺失 → 400 |
-| `engine` | `/ocr`、`/ocr_translate` | string | `ai` \| `onnx`。非法值 → 400 |
+| `source` | `/capture`、`/ocr_capture` | string | 抓屏范围：`full` \| `window` \| `rect`。**必需**，缺失 → 400。`monitor` 在 HTTP 侧不注册（多显示器语义对远程调用方无意义），传入 → 400 |
+| `window` | `/capture`、`/ocr_capture` | string | `source=window` 时的窗口标题子串（大小写不敏感）。**必需**，缺失 → 400 |
+| `rect` | `/capture`、`/ocr_capture` | string | `source=rect` 时的屏幕矩形，格式 `"x,y,w,h"`（四个逗号分隔整数，与 CLI `--capture-rect` 一致）。**必需**，缺失或格式非法 → 400 |
+| `engine` | `/ocr`、`/ocr_translate`、`/ocr_capture` | string | `ai` \| `onnx`。非法值 → 400 |
 | `backend` | **仅** `/translate` | string | `mymemory` \| `onlineapi` \| `localhttp` \| `llamacpp`。非法值 → 400 |
 | `source_lang` | 全部 | string | 源语言（如 `auto` / `en` / `zh-CN`）。空则用配置值 |
 | `target_lang` | 全部 | string | 目标语言。空则用配置值 |
-| `translate` | `/ocr`、`/ocr_translate` | string | `"true"` 时附带翻译。`/ocr` 默认 `false`，`/ocr_translate` 默认 `true` |
+| `translate` | `/ocr`、`/ocr_capture` | string | `"true"` 时附带翻译。`/ocr` 默认 `false`，`/ocr_capture` 默认 `false` |
 
 **请求级隔离**：`engine` / `backend` / 语种只作用于**当前请求**，通过参数传入会话，
 不写入全局基线配置——并发请求互不串扰（2026-12-08 P0-ARCH1 修复）。
@@ -183,11 +192,41 @@ curl -X POST http://192.168.1.50:8080/ocr \
   -H "Content-Type: application/json" \
   -H "X-OCR-QF-Token: your-secret-token" \
   -d '{"image_base64":"iVBORw0KGgo..."}'
+
+# 服务器抓屏（只抓图，返回 base64 BMP）
+curl -X POST http://127.0.0.1:8080/capture \
+  -H "Content-Type: application/json" \
+  -d '{"source":"full"}'
+
+# 抓屏 + 识别一步到位（可选翻译）
+curl -X POST http://127.0.0.1:8080/ocr_capture \
+  -H "Content-Type: application/json" \
+  -d '{"source":"rect","rect":"0,0,800,600","engine":"onnx","translate":"true","target_lang":"en"}'
+
+# 截取标题匹配的窗口
+curl -X POST http://127.0.0.1:8080/ocr_capture \
+  -H "Content-Type: application/json" \
+  -d '{"source":"window","window":"记事本","engine":"onnx"}'
 ```
 
 ### 1.7 响应
 
 **成功**（`/ocr`、`/ocr_translate`）——完整字段见[第 4 节](#4-响应-json-字段契约)。
+
+**成功**（`/capture`）——只抓屏不识别，字段与 OCR 响应不同：
+
+```json
+{"ok":true,"image_base64":"<base64 BMP>","width":1920,"height":1080,"format":"bmp"}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `ok` | bool | 恒为 `true` |
+| `image_base64` | string | base64 编码的 BMP 文件字节（与 `/ocr` 的 `image_base64` 入参对称） |
+| `width` / `height` | number | 实际抓到的尺寸（钳制后） |
+| `format` | string | 恒为 `"bmp"` |
+
+**成功**（`/ocr_capture`）——字段与 `/ocr` 完全一致（`toJson` 格式，见[第 4 节](#4-响应-json-字段契约)），`input` 字段为 `capture:<source>`（如 `capture:full` / `capture:window:记事本` / `capture:rect:0,0,800,600`）。
 
 **成功**（`/translate`）——由 `toTranslateJson()` 生成，字段集与 OCR 响应不同：
 
@@ -214,11 +253,11 @@ curl -X POST http://192.168.1.50:8080/ocr \
 | HTTP 状态 | 触发条件 | `error_code` |
 |---|---|---|
 | `200 OK` | 正常响应 | — |
-| `400 Bad Request` | 请求行无法解析；JSON 语法非法；缺少必需字段；未知 `engine` / `backend`；`Content-Length` 非法或请求体未收全 | 400 |
+| `400 Bad Request` | 请求行无法解析；JSON 语法非法；缺少必需字段；未知 `engine` / `backend` / `source`；`rect` 格式非法；`Content-Length` 非法或请求体未收全 | 400 |
 | `401 Unauthorized` | 缺少或无效令牌（非回环绑定时） | 401 |
-| `404 Not Found` | 方法与路径组合未命中任何路由 | 404 |
+| `404 Not Found` | 方法与路径组合未命中任何路由；**抓屏目标未找到**（`/capture`、`/ocr_capture` 的窗口标题无匹配、`monitor` 源未实现） | 404 |
 | `413 Payload Too Large` | 请求体超过 **16 MB** 上限 | 413 |
-| `500 Internal Server Error` | 引擎/翻译抛出异常；OCR 失败 | 500 |
+| `500 Internal Server Error` | 引擎/翻译抛出异常；OCR 失败；**抓屏失败**（抓屏 API 层失败） | 500 |
 | `502 Bad Gateway` | `/translate` 的上游翻译服务失败 | 502 |
 | `503 Service Unavailable` | 并发连接数超过上限 | 503 |
 
@@ -279,6 +318,115 @@ Access-Control-Max-Age: 86400
 
 `OPTIONS` 预检**不需要令牌**（预检不带业务数据），响应体为 `{"ok":true}`。
 
+### 1.12 `POST /api/ocr` —— Umi-OCR 兼容（2026-12-09 新增）
+
+**用途**：让 Umi-OCR 生态的第三方工具（典型如 **StarPie** 的「自定义 HTTP」OCR）
+不改代码直接连 OCR_qf。StarPie 默认把选区截图以 PNG base64 发到
+`http://127.0.0.1:1224/api/ocr`，本路由复刻该契约，只需在 StarPie 里把
+URL 改成 OCR_qf 的地址即可。
+
+**请求**（与 Umi-OCR v2.1.0+ 契约一致）：
+
+```json
+{
+  "base64": "iVBORw0KGgoAAAAN...",
+  "options": { "data.format": "text" }
+}
+```
+
+| 字段 | 类型 | 必需 | 说明 |
+|---|---|---|---|
+| `base64` | string | 是 | 待识别图像的 base64。**字段名是 `base64`**（Umi 官方契约），也兼容本项目的 `image_base64`。带不带 `data:image/png;base64,` 前缀均可（实现会剥前缀） |
+| `options.data.format` | string | 否 | `text`（默认）或 `dict`。`text` 时 `data` 为纯字符串；`dict` 时 `data` 为对象 `{"text":...,"blocks":[...]}` |
+
+> **注意**：Umi 官方字段名是 `base64`，**不是** `base64_data`。早期文档若写过
+> `base64_data` 属笔误，本实现以 Umi 官方手册为准。
+
+**响应**（Umi 契约）：
+
+```json
+{"code":100,"data":"识别出的文本","time":0.052,"timestamp":1796804335.000}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `code` | int | `100` 成功 / `101` 图中无文本 / `102` 图片解码失败 / `103` 引擎识别失败（102/103 为本项目扩展码，便于区分「没字」与「引擎挂了」） |
+| `data` | string \| object | `code==100` 且 `format=text` 时为纯文本；`format=dict` 时为 `{"text":...,"blocks":[...]}` 对象；失败时为错误原因字符串 |
+| `time` | double | 识别耗时，**单位秒**（内部 `SessionResult.total_ms` 是毫秒，此处已换算） |
+| `timestamp` | double | 任务开始时间，**Unix 秒** |
+
+**HTTP 状态行语义**：引擎失败（`code` 102/103）时 HTTP 状态行仍为 `200`，
+客户端须按 `code` 判断——这与 Umi 行为一致。但**缺字段 / base64 解码失败**
+属协议错误，回 `400` + `{"ok":false,"error":...,"error_code":400}`。
+
+**StarPie 接入配置**：
+1. StarPie → 截屏识字 (OCR) → 接口配置 → 选「自定义 HTTP」
+2. 服务 URL 填 `http://127.0.0.1:<port>/api/ocr`（`<port>` 为 OCR_qf HTTP 端口）
+3. 若 OCR_qf 绑回环且未设令牌，StarPie 无需额外鉴权配置
+
+### 1.13 `POST /v1/chat/completions` —— OpenAI 兼容（2026-12-09 新增）
+
+**用途**：让 OpenAI 生态的工具（StarPie 的「AI 视觉大模型」、各类 AI 客户端）
+把 OCR_qf 当作一个 vision 端点直连。
+
+> ⚠️ **能力边界（务必告知最终用户）**：OCR_qf 是 **OCR 引擎，不是视觉大模型（无 VLM）**。
+> 本端点只返回**识别出的纯文本**。客户端若选择 LaTeX 公式 / Markdown 表格 /
+> 智能互译等「输出解析模式」，得到的是 OCR 原文而非模型生成的内容——这是
+> 引擎能力决定的，不是故障。响应里的扩展字段 `ocr_engine:true` 供客户端识别这一点。
+
+**请求**（OpenAI vision 风格）：
+
+```json
+{
+  "model": "gpt-4o",
+  "messages": [
+    {"role": "user", "content": [
+      {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+    ]}
+  ]
+}
+```
+
+| 字段 | 类型 | 必需 | 说明 |
+|---|---|---|---|
+| `model` | string | 否 | 回显用，缺省 `ocr-qf` |
+| `messages[].content[].image_url.url` | string | 是 | 图片 data URI 或裸 base64。**取最后一张图**（OCR 单图语义）；也兼容 `image_url` 直接为字符串、`content` 直接为字符串等简化形态 |
+
+**响应**（OpenAI chat.completion 形态）：
+
+```json
+{
+  "id": "chatcmpl-cdd2bc12",
+  "object": "chat.completion",
+  "created": 1796804321,
+  "model": "ocr-qf",
+  "choices": [{"index": 0, "message": {"role": "assistant", "content": "识别文本"}, "finish_reason": "stop"}],
+  "usage": {"prompt_tokens": 85, "completion_tokens": 12, "total_tokens": 97},
+  "ocr_ms": 1.410,
+  "ocr_engine": true
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | string | `chatcmpl-` + 8 位十六进制 |
+| `object` | string | 恒为 `chat.completion` |
+| `created` | int | Unix 秒 |
+| `model` | string | 回显请求的 `model`，缺省 `ocr-qf` |
+| `choices[0].message.content` | string | 识别出的文本（无文本时为空串，**不算错误**） |
+| `usage.*` | int | **估算值**：`prompt_tokens` 恒 85（图片粗估），`completion_tokens` 按字符折算（CJK 1 字≈1 token、英文 4 字符≈1 token）。仅供客户端用量展示，不参与计费 |
+| `ocr_ms` | double | 本项目扩展：识别耗时（毫秒） |
+| `ocr_engine` | bool | 本项目扩展：恒 `true`，标明这是 OCR 结果而非模型生成 |
+
+**错误响应**（OpenAI 错误规范）：
+
+```json
+{"error": {"message": "messages 中未找到 image_url 图片数据", "type": "invalid_request_error", "code": "missing_image", "param": null}}
+```
+
+`type` 为 `invalid_request_error`（缺图/解码失败，HTTP 400）或 `server_error`
+（引擎失败，HTTP 500）。
+
 ---
 
 ## 2. DLL API（`ocr_qf_api.dll`）
@@ -302,10 +450,12 @@ Access-Control-Max-Age: 86400
 #define OQR_ERR_OCR         5   /* OCR 识别失败 */
 #define OQR_ERR_TRANSLATE   6   /* 翻译失败（识别结果仍在 out 缓冲区中） */
 #define OQR_ERR_INPUT       7   /* 输入读取失败（文件不存在等） */
+#define OQR_ERR_CAPTURE     8   /* 抓屏失败（2026-12-09：抓屏 API 失败 / 窗口未找到 / 矩形非法 / monitor 未实现） */
 ```
 
 与 CLI 退出码体系一致。**注意 `OQR_ERR_TRANSLATE`（6）是「部分成功」**：
 识别 JSON 已经写入 `out`，调用方仍可读取 `original_text` 与 `blocks`。
+**`OQR_ERR_CAPTURE`（8）与 `OQR_ERR_INPUT`（7）的区分**：7 是「你给我的输入我读不到」（文件/剪贴板），8 是「你要我现场抓，我抓不到」（抓屏 API / 窗口 / 矩形）。
 
 ### 2.3 生命周期
 
@@ -362,6 +512,69 @@ if (rc == OQR_OK && len <= sizeof(buf)) {
 
 > `writeOut()` 不写结尾 NUL。`out_len` 是「JSON 字节数」，不是「含 NUL 的长度」。
 
+### 2.4b 抓屏（2026-12-09 新增，无头抓屏）
+
+```c
+/* 抓屏请求 C 结构体（按值传递，字段平铺，无 std 类型） */
+typedef struct OqrCaptureRequest {
+    int source;          /* OQR_CAPTURE_* 之一 */
+    const char* window;  /* source==OQR_CAPTURE_WINDOW 时的标题子串（UTF-8，可为 NULL） */
+    int x, y, w, h;      /* source==OQR_CAPTURE_RECT 时的屏幕坐标与尺寸 */
+    int monitor;         /* source==OQR_CAPTURE_MONITOR 时的显示器序号（第一版未实现） */
+} OqrCaptureRequest;
+
+/* 抓屏源常量（与 core/screen_grab 的 grab::Source 一一对应，用 int 便于宿主封送） */
+#define OQR_CAPTURE_FULL     0   /* 整个主屏 */
+#define OQR_CAPTURE_WINDOW   1   /* 按窗口标题匹配（取最顶层可见窗口） */
+#define OQR_CAPTURE_RECT     2   /* 指定屏幕矩形 */
+#define OQR_CAPTURE_MONITOR  3   /* 指定显示器序号 —— 第一版未实现，返回 OQR_ERR_CAPTURE */
+
+int ocr_qf_capture(const OqrCaptureRequest* req,
+                   unsigned char* out, size_t out_size, size_t* out_len);
+
+int ocr_qf_capture_ocr(const OqrCaptureRequest* req, int do_translate,
+                       const char* target_lang,
+                       char* out, size_t out_size, size_t* out_len);
+```
+
+**`ocr_qf_capture`（只抓屏，不识别）**：
+
+| 参数 | 说明 |
+|---|---|
+| `req` | 抓屏请求（按值传递）。`source` 决定范围；`window` / `x,y,w,h` 按 `source` 取用 |
+| `out` / `out_size` | 输出缓冲区（**BMP 文件字节，二进制**，非 JSON）。为空或 `out_size == 0` → `OQR_ERR_PARAM` |
+| `out_len` | 实际写入的字节数（可能大于 `out_size`，此时 `out` 被截断） |
+
+- **不需要 `ocr_qf_init`**——抓屏与 OCR 引擎无关，未初始化也可调用（便于「只截图不识别」的轻量场景）。
+- **返回值**：`0` 成功；`2` 参数错误（`req`/`out`/`out_len` 为空、`source` 未知）；`8` 抓屏失败（BitBlt 失败 / 窗口未找到 / 矩形非法 / `monitor` 未实现），详情见 `ocr_qf_last_error()`。
+- 抓到的 BMP 字节可直接喂给 `ocr_qf_ocr_image`，或自行存文件。
+
+**`ocr_qf_capture_ocr`（抓屏 + 识别一步到位）**：
+
+- 内部走 `ocr_qf_capture` + `ocr_qf_ocr_image`，结果 JSON 写入 `out`（与 `ocr_qf_ocr_image` 同格式），`input` 字段为 `capture:<source>`。
+- `do_translate` / `target_lang` 语义同 `ocr_qf_ocr_image`。
+- **要求先 `ocr_qf_init`**（识别需要引擎），未初始化返回 `OQR_ERR_PARAM`。
+- **返回值**：`0` 成功；`2` 参数错误 / 未初始化；`4` 引擎启动失败；`5` OCR 失败；`6` 翻译失败（识别 JSON 仍写入 `out`）；`8` 抓屏失败（此时 `out` 不含 JSON）。
+
+```c
+#include "dll/ocr_qf_api.hpp"
+
+/* 只抓屏（无需 init） */
+OqrCaptureRequest req = {OQR_CAPTURE_RECT, NULL, 0, 0, 800, 600, 0};
+unsigned char bmp[1 << 22];
+size_t bmpLen = 0;
+int rc = ocr_qf_capture(&req, bmp, sizeof(bmp), &bmpLen);
+if (rc == OQR_OK) { /* bmp[0..bmpLen) 是 BMP 文件字节 */ }
+
+/* 抓屏 + 识别（需先 init） */
+ocr_qf_init(NULL);
+char json[65536];
+size_t jsonLen = 0;
+rc = ocr_qf_capture_ocr(&req, 1, "en", json, sizeof(json), &jsonLen);
+if (rc == OQR_OK && jsonLen <= sizeof(json)) { /* json 是识别 JSON，input 为 "capture:rect" */ }
+ocr_qf_shutdown();
+```
+
 ### 2.5 翻译
 
 ```c
@@ -383,7 +596,7 @@ int ocr_qf_version(char* out, size_t out_size);
 const char* ocr_qf_last_error(void);
 ```
 
-- `ocr_qf_version()` 输出版本 JSON：`{"tool":"ocr_qf_dll","version":"v1.0.4"}`。
+- `ocr_qf_version()` 输出版本 JSON：`{"tool":"ocr_qf_dll","version":"v1.0.5"}`。
   版本号来自 `kAppVersion`，与 GUI / CLI 同源。
   **该函数不要求先 `ocr_qf_init`**，也不校验 `out` 是否为空（传 `NULL` 时只写 `out_len`，不写内容），
   因此可在初始化失败时用它探测 DLL 版本。
@@ -403,6 +616,10 @@ size_t len = 0;
 
 ocr_qf_ocr_file("shot.png", 0, NULL, buf, sizeof(buf), &len);
 ocr_qf_translate("你好", "auto", "en", buf, sizeof(buf), &len);
+
+/* 抓屏 + 识别一步到位（2026-12-09 新增） */
+OqrCaptureRequest req = {OQR_CAPTURE_FULL, NULL, 0, 0, 0, 0, 0};
+ocr_qf_capture_ocr(&req, 0, NULL, buf, sizeof(buf), &len);
 
 ocr_qf_shutdown();
 ```
@@ -439,7 +656,7 @@ dll.ocr_qf_shutdown()
 ocr_qf_cli.exe [输入] [选项]
 ```
 
-**输入四选一，必须提供恰好一个**（0 个或多个都退出码 2）：
+**输入五选一，必须提供恰好一个**（0 个或多个都退出码 2）：
 
 | 参数 | 说明 |
 |---|---|
@@ -447,6 +664,9 @@ ocr_qf_cli.exe [输入] [选项]
 | `--clipboard-image` | 系统剪贴板中的图片（`CF_DIB`）→ 走 OCR |
 | `--text <string>` | 直接传入待翻译文本 → 跳过 OCR |
 | `--clipboard-text` | 系统剪贴板中的文字（`CF_UNICODETEXT`）→ 跳过 OCR |
+| `--capture-full` | **服务器抓屏**：截取整个主屏后识别（2026-12-09 新增） |
+| `--capture-window <标题>` | **服务器抓屏**：截取标题匹配的窗口后识别（子串匹配、大小写不敏感，取最顶层可见窗口） |
+| `--capture-rect X,Y,W,H` | **服务器抓屏**：截取指定屏幕矩形后识别（四个逗号分隔整数，越界自动钳制；格式解析为严格模式，`12abc` 被拒绝） |
 
 ### 3.2 选项
 
@@ -469,18 +689,19 @@ ocr_qf_cli.exe [输入] [选项]
 |---|---|
 | `0` | 成功 |
 | `1` | 未分类错误（异常） |
-| `2` | 参数 / 用法错误（缺参数、未知参数、输入来源冲突、端口越界等） |
+| `2` | 参数 / 用法错误（缺参数、未知参数、输入来源冲突、端口越界、`--capture-rect` 格式非法等） |
 | `4` | OCR 引擎启动失败 |
 | `5` | OCR 识别失败 |
 | `6` | 翻译失败（识别 / 原文成功，仍输出结果） |
 | `7` | 输入读取失败（文件不存在 / 剪贴板为空） |
+| `8` | 抓屏失败（`--capture-*` 现场抓屏失败：抓屏 API 失败 / 窗口未找到 / 矩形越界钳制后为空。与 `7` 的区分：`7` 是「你给我的输入我读不到」，`8` 是「你要我现场抓，我抓不到」） |
 
 ### 3.4 输出
 
 stdout 输出**单行 JSON**（`toJson()` 格式）。`--version` 输出：
 
 ```json
-{"tool":"ocr_qf_cli","version":"v1.0.4"}
+{"tool":"ocr_qf_cli","version":"v1.0.5"}
 ```
 
 `input` 字段的取值随输入来源变化：
@@ -490,6 +711,9 @@ stdout 输出**单行 JSON**（`toJson()` 格式）。`--version` 输出：
 | `--image shot.png` | `image:shot.png` |
 | `--clipboard-image` | `clipboard-image` |
 | `--text` / `--clipboard-text` | `text` |
+| `--capture-full` | `capture:full` |
+| `--capture-window 记事本` | `capture:window:记事本` |
+| `--capture-rect 0,0,800,600` | `capture:rect:0,0,800,600` |
 
 ### 3.5 示例
 
@@ -498,6 +722,9 @@ ocr_qf_cli.exe --image shot.png --engine onnx
 ocr_qf_cli.exe --clipboard-image --target-lang en
 ocr_qf_cli.exe --text "hello world" --backend mymemory --target-lang zh-CN
 ocr_qf_cli.exe --image shot.png --no-translate
+ocr_qf_cli.exe --capture-full --engine onnx --no-translate
+ocr_qf_cli.exe --capture-window 记事本 --engine onnx --no-translate
+ocr_qf_cli.exe --capture-rect 0,0,800,600 --engine onnx --no-translate
 ```
 
 ---
@@ -625,6 +852,7 @@ ocr_qf_cli.exe --image shot.png --no-translate
 | `5` | OCR 识别失败 |
 | `6` | 翻译失败 |
 | `7` | 输入读取失败 |
+| `8` | 抓屏失败（DLL `ocr_qf_capture*`；HTTP 侧抓屏失败映射为 500，目标未找到映射为 404） |
 
 > HTTP 路由对引擎错误码做了收敛：`doOcr()` 里引擎失败一律映射为 HTTP 500，
 > 但响应体的 `error_code` 也写成 500（不透传内部的 4/5）。
@@ -661,6 +889,8 @@ DLL 在 **初始化时**拦截：
 | `external.http.port` | `8080` | 监听端口（`--port` 可覆盖）。**需为 1~65535 的纯数字**；非法值（非数字/越界/前导零）在 loadConfig 被钳制为 8080，HTTP 服务启动时若检测到非法配置会打印告警并回落（2026-12-08，C2） |
 | `external.http.bind` | `127.0.0.1` | 监听地址（`--bind` 可覆盖）。**非回环值会触发令牌强制校验** |
 | `external.http.token` | 空 | 访问令牌（优先级最低，见 1.1 的四级优先级链） |
+| `external.http.interactive_capture` | `0` | HTTP 交互式截图开关（`1` = 允许客户端触发服务器屏幕框选截图）。**第二步覆盖层接入的开关**；第一版无头抓屏（`/capture`、`/ocr_capture`）不受此开关限制，任何情况下可用 |
+| `external.http.capture_timeout_sec` | `60` | 交互式截图等待用户框选的超时秒数。合法域 `10~300`（`clampCaptureTimeout` 钳制，超范围/非法值回落默认 60）；超时返回 `408`。仅 `interactive_capture=1` 时有意义 |
 
 ---
 
@@ -713,7 +943,7 @@ for (int k = 0; k < kEngineCount; ++k) { /* ... */ }
 
 ## 7. 版本与兼容性
 
-- 版本号单一来源：`config/app_config.hpp` 的 `kAppVersion`（当前 `v1.0.4`）。
+- 版本号单一来源：`config/app_config.hpp` 的 `kAppVersion`（当前 `v1.0.5`）。
   GUI 水印、CLI `--version`、DLL `ocr_qf_version()` 三处同源。
 - **向后兼容策略**：响应 JSON **只增字段、不改已有字段语义、不删除字段**。
   调用方应按键名解析，不要依赖字段顺序或字段总数。

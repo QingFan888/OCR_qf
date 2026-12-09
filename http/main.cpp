@@ -9,6 +9,10 @@
 //   POST /ocr             图片 OCR（base64）
 //   POST /translate       文本翻译
 //   POST /ocr_translate   图片 OCR + 翻译（组合）
+//   POST /capture         服务器抓屏，返回 base64（2026-12-09，无头抓屏）
+//   POST /ocr_capture     服务器抓屏 + 识别（2026-12-09，无头抓屏）
+//   POST /api/ocr             Umi-OCR 兼容（2026-12-09，方案 3 标准化）
+//   POST /v1/chat/completions OpenAI 兼容（2026-12-09，方案 3 标准化）
 //   OPTIONS *             CORS 预检
 //
 // 请求体（JSON）字段：
@@ -19,10 +23,19 @@
 //   source_lang    源语言（默认读 config.ini）
 //   target_lang    目标语言（默认读 config.ini）
 //   translate      bool，是否执行翻译（/ocr 用）
+//   source         full | window | rect（/capture 与 /ocr_capture 用）
+//   window         标题子串（source=window 时）
+//   rect           "x,y,w,h"（source=rect 时）
+//
+// 兼容路由的字段（2026-12-09 新增，见 http/compat_layer.hpp）：
+//   /api/ocr             base64（Umi 字段名）或 image_base64；可选 options.data.format
+//   /v1/chat/completions messages[].content[].image_url.url（data URI）
 //
 // 响应（JSON）：
 //   成功：{ ok:true, ..., original_text, blocks[], translated_text, translation_ok, ... }
 //   失败：{ ok:false, error:"...", error_code: <int> }
+//   /api/ocr 成功：{ code:100|101, data, time, timestamp }（Umi 契约）
+//   /v1/chat/completions 成功：{ id, object, created, model, choices[], usage }
 //
 // 用法：
 //   ocr_qf_http.exe --port 8080 [--config config.ini] [--bind 127.0.0.1]
@@ -40,6 +53,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cctype>
+#include <ctime>          // std::time（兼容路由的 timestamp 字段，2026-12-09）
 #include <memory>
 #include <mutex>
 #include <string>
@@ -49,15 +63,55 @@
 #include "config/app_config.hpp"
 #include "core/session.hpp"
 #include "core/cli_utils.hpp"
+#include "core/pipe_utils.hpp"            // base64Encode（/capture 响应编码，2026-12-09）
+#include "core/screen_grab/screen_grab.hpp"   // 无头抓屏（2026-12-09）
 #include "http/http_util.hpp"   // 纯函数工具集（base64/头解析/令牌/请求解析/响应构造，T2）
+#include "http/compat_layer.hpp" // 外部客户端兼容层（Umi / OpenAI，2026-12-09 方案 3）
 
 #pragma comment(lib, "ws2_32.lib")
 
 // HTTP 纯函数工具集（http_util.hpp）的命名空间别名，
 // 避免下方路由/主循环代码里到处写 ocr_qf::http:: 前缀。
 namespace hu = ocr_qf::http;
+// 兼容层（compat_layer.hpp）别名：Umi / OpenAI 格式转换。
+namespace cp = ocr_qf::compat;
 
 namespace {
+
+// ── 矩形字符串解析（2026-12-09，抓屏路由用）──
+// 解析 "x,y,w,h"（四个逗号分隔整数，可带负号）。非法格式返回 false。
+// 为什么不用 atoi 逐个读：atoi 对 "abc" 返回 0、对 "12abc" 返回 12，
+// 都会静默产生错误坐标。这里要求四个字段都是纯整数且恰好 4 个，
+// 格式错误立刻报错，不猜用户意图。
+// 与 cli/main.cpp 的 parseRect 同算法（两处独立实现：CLI 与 HTTP 是不同
+// 可执行目标，共享需引入新公共模块；本函数仅 30 行，重复成本低于耦合成本）。
+bool parseRectString(const std::string& s, int& x, int& y, int& w, int& h) {
+    int vals[4] = {};
+    int field = 0;
+    size_t i = 0;
+    while (i <= s.size() && field < 4) {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+        bool neg = false;
+        if (i < s.size() && (s[i] == '-' || s[i] == '+')) { neg = (s[i] == '-'); ++i; }
+        if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
+        long long v = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            v = v * 10 + (s[i] - '0');
+            if (v > 2147483647LL) return false;   // 溢出保护
+            ++i;
+        }
+        vals[field++] = static_cast<int>(neg ? -v : v);
+        if (field == 4) {
+            if (i != s.size()) return false;   // 尾部有垃圾
+            break;
+        }
+        if (i >= s.size() || s[i] != ',') return false;
+        ++i;
+    }
+    if (field != 4) return false;
+    x = vals[0]; y = vals[1]; w = vals[2]; h = vals[3];
+    return true;
+}
 
 // ── 服务配置 ──
 struct ServerConfig {
@@ -103,6 +157,22 @@ void printHelp() {
         "  POST /ocr             图片 OCR（JSON: image_base64, engine, target_lang, translate）\n"
         "  POST /translate       文本翻译（JSON: text, backend, source_lang, target_lang）\n"
         "  POST /ocr_translate   图片 OCR + 翻译\n"
+        "  POST /capture         服务器抓屏，返回 base64（JSON: source, window, rect）\n"
+        "  POST /ocr_capture     服务器抓屏 + 识别（同上，另可带 engine/translate/target_lang）\n"
+        "  POST /api/ocr             Umi-OCR 兼容（JSON: base64, options.data.format）\n"
+        "  POST /v1/chat/completions OpenAI 兼容 vision（JSON: model, messages）\n"
+        "\n"
+        "兼容路由说明（2026-12-09 新增）:\n"
+        "  /api/ocr  响应为 Umi 契约 {code:100|101|103, data, time(秒), timestamp(Unix秒)}。\n"
+        "            StarPie「自定义 HTTP」填 http://127.0.0.1:<port>/api/ocr 即可。\n"
+        "  /v1/chat/completions  响应为 OpenAI chat.completion 形态。\n"
+        "            **注意**：OCR_qf 是 OCR 引擎而非视觉大模型，只返回识别纯文本；\n"
+        "            客户端的 LaTeX/表格/互译等输出解析模式不受支持。\n"
+        "\n"
+        "抓屏字段（/capture 与 /ocr_capture）:\n"
+        "  source   full | window | rect（必填；monitor 源不支持）\n"
+        "  window   source=window 时的标题子串（大小写不敏感，取最顶层匹配窗口）\n"
+        "  rect     source=rect 时的 \"x,y,w,h\"（屏幕坐标，越界自动钳制）\n"
         "\n"
         "选项:\n"
         "  --port <n>        监听端口（默认取 config.ini 的 external.http.port，缺省 8080）\n"
@@ -141,6 +211,144 @@ std::string handleHealth() {
         + ",\"translate_enabled\":" + std::string(cfg.enable_translate ? "true" : "false")
         + "}";
     return j;
+}
+
+// ── 抓屏请求解析（2026-12-09，无头抓屏）──
+// 从请求体里解析 source / window / rect 三个字段，构造 grab::Request。
+// 返回值：true = 解析成功（req 有效）；false = 失败（err 为给客户端的错误文案，
+// code 为 HTTP 状态码）。
+//
+// 为什么 rect 用 "x,y,w,h" 字符串而非 JSON 数组：
+// core/json_parse.hpp 的 parseFlatObject 对「对象/数组」值只返回原始 JSON 文本、
+// 不做嵌套解析（见该头文件设计取舍第 20-21 行）。要支持数组得扩展解析器，
+// 而逗号分隔字符串用现有 jsonField 就能取到，且与 CLI 的 --capture-rect 参数
+// 格式一致（用户在 CLI 和 HTTP 之间切换时心智负担更小）。
+struct CaptureParseResult {
+    bool ok = false;
+    ocr_qf::grab::Request req;
+    std::string error;
+    int httpStatus = 400;
+};
+
+CaptureParseResult parseCaptureRequest(const hu::ParsedBody& body) {
+    CaptureParseResult out;
+
+    const std::string src = hu::jsonField(body, "source");
+    if (src.empty()) {
+        out.error = "缺少 source 字段（full | window | rect）";
+        return out;
+    }
+
+    if (src == "full") {
+        out.req.source = ocr_qf::grab::Source::Full;
+    } else if (src == "window") {
+        const std::string title = hu::jsonField(body, "window");
+        if (title.empty()) {
+            out.error = "source=window 时须提供 window 字段（标题子串）";
+            return out;
+        }
+        out.req.source = ocr_qf::grab::Source::Window;
+        out.req.windowTitle = title;
+    } else if (src == "rect") {
+        // rect 格式："x,y,w,h"（四个逗号分隔整数），与 CLI --capture-rect 一致
+        const std::string rect = hu::jsonField(body, "rect");
+        if (rect.empty()) {
+            out.error = "source=rect 时须提供 rect 字段（格式 \"x,y,w,h\"）";
+            return out;
+        }
+        int x, y, w, h;
+        if (!parseRectString(rect, x, y, w, h)) {
+            out.error = "rect 格式非法，应为 \"x,y,w,h\"（四个整数），收到 '" + rect + "'";
+            return out;
+        }
+        out.req.source = ocr_qf::grab::Source::Rect;
+        out.req.x = x; out.req.y = y; out.req.w = w; out.req.h = h;
+    } else if (src == "monitor") {
+        // monitor 源在 HTTP 侧不注册（docs/decisions-capture-capability.md §9 决定 1）：
+        // 多显示器语义在远程调用场景下对调用方无意义（看不到服务器有几块屏），
+        // 且实现需要 EnumDisplayMonitors + DPI 处理。明确拒绝而非静默回落主屏。
+        out.error = "HTTP 入口不支持 monitor 源（多显示器待后续版本）";
+        out.httpStatus = 400;
+        return out;
+    } else {
+        out.error = "未知 source '" + src + "'（支持 full | window | rect）";
+        return out;
+    }
+
+    out.ok = true;
+    return out;
+}
+
+// ── POST /capture：只抓屏，返回 base64 ──
+// 价值：让远程客户端能「让服务器截个图给我看」，不必自己截了再传 base64。
+std::string doCapture(const hu::ParsedBody& body) {
+    const CaptureParseResult pr = parseCaptureRequest(body);
+    if (!pr.ok) return hu::jsonError(pr.error, pr.httpStatus);
+
+    const ocr_qf::grab::Shot shot = ocr_qf::grab::grabScreenRegion(pr.req);
+    if (!shot.ok) {
+        // 抓屏失败映射：目标未找到 → 404（资源不存在），其余 → 500
+        const int status = (shot.error_code == ocr_qf::grab::err::kTargetNotFound) ? 404 : 500;
+        return hu::jsonError("抓屏失败: " + shot.error, status);
+    }
+
+    // 响应：base64 编码的 BMP + 尺寸。字段名与 /ocr 的 image_base64 对称。
+    const std::string b64 = ocr_qf::base64Encode(shot.bmp);
+    std::string j = "{\"ok\":true,\"image_base64\":" + ocr_qf::cli::jsonStr(b64)
+        + ",\"width\":" + std::to_string(shot.width)
+        + ",\"height\":" + std::to_string(shot.height)
+        + ",\"format\":\"bmp\"}";
+    return j;
+}
+
+// ── POST /ocr_capture：抓屏 + 识别（+ 可选翻译）一步到位 ──
+std::string doOcrCapture(const hu::ParsedBody& body, bool withTranslate) {
+    const CaptureParseResult pr = parseCaptureRequest(body);
+    if (!pr.ok) return hu::jsonError(pr.error, pr.httpStatus);
+
+    const ocr_qf::grab::Shot shot = ocr_qf::grab::grabScreenRegion(pr.req);
+    if (!shot.ok) {
+        const int status = (shot.error_code == ocr_qf::grab::err::kTargetNotFound) ? 404 : 500;
+        return hu::jsonError("抓屏失败: " + shot.error, status);
+    }
+
+    // 请求级配置：与 doOcr 同策略——本地副本承载覆盖项，不写全局基线（P0-ARCH1）
+    ocr_qf::AppConfig cfg = g_cfg;
+
+    std::string eng = hu::jsonField(body, "engine");
+    if (!eng.empty()) {
+        // 循环上界由 kEngineNames 推导（当前 2 项：ai/onnx），增删引擎自适应。
+        bool ok = false;
+        constexpr int kEngineCount = static_cast<int>(sizeof(ocr_qf::kEngineNames) / sizeof(ocr_qf::kEngineNames[0]));
+        for (int k = 0; k < kEngineCount; ++k)
+            if (eng == ocr_qf::kEngineNames[k]) { cfg.engine = static_cast<ocr_qf::EngineType>(k); ok = true; }
+        if (!ok) return hu::jsonError("未知引擎 '" + eng + "'", 400);
+    }
+
+    bool translate = withTranslate;
+    std::string tr = hu::jsonField(body, "translate");
+    if (!tr.empty()) translate = (tr == "true");
+    std::string src = hu::jsonField(body, "source_lang");
+    if (!src.empty()) cfg.source_lang = src;
+    std::string tgt = hu::jsonField(body, "target_lang");
+    if (!tgt.empty()) cfg.target_lang = tgt;
+
+    ocr_qf::SessionResult r = g_session.recognize(shot.bmp, &cfg);
+    if (!r.ok) return hu::jsonError(r.error, 500);
+
+    // 翻译：门面内部复用常驻翻译器，失败不覆盖识别结果
+    if (translate && !r.original_text.empty()) {
+        ocr_qf::SessionResult t = g_session.translate(r.original_text, src, tgt, &cfg);
+        r.translate_backend = t.translate_backend;
+        r.translated_text = t.translated_text;
+        r.translation_ok = t.translation_ok;
+        r.translation_error = t.translation_error;
+        r.translate_ms = t.translate_ms;
+        r.total_ms += t.translate_ms;
+    }
+    // input 字段标注抓屏来源，便于客户端区分「抓屏识别」与「传图识别」
+    r.input = "capture:" + hu::jsonField(body, "source");
+    return ocr_qf::toJson(r);
 }
 
 std::string doOcr(const hu::ParsedBody& body, bool withTranslate) {
@@ -227,6 +435,117 @@ std::string doTranslate(const hu::ParsedBody& body) {
     out.target_lang = cfg.target_lang;
     out.translate_ms = r.translate_ms;
     return ocr_qf::toTranslateJson(out);
+}
+
+// ══════════════ 兼容路由（2026-12-09，方案 3 标准化）══════════════
+// 设计要点：兼容层只做「协议形状转换」，识别逻辑仍走 doOcr 同一条路径
+//（g_session.recognize），避免两套识别实现产生行为分歧。
+
+// 从请求体中提取图片 base64（兼容三种字段名）：
+//   image_base64  本项目原生字段
+//   base64        Umi-OCR 字段名（StarPie 默认发送）
+//   另：/v1/chat/completions 的 data URI 在 doOpenAiChat 里单独处理
+// 返回空串表示未找到。
+std::string extractImageB64(const hu::ParsedBody& body) {
+    std::string b64 = hu::jsonField(body, "image_base64");
+    if (!b64.empty()) return b64;
+    // Umi 字段名是 base64（官方手册如此；注意不是 base64_data）。
+    // 宽容处理：若客户端带了 data:image/png;base64, 前缀也一并剥掉。
+    b64 = hu::jsonField(body, "base64");
+    if (!b64.empty()) return cp::stripDataUriPrefix(b64);
+    return {};
+}
+
+// ── POST /api/ocr：Umi-OCR 兼容 ──
+// 请求：{"base64":"...", "options":{"data.format":"text"|"dict"}}
+// 响应：{"code":100|101|103, "data":..., "time":秒, "timestamp":Unix秒}
+//
+// 与原生 /ocr 的差异（务必写进文档）：
+//   · 状态码用 Umi 的 code 字段（100 成功 / 101 无文本），不是 ok:true
+//   · time 单位是**秒**（内部 SessionResult 是毫秒）
+//   · timestamp 是 Unix 秒（内部是 ISO 字符串）
+//   · 失败时 HTTP 状态行仍为 200？——不是：本路由失败时返回 Umi 契约的
+//     code!=100 响应体，HTTP 状态行用 200（Umi 本身就这么做，客户端按
+//     code 判断）。但缺字段这类**协议错误**仍回 400，与原生路由一致。
+std::string doUmiOcr(const hu::ParsedBody& body) {
+    const double startTs = static_cast<double>(std::time(nullptr));
+
+    std::string b64 = extractImageB64(body);
+    if (b64.empty()) {
+        // 缺字段属于协议错误：回 400 + Umi 风格错误体（客户端两种都能认）。
+        return hu::jsonError("缺少 base64 或 image_base64 字段", 400);
+    }
+    std::vector<unsigned char> img = hu::base64Decode(b64);
+    if (img.empty()) {
+        return hu::jsonError("base64 解码失败或为空", 400);
+    }
+
+    // 输出格式：options.data.format，缺省 text（Umi 默认是 dict，
+    // 但 text 对 StarPie 更友好且是其兼容形态之一，故缺省取 text）。
+    std::string format = "text";
+    // options 是嵌套对象：parseBody 的扁平解析会把它当作「值」返回原始
+    // JSON 文本（形如 {"data.format":"dict"}）。这里直接对该文本再做一次
+    // 扁平解析取 data.format——注意 optionsRaw 本身已是 {...}，
+    // 不能再包一层花括号（旧写法 "{" + optionsRaw + "}" 会得到 {{...}}
+    // 导致解析失败、format 永远回落 text，2026-12-09 实测发现）。
+    const std::string optionsRaw = hu::jsonField(body, "options");
+    if (!optionsRaw.empty() && optionsRaw.front() == '{') {
+        const std::string fmt = hu::jsonField(hu::parseBody(optionsRaw), "data.format");
+        if (!fmt.empty()) format = fmt;
+    }
+    if (format != "text" && format != "dict") format = "text";
+
+    // 识别：走与 /ocr 相同的会话路径（请求级配置副本，不写全局基线）。
+    ocr_qf::AppConfig cfg = g_cfg;
+    ocr_qf::SessionResult r = g_session.recognize(img, &cfg);
+    if (!r.ok) {
+        // 引擎失败：Umi 契约用 code!=100，data 为错误原因。
+        return cp::sessionToUmiJson(false, {}, {}, r.total_ms, startTs, r.error, format);
+    }
+    return cp::sessionToUmiJson(true, r.original_text, ocr_qf::blocksToJson(r.blocks),
+                                r.total_ms, startTs, {}, format);
+}
+
+// ── POST /v1/chat/completions：OpenAI 兼容（vision 风格）──
+// 请求：{"model":"...","messages":[{"role":"user","content":[
+//        {"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}]}]}
+// 响应：{"id","object":"chat.completion","created","model",
+//        "choices":[{"index":0,"message":{"role":"assistant","content"},"finish_reason":"stop"}],
+//        "usage":{...}}
+//
+// **能力边界（必须告知用户）**：OCR_qf 是 OCR 引擎，不是视觉大模型。
+// 本端点只返回识别出的纯文本；客户端若选择 LaTeX / Markdown 表格 /
+// 互译等「输出解析模式」，得到的是 OCR 原文。响应里附 ocr_engine:true
+// 扩展字段供客户端识别这一点。
+std::string doOpenAiChat(const std::string& rawBody) {
+    const long long created = static_cast<long long>(std::time(nullptr));
+    const std::string model = cp::extractOpenAiModel(rawBody);
+
+    // 提取图片：OpenAI 的 messages 是嵌套数组，compat 层专门处理。
+    std::string b64 = cp::extractOpenAiImageBase64(rawBody);
+    if (b64.empty()) {
+        // OpenAI 错误规范：error 对象 + 合适的 type。
+        return cp::toOpenAiErrorJson(
+            "messages 中未找到 image_url 图片数据（OCR_qf 仅支持图片输入）",
+            "invalid_request_error", "missing_image");
+    }
+    std::vector<unsigned char> img = hu::base64Decode(b64);
+    if (img.empty()) {
+        return cp::toOpenAiErrorJson("image_url 的 base64 解码失败或为空",
+                                     "invalid_request_error", "invalid_image");
+    }
+
+    ocr_qf::AppConfig cfg = g_cfg;
+    ocr_qf::SessionResult r = g_session.recognize(img, &cfg);
+    if (!r.ok) {
+        return cp::toOpenAiErrorJson(
+            r.error.empty() ? std::string("识别失败") : r.error,
+            "server_error", "ocr_failed");
+    }
+    // 无文本：返回空 content（OpenAI 允许空回复），而非报错——
+    // 「图里没字」不是错误，模型也会回空串。
+    return cp::toOpenAiJson(cp::makeChatCmplId(), model, created,
+                            r.original_text, r.total_ms);
 }
 
 // ── socket 读写 ──
@@ -519,10 +838,38 @@ int main(int argc, char** argv) {
                     const hu::ParsedBody pb = hu::parseBody(req.body);
                     if (!pb.ok) { status = "400 Bad Request"; respBody = hu::jsonError("请求体不是合法 JSON: " + pb.error, 400); }
                     else respBody = doOcr(pb, true);
+                } else if (req.method == "POST" && req.path == "/capture") {
+                    // 无头抓屏（2026-12-09）：只抓屏返回 base64，不识别
+                    const hu::ParsedBody pb = hu::parseBody(req.body);
+                    if (!pb.ok) { status = "400 Bad Request"; respBody = hu::jsonError("请求体不是合法 JSON: " + pb.error, 400); }
+                    else respBody = doCapture(pb);
+                } else if (req.method == "POST" && req.path == "/ocr_capture") {
+                    // 无头抓屏 + 识别（2026-12-09）：一步到位
+                    const hu::ParsedBody pb = hu::parseBody(req.body);
+                    if (!pb.ok) { status = "400 Bad Request"; respBody = hu::jsonError("请求体不是合法 JSON: " + pb.error, 400); }
+                    else respBody = doOcrCapture(pb, false);
                 } else if (req.method == "POST" && req.path == "/translate") {
                     const hu::ParsedBody pb = hu::parseBody(req.body);
                     if (!pb.ok) { status = "400 Bad Request"; respBody = hu::jsonError("请求体不是合法 JSON: " + pb.error, 400); }
                     else respBody = doTranslate(pb);
+                } else if (req.method == "POST" && req.path == "/api/ocr") {
+                    // Umi-OCR 兼容路由（2026-12-09）：StarPie 等工具填本 URL 即可直连。
+                    // 响应体是 Umi 契约（code/data/time/timestamp），不含 "ok":false
+                    // 模式，故 statusLineFor 不会改写状态行——引擎失败时 HTTP 仍是
+                    // 200 + code!=100，与 Umi 行为一致（客户端按 code 判断）。
+                    const hu::ParsedBody pb = hu::parseBody(req.body);
+                    if (!pb.ok) { status = "400 Bad Request"; respBody = hu::jsonError("请求体不是合法 JSON: " + pb.error, 400); }
+                    else respBody = doUmiOcr(pb);
+                } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
+                    // OpenAI 兼容路由（2026-12-09）：messages 是嵌套数组，
+                    // 故不走 parseBody 的扁平解析，直接把原始 body 交给 compat 层。
+                    // 错误体用 OpenAI 的 {"error":{...}} 形态，不含 "ok":false，
+                    // 状态行需在此显式设置（下方 statusLineFor 不认 OpenAI 错误体）。
+                    respBody = doOpenAiChat(req.body);
+                    if (respBody.find("\"type\":\"invalid_request_error\"") != std::string::npos)
+                        status = "400 Bad Request";
+                    else if (respBody.find("\"type\":\"server_error\"") != std::string::npos)
+                        status = "500 Internal Server Error";
                 } else {
                     status = "404 Not Found";
                     respBody = hu::jsonError("未知路由 " + req.method + " " + req.path, 404);

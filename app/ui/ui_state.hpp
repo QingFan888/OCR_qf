@@ -63,6 +63,14 @@ struct AppState {
     // 原文/译文区块折叠状态（UI 交互字段，worker 不写；清空结果时重置为展开）。
     bool collapseOrig = false;   // 原文区块是否折叠
     bool collapseTrans = false; // 译文区块是否折叠
+
+    // ── HTTP 服务进程控制（2026-12-09，外部入口页「启动/停止服务」按钮）──
+    // 与 external.http.enabled（授权开关，只管 OCR_qf.exe --http 转发路径）语义
+    // 独立：本组字段管的是「实际拉起/关闭 ocr_qf_http.exe 进程」。
+    // 三者均为 UI 交互字段，worker 不写；受 g_stateMtx 保护。
+    bool httpSvcStarting = false;   // 正在启动（CreateProcess 后等待复查的窗口期），用于禁用按钮防连点
+    std::string httpSvcMsg;         // 启停结果提示（端口冲突 / 启动失败 / 已停止等），空串表示无提示
+    bool httpSvcMsgError = false;   // httpSvcMsg 是否为错误级（渲染成红色，否则普通色）
 };
 
 // 低可信度阈值：OCR 块平均可信度低于此值时，判定结果可靠性不足，
@@ -115,6 +123,10 @@ struct RenderState {
     bool translationOk = false;
     bool collapseOrig = false;   // 原文区块是否折叠（快照自 AppState）
     bool collapseTrans = false; // 译文区块是否折叠（快照自 AppState）
+    // HTTP 服务进程控制状态（快照自 AppState，供外部入口页渲染启停按钮与提示）
+    bool httpSvcStarting = false;
+    std::string httpSvcMsg;
+    bool httpSvcMsgError = false;
 };
 
 // 锁内把 AppState 的易变字段一次性拷入 RenderState（供 compose 渲染用）。

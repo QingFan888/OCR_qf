@@ -38,17 +38,18 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 | 层 | 内容 | 说明 |
 |---|---|---|
-| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项/TLS 开关/HTTP 令牌/诊断日志），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，45 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用。`config.ini` 不入库（含 api_key），仓库只留 `config.example.ini` 模板 |
+| **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项/TLS 开关/HTTP 令牌/诊断日志/抓屏开关与超时），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，42 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用。`config.ini` 不入库（含 api_key），仓库只留 `config.example.ini` 模板 |
 | **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥；请求级配置经 `recognize/translate` 参数传入，不污染基线，并发隔离） |
 | **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 经**注册表**（名字 → 工厂，`registerOcrEngine`）分发；2026-12-09 起 tiny/paddle 移除，新引擎注册即可接入；翻译后端同理 |
 | **引擎实现** | `engines/{ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*`（分块几何）、`enhance_crop.hpp`（增强预处理）纯逻辑辅助；`core/pipe_utils.*`（base64/utf8ToWide 共享实现，ai/翻译引擎使用）。历史：`core/pipe_reader.*`（带超时管道读）随 tiny/paddle 子进程路线于 2026-12-09 移除 |
 | **后处理** | `core/types.hpp`、`core/text_fix.cpp` | `OcrResult`（阅读顺序排序 `sortInReadingOrder`、分段渲染 `buildSegmented`）、`looksLikeOneForEll`（l/1 混淆检测） |
 | **纯逻辑单元** | `core/ctc_decode.hpp`、`core/refine_crop.hpp`、`core/refine_select.hpp`、`core/block_dedup.hpp`、`core/json_extract.hpp` | 从 `ort_engine.cpp` 抽出的无 ORT/UI 依赖单元：CTC 解码、refine 放大裁剪几何、二次识别候选选择/合并、文本级去重；`json_extract`（M1）收敛各引擎重复的 JSON 字段提取；各有独立测试目标 |
+| **无头抓屏** | `core/screen_grab/screen_grab.{hpp,cpp}` | **无交互**抓屏模块（2026-12-09 新增，CLI/HTTP/DLL 共用）：从 `app/screen_capture.cpp` 提取 `grabScreen` / `regionToBmp` 为可独立单测的纯函数，提供 `grabScreenRegion`（整屏/窗口/矩形）+ `clampRect` / `findWindowRect` / `grabFullScreen`。零 EUI-NEO 依赖，只依赖 Win32（user32/gdi32）+ 标准库；不依赖 core/session（避免循环依赖），调用方自己把 `Shot::bmp` 喂给 `runOcrAndTranslate`。与 `app/screen_capture.cpp`（**有交互**框选，覆盖层 + 消息循环）分工明确 |
 | **外壳层** | `app/`（GUI）、`cli/`、`http/`、`dll/` | 四种形态各自的入口，复用核心层 |
 
 ### 2.1 配置键（`config/app_config.cpp`）
 
-`AppConfig` 共 45 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
+`AppConfig` 共 42 个 key，全部在 `loadConfig`/`saveConfig` 中成对出现。关键分组：
 
 | 分组 | key | 说明 |
 |---|---|---|
@@ -58,13 +59,13 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | 检测 | `det.tile_size` | onnx 分块检测块大小（0=关闭，推荐 512，64~4096） |
 | 识别 | `rec.refine`、`rec.refine_threshold`、`rec.enhance` | onnx 低置信度二次识别开关（默认关）与阈值（默认 0.75，0.1~0.99）；二次识别 crop 的灰度化 + CLAHE 增强预处理开关（默认关，需配合 `rec.refine=1`） |
 | 性能 | `rec.intra_threads`、`rec.graph_opt` | onnx 会话选项：推理线程数（0=自动）与图优化等级（0=ORT_ALL，1=ORT_EXTENDED）；改后需重启引擎 |
-| 外部入口 | `external.*` | CLI/HTTP/DLL 开关 + HTTP 端口/绑定地址/访问令牌（`external.http.token`，非回环 bind 时必填，fail-closed） |
+| 外部入口 | `external.*` | CLI/HTTP/DLL 开关 + HTTP 端口/绑定地址/访问令牌（`external.http.token`，非回环 bind 时必填，fail-closed）+ **抓屏开关与超时**（`external.http.interactive_capture` 默认关、`external.http.capture_timeout_sec` 默认 60 秒，合法域 10~300，2026-12-09 新增，为第二步覆盖层接入预留） |
 | 安全 | `security.allow_invalid_cert` | TLS 证书校验放宽开关（默认 `0`=严格校验；`1` 仅企业代理/自签场景，只影响 HTTPS。P0-SEC1 修复：旧代码无条件忽略证书错误） |
 | 诊断 | `diag.enabled` | 诊断日志开关（默认 `0`=关）。开启后写 `OCR_qf_diagnose.log`，单文件超 2MB 自动轮转（P2-5） |
 
 > **路径不污染原则**（见 `docs/decisions-engine-path.md`）：`cfg` 保留**原始相对值**；仅在真正需要绝对路径处（引擎可用性检测、`doWork` 启动引擎）用 `resolvedEnginePaths()` 临时解析。`saveConfig` 永远写相对值，config.ini 不被绝对路径污染，目录搬迁后仍可用。
 
-> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、`ui.font_size` 10~40、`ui.toast_duration_sec` 0~10、`ui.toast_font_size*` 8~48，NaN 回落默认），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（116 断言）。
+> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、`ui.font_size` 10~40、`ui.toast_duration_sec` 0~10、`ui.toast_font_size*` 8~48、`external.http.capture_timeout_sec` 10~300，NaN 回落默认），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（134 断言，2026-12-09 新增抓屏超时钳制 17 例）。
 >
 > **配置不入库**（2026-12-08，P2-SEC3）：`config.ini` 含 API key 敏感字段，已从 git 跟踪移除（`.gitignore` 忽略 `/config.ini`），仓库只保留 `config.example.ini` 模板；历史提交从未包含非空 key，无泄露记录。
 
@@ -134,7 +135,8 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 ### 4.1 OCR 识别管线（onnx 引擎为例）
 
 ```
-图像（文件/剪贴板/截图）
+图像（文件/剪贴板/截图/无头抓屏）
+  → [无头抓屏分支] grab::grabScreenRegion(req) → Shot.bmp（BMP 字节，2026-12-09）
   → OcrSession::runOcr（门面：加载配置、启动引擎、计时）
   → OnnxEngine::recognize(img)
       ├─ det：整图 或 分块滑窗（det.tile_size>0 且 宽/高>1200px）
@@ -273,14 +275,14 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 | `ocr_qf_cli` | EXE（CONSOLE） | `core` + `engines` + `winhttp` | CLI |
 | `ocr_qf_http` | EXE（CONSOLE） | `core` + `engines` + `ws2_32` + `winhttp` | HTTP 服务 |
 | `ocr_qf_api` | SHARED | `core` + `engines` + `winhttp` | DLL |
-| `ocr_qf_dll_test` | EXE | DLL 验证宿主 | 23 用例（部分需 `capture_phys_out.bmp`，见 [`TESTING.md`](TESTING.md) §2.5） |
+| `ocr_qf_dll_test` | EXE | DLL 验证宿主 | 40 用例（含抓屏导出 14 例；部分需 `capture_phys_out.bmp`，见 [`TESTING.md`](TESTING.md) §2.5） |
 | `ocr_qf_bench` | EXE | `core` + `engines` | 分段性能基准 |
 | `reading_order_test` | EXE | `core/types.cpp` | 阅读顺序排序（19 断言） |
 | `text_fix_test` | EXE | `core/text_fix.cpp` | l/1 检测（11 断言） |
 | `tile_dedup_test` | EXE | `det_tile.cpp` | 分块规划/IoU/去重（21 断言） |
 | `refine_select_test` | EXE | `core/refine_select.hpp` | 二次识别候选选择/合并（15 断言） |
 | `block_dedup_test` | EXE | `core/block_dedup.hpp` | 文本级重复框去重（28 断言） |
-| `validate_config_test` | EXE | `config/app_config.cpp` | 配置钳制（116 断言，含 C1 UI 字号/时长、C2 端口校验） |
+| `validate_config_test` | EXE | `config/app_config.cpp` | 配置钳制（134 断言，含 C1 UI 字号/时长、C2 端口校验、2026-12-09 抓屏超时钳制 17 例） |
 | `ctc_decode_test` | EXE | `core/ctc_decode.hpp` | CTC 解码（blank/重复合并/置信度均值/连续重复字符，18 断言） |
 | `refine_crop_test` | EXE | `core/refine_crop.hpp` | refine 放大裁剪矩形几何（11 断言） |
 | `enhance_crop_test` | EXE | `engines/onnx/enhance_crop.hpp` | 低置信块增强预处理（8 断言，依赖 OpenCV） |
@@ -288,11 +290,12 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 | `http_util_test` | EXE | `http/http_util.cpp` | HTTP 纯函数工具集（115 断言，T2：base64/头解析/令牌/请求解析/CORS + S2 base64 阈值 + C3 JSON 字面量校验） |
 | `json_extract_test` | EXE | `core/json_extract.cpp` | 引擎 JSON 字段提取（52 断言，M1 收敛 + box 外接矩形修复） |
 | `session_json_test` | EXE | `core/session.cpp` | JSON 序列化字段与 has_confidence 语义 + 引擎名表一致性（44 断言，P2-6/D1） |
+| `screen_grab_test` | EXE | `core/screen_grab/screen_grab.cpp` | 无头抓屏（58 断言：clampRect 14 / regionToBmp 26 / findWindowRect 3 / grabFullScreen 3 / grabScreenRegion 12；实机用例无桌面会话时 SKIP 不计失败） |
 | `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑（2 场景） |
 | `capture_test` / `capture_phys_test` | EXE | `app/` | 截图管线独立测试 |
 | `make_lowcontrast_img` | EXE | `tools/make_lowcontrast_img.cpp` | 低对比度测试图生成（`rec.enhance` 端到端验证用） |
-| `tests` | 聚合目标 | 上述 13 个测试可执行文件 | `add_custom_target(tests DEPENDS ...)`，一次编译全部单测（只管编译，运行交给 `ctest`）。CI 与本地共用 |
+| `tests` | 聚合目标 | 上述 17 个测试可执行文件 | `add_custom_target(tests DEPENDS ...)`，一次编译全部单测（只管编译，运行交给 `ctest`）。CI 与本地共用 |
 
-> **GUI 构建开关 `OCRQF_BUILD_GUI`**（默认 `ON`）：`OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标，但 `find_package` 在 configure 阶段即生效——SDK 缺失时整个工程无法配置。开关为 `OFF` 时跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/13 个测试；为 `ON` 却找不到 SDK 时按 `REQUIRED` **显式失败**（静默跳过会产出「没有 GUI 的可执行文件」，更难排查）。CI runner 上拿不到私有 SDK，故传 `-DOCRQF_BUILD_GUI=OFF`——**代价是 GUI 代码不参与 CI 回归**，`app/` 下的编译错误须靠本地构建发现。
+> **GUI 构建开关 `OCRQF_BUILD_GUI`**（默认 `ON`）：`OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标，但 `find_package` 在 configure 阶段即生效——SDK 缺失时整个工程无法配置。开关为 `OFF` 时跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/17 个测试；为 `ON` 却找不到 SDK 时按 `REQUIRED` **显式失败**（静默跳过会产出「没有 GUI 的可执行文件」，更难排查）。CI runner 上拿不到私有 SDK，故传 `-DOCRQF_BUILD_GUI=OFF`——**代价是 GUI 代码不参与 CI 回归**，`app/` 下的编译错误须靠本地构建发现。
 
 > 所有目标均带 `/utf-8`（中文字面量编码）与 `NOMINMAX`（避免 `min/max` 宏冲突）。GUI 目标额外 `/MD`（对齐 EUI-NEO 静态库的 MD_DynamicRelease）。**全部目标启用 `/W4` 高警告等级**（P2-1），第三方头经 `/external:I` 抑制、`clipper.cpp` 单独禁用 C4828/C4456。CI 对全量编译做警告门禁（自有代码警告数 > 0 即失败）。构建方式见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §8，测试与 CI 见 [`TESTING.md`](TESTING.md) §3。

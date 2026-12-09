@@ -443,6 +443,130 @@ int main() {
               "case16r: saved bad port clamped to default on disk");
     }
 
+    // ── case17: HTTP 交互式截图配置（2026-12-09）──
+    // 覆盖 clampCaptureTimeout 边界 + loadConfig 容错 + 旧配置升级兼容。
+    {
+        // 17a-17e: clampCaptureTimeout 边界
+        check(clampCaptureTimeout(0) == 60, "case17a: 0 -> default 60");
+        check(clampCaptureTimeout(-5) == 60, "case17b: negative -> default 60");
+        check(clampCaptureTimeout(5) == 10, "case17c: below min -> clamped to 10");
+        check(clampCaptureTimeout(60) == 60, "case17d: 60 -> as-is");
+        check(clampCaptureTimeout(9999) == 300, "case17e: above max -> clamped to 300");
+        check(clampCaptureTimeout(10) == 10, "case17f: min bound exact");
+        check(clampCaptureTimeout(300) == 300, "case17g: max bound exact");
+
+        // 17h: 默认值（新构造的 AppConfig）
+        AppConfig dflt;
+        check(dflt.external_http_interactive_capture == false,
+              "case17h: interactive_capture defaults to false");
+        check(dflt.external_http_capture_timeout_sec == 60,
+              "case17i: capture_timeout defaults to 60");
+
+        // 17j-17l: loadConfig 容错（手写非法值）
+        writeIni(iniPath, "external.http.capture_timeout_sec=abc\n");
+        AppConfig c1;
+        bool ok1 = loadConfig(iniPath, c1);
+        check(ok1 && c1.external_http_capture_timeout_sec == 60,
+              "case17j: non-numeric timeout -> default 60");
+
+        writeIni(iniPath, "external.http.capture_timeout_sec=99999\n");
+        AppConfig c2;
+        bool ok2 = loadConfig(iniPath, c2);
+        check(ok2 && c2.external_http_capture_timeout_sec == 300,
+              "case17k: oversized timeout -> clamped to 300");
+
+        writeIni(iniPath, "external.http.capture_timeout_sec=3\n");
+        AppConfig c3;
+        bool ok3 = loadConfig(iniPath, c3);
+        check(ok3 && c3.external_http_capture_timeout_sec == 10,
+              "case17l: undersized timeout -> clamped to 10");
+
+        // 17m: 开关解析（yes/1/true 三种写法）
+        writeIni(iniPath, "external.http.interactive_capture=yes\n");
+        AppConfig c4;
+        bool ok4 = loadConfig(iniPath, c4);
+        check(ok4 && c4.external_http_interactive_capture == true,
+              "case17m: interactive_capture=yes -> true");
+
+        writeIni(iniPath, "external.http.interactive_capture=0\n");
+        AppConfig c5;
+        bool ok5 = loadConfig(iniPath, c5);
+        check(ok5 && c5.external_http_interactive_capture == false,
+              "case17n: interactive_capture=0 -> false");
+
+        // 17o: 旧配置升级（两个键都缺失）→ 保持默认
+        writeIni(iniPath, "engine=Onnx\n");
+        AppConfig c6;
+        bool ok6 = loadConfig(iniPath, c6);
+        check(ok6 && c6.external_http_interactive_capture == false
+                   && c6.external_http_capture_timeout_sec == 60,
+              "case17o: missing keys -> keep defaults (false/60)");
+
+        // 17p: saveConfig round-trip（合法值稳定）
+        AppConfig c7;
+        c7.external_http_interactive_capture = true;
+        c7.external_http_capture_timeout_sec = 120;
+        bool ok7 = saveConfig(iniPath, c7);
+        AppConfig c8;
+        bool ok8 = loadConfig(iniPath, c8);
+        check(ok7 && ok8 && c8.external_http_interactive_capture == true
+                   && c8.external_http_capture_timeout_sec == 120,
+              "case17p: round-trip stable (true/120)");
+
+        // 17q: saveConfig 兜底（代码写入越界超时 → 落盘钳制）
+        AppConfig bad;
+        bad.external_http_capture_timeout_sec = 99999;
+        bool ok9 = saveConfig(iniPath, bad);
+        AppConfig c9;
+        bool ok10 = loadConfig(iniPath, c9);
+        check(ok9 && ok10 && c9.external_http_capture_timeout_sec == 300,
+              "case17q: saved oversized timeout clamped on disk");
+    }
+
+    // ── case18: HTTP 服务控制台窗口隐藏开关（2026-12-09）──
+    // 覆盖默认值 + loadConfig 布尔解析 + 旧配置升级兼容 + round-trip。
+    {
+        // 18a: 默认值（新构造的 AppConfig）
+        AppConfig dflt;
+        check(dflt.external_http_no_window == false,
+              "case18a: no_window defaults to false");
+
+        // 18b: 开关解析（yes/1/true 三种写法）
+        writeIni(iniPath, "external.http.no_window=yes\n");
+        AppConfig c1;
+        bool ok1 = loadConfig(iniPath, c1);
+        check(ok1 && c1.external_http_no_window == true,
+              "case18b: no_window=yes -> true");
+
+        writeIni(iniPath, "external.http.no_window=1\n");
+        AppConfig c2;
+        bool ok2 = loadConfig(iniPath, c2);
+        check(ok2 && c2.external_http_no_window == true,
+              "case18c: no_window=1 -> true");
+
+        writeIni(iniPath, "external.http.no_window=0\n");
+        AppConfig c3;
+        bool ok3 = loadConfig(iniPath, c3);
+        check(ok3 && c3.external_http_no_window == false,
+              "case18d: no_window=0 -> false");
+
+        // 18e: 旧配置升级（键缺失）→ 保持默认（显示窗口）
+        writeIni(iniPath, "engine=Onnx\n");
+        AppConfig c4;
+        bool ok4 = loadConfig(iniPath, c4);
+        check(ok4 && c4.external_http_no_window == false,
+              "case18e: missing key -> keep default false");
+
+        // 18f: saveConfig round-trip（true 稳定）
+        AppConfig c5;
+        c5.external_http_no_window = true;
+        bool ok5 = saveConfig(iniPath, c5);
+        AppConfig c6;
+        bool ok6 = loadConfig(iniPath, c6);
+        check(ok5 && ok6 && c6.external_http_no_window == true,
+              "case18f: round-trip stable (true)");
+    }
+
     std::remove(iniPath.c_str());
     std::printf("\n=== %d failure(s) ===\n", g_fail);
     return g_fail == 0 ? 0 : 1;

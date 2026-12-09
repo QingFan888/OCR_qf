@@ -8,7 +8,7 @@ namespace ocr_qf {
 // 禁止再手写字符串——旧代码 main.cpp 水印硬编码 "v1.0.3"，
 // 与 CHANGELOG 发布版本无单一来源，易漂移。
 // 发版时只改这里（并同步 CHANGELOG.md 标题）。
-inline constexpr const char* kAppVersion = "v1.0.4";
+inline constexpr const char* kAppVersion = "v1.0.5";
 
 // OCR 引擎枚举（2026-12-09：tiny/paddle 两条路线移除）。
 // 新增引擎：在末尾追加枚举值（保持与 kEngineNames 名字表顺序一致，
@@ -117,6 +117,31 @@ struct AppConfig {
     // 否则 HTTP 服务拒绝启动——避免「配置写错就把识别能力与在线 API 额度
     // 暴露给局域网」。命令行 --token 优先级高于本配置值。
     std::string external_http_token;
+    // ── HTTP 交互式截图（2026-12-09，docs/decisions-capture-capability.md §5.5）──
+    // external_http_interactive_capture：是否允许 HTTP 客户端触发服务器屏幕
+    // 框选截图（POST /capture-interactive）。默认 false（关闭）。
+    // 开启后服务注册该路由：客户端发请求 → 服务器屏幕弹全屏框选层 → 等人框选
+    // → 返回截图并识别。需要有人**物理在服务器前**操作。
+    // 命令行 --enable-interactive-capture 优先级高于本配置（临时开而不改配置）。
+    // 安全：与非回环 bind 同开时，局域网内持令牌者可触发服务器截屏；
+    // http/main.cpp 启动时打警告（不拒绝启动——至少还有「人得在机器前」这道门槛）。
+    bool external_http_interactive_capture = false;
+    // external_http_capture_timeout_sec：交互式截图等待用户框选的超时秒数。
+    // 合法域 10~300（clampCaptureTimeout 钳制），默认 60。超时返回 HTTP 408。
+    // 下限 10 的理由：覆盖层出现→看清暗化范围→拖拽→松开约需 3~8 秒，
+    // 低于 10 秒会「还没开始拖就超时」，比超时本身更让人困惑。
+    // 上限 300 的理由：HTTP 连接线程挂着等人，上限越高越容易占满；
+    // 5 分钟是「人离开一下再回来」的边界，再长应改用异步任务+轮询。
+    // 仅 external_http_interactive_capture=true 时有意义。
+    int external_http_capture_timeout_sec = 60;
+    // ── HTTP 服务控制台窗口隐藏（2026-12-09）──
+    // external_http_no_window：true 时启动 ocr_qf_http.exe 不显示黑色控制台窗口
+    //（CreateProcessW 加 CREATE_NO_WINDOW）。默认 false=显示窗口（保持现状，
+    // 便于看启动日志/错误输出）；开启后服务仍在后台正常运行，但无窗口可看，
+    // 排查问题需临时关闭本开关看窗口，或开 diag.enabled=1 写日志文件。
+    // 生效时机：仅影响「下一次启动的服务进程」——GUI「启动服务」按钮与
+    // 统一入口 OCR_qf.exe --http 转发都读此键；已运行中的服务不受影响。
+    bool external_http_no_window = false;
     // ── 诊断日志开关（2026-12-08，P2-5）──
     // 关闭（默认）：diag::log / refineDiagLog 直接返回，不写盘。
     // 开启：追加写 exe 同目录 OCR_qf_diagnose.log；文件超过 2MB 时
@@ -181,6 +206,14 @@ inline constexpr float kClampToastDurMax      = 10.0f;  // ui.toast_duration_sec
 inline constexpr float kClampToastFsMin       = 8.0f;   // 弹窗字号下限
 inline constexpr float kClampToastFsMax       = 48.0f;  // 弹窗字号上限
 
+// ── HTTP 交互式截图超时钳制常量（2026-12-09）──
+// 与 GUI「外部入口」页 slider 的 .range(10, 300) 一一对应（ui_external_page.cpp），
+// 也与 config.example.ini 的注释声明一致。手改 config.ini 的越界值
+// （如 capture_timeout_sec=99999）在 validateConfig 被钳制。
+inline constexpr int kClampCaptureTimeoutMin     = 10;  // 秒，下限
+inline constexpr int kClampCaptureTimeoutMax     = 300; // 秒，上限
+inline constexpr int kClampCaptureTimeoutDefault = 60;  // 缺省值
+
 // 单个字段的钳制（供 GUI onChange 直接调用，与 loadConfig 共用实现）
 int    clampTileSize(int v);                       // 0=关闭；正数钳 64~4096
 double clampRefineThreshold(double v);            // 钳 0.1~0.99
@@ -189,6 +222,8 @@ int    clampGraphOpt(int v);                      // 仅 0/1，其余回落 0
 float  clampFontSize(float v);                    // 钳 10~40
 float  clampToastDuration(float v);               // 0=不弹；正数钳 0~10
 float  clampToastFontSize(float v);               // 钳 8~48
+// HTTP 交互式截图超时（2026-12-09）：非正值回落默认 60；正数钳 10~300。
+int    clampCaptureTimeout(int v);
 
 // ── external.http.port 格式校验（2026-12-08，C2）──
 // 该字段存为字符串（UI 输入框绑定），HTTP 服务用 atoi 解析：
