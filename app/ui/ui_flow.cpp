@@ -11,6 +11,7 @@
 #include "core/translator.hpp"
 #include "app/screen_capture.hpp"
 #include "app/diag_log.hpp"
+#include "app/instance_control.hpp"   // launchRestartSuccessor（重启交接，2026-12-09）
 
 #include <algorithm>
 #include <chrono>
@@ -645,19 +646,32 @@ void runFlow(AppState& st, int source) {
 }
 
 // ── 应用重启 ──
-// 时序（解决单实例互斥体冲突）：
+// 时序（解决单实例互斥体冲突 + 旧实例不退出的双问题）：
 //   1. 保存配置（saveConfig 落盘，新进程启动时读到最新值）；
 //   2. 关闭常驻引擎（释放 onnx/paddle 模型内存，避免新旧进程同时占模型文件）；
-//   3. 释放单实例互斥体（CloseHandle，命名互斥体最后一个句柄关闭即销毁）；
-//   4. CreateProcess 启动新进程（带 --gui 参数）；
-//   5. app::shutdown() 退出当前进程（SDK 清理窗口/托盘/渲染资源）。
-// 关键：步骤 3 必须在步骤 4 之前——否则新进程启动时发现互斥体仍存在
-// （ERROR_ALREADY_EXISTS），会误判「已有实例」而激活旧窗口后自杀，重启失败。
-// 互斥体释放后，新进程 CreateMutexW 成功创建（不再返回 ALREADY_EXISTS），
-// 走「新实例」分支正常启动，**不执行 EnumWindows**，故旧窗口残留不影响。
-// 步骤 4/5 顺序：先 CreateProcess（立即返回）再 shutdown——新进程并行初始化
-// （加载模型数百 ms），旧进程尽快退出销毁窗口；两者短暂重叠仅造成几百 ms 的
-// 双窗口同屏，视觉可接受，且互斥体已释放无逻辑冲突。
+//   3. launchRestartSuccessor()：置位重启交信号事件 → 释放互斥体 → 启新进程；
+//   4. ExitProcess(0) 强制结束本进程。
+//
+// ── 为什么第 4 步必须是 ExitProcess 而不是 app::shutdown()（2026-12-09 修复）──
+// 旧代码末尾调 app::shutdown() 就以为进程会退出，实际不会。读 SDK 源码
+// （eui/detail/dsl_app_impl.h:382）可见 shutdown() 只做四件事：
+//     core::async::shutdown() → shutdownHandler → dslRuntime().shutdown()
+//     → network::shutdown()
+// 全是「释放服务资源」，**没有任何一步会让主循环结束**。
+// eui_app_run()（share/eui-neo/app/app_main.cpp:544）的主循环条件是
+//     while (!glfwWindowShouldClose(window))
+// 循环末尾是 glfwWaitEvents()。shutdown() 返回后主线程仍阻塞在
+// glfwWaitEvents 上等下一个事件——窗口、托盘、进程全都还活着。
+// 这正是「点重启后新实例已启动但旧实例未关闭、多个程序同时运行」的根因。
+//
+// 可以直接 ExitProcess 强杀的前提：步骤 1/2 已完成「保存配置 + 关闭常驻引擎」，
+// 没有需要优雅收尾的状态；GPU/托盘/互斥体资源交给系统随进程回收。
+//
+// ── 为什么第 3 步要先置位交信号事件 ──
+// 新进程启动时旧进程可能还活着（ExitProcess 尚未执行），此刻新进程枚举窗口
+// 会看到旧窗口。若无交信号，新进程会误判「用户重复启动」→ 激活旧窗口后自杀，
+// 表现为「点了重启，旧窗口闪一下，新进程没起来」。交信号事件让新进程走
+// 「接管互斥体」分支，绕开这个竞态（见 app/instance_control.cpp）。
 void restartApp(AppState& st) {
     // ── 忙碌保护（2026-12-08，P0-I2）──
     // 下方步骤 2 会 g_engine.reset()，与 doWork 的 recognize()/引擎重建并发
@@ -703,34 +717,25 @@ void restartApp(AppState& st) {
         diag::log("restartApp: engine stopped");
     }
 
-    // 3. 释放单实例互斥体（定义在 main.cpp）。
-    releaseInstanceMutex();
-
-    // 4. 启动新进程。--gui 显式声明图形界面模式（launcher.cpp 默认即 GUI）。
-    {
-        wchar_t exePath[MAX_PATH] = {};
-        GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-        std::wstring cmd = std::wstring(L"\"") + exePath + L"\" --gui";
-        STARTUPINFOW si = {};
-        si.cb = sizeof(si);
-        PROCESS_INFORMATION pi = {};
-        std::wstring mutableCmd = cmd;
-        const BOOL ok = CreateProcessW(
-            exePath, mutableCmd.data(), nullptr, nullptr, FALSE,
-            0, nullptr, nullptr, &si, &pi);
-        if (ok) {
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            diag::log("restartApp: new process launched");
-        } else {
-            diag::log("restartApp: CreateProcess failed, err=" +
-                      std::to_string((int)GetLastError()));
+    // 3. 启动新进程（内部完成：置位交信号事件 → 释放互斥体 → CreateProcess）。
+    if (!launchRestartSuccessor()) {
+        // 新进程没起来：不能就这么退出，否则用户连程序都没了。
+        // 回退到「保持当前实例」，并在状态栏说明原因。
+        {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            st.status = "重启失败：无法启动新实例，请手动重新打开程序";
         }
+        app::requestUpdate();
+        diag::log("restartApp: 新进程启动失败，保持当前实例");
+        return;
     }
 
-    // 5. 退出当前进程（SDK 清理窗口/托盘/渲染）。
-    diag::log("restartApp: shutting down current process");
-    app::shutdown();
+    // 4. 强制结束本进程（见函数头注释：app::shutdown() 不会结束主循环）。
+    //    ExitProcess 会触发 DLL_PROCESS_DETACH 与 CRT 清理，但不会跑
+    //    析构函数/静态对象销毁——这正是我们要的：引擎已在步骤 2 关闭，
+    //    剩下的资源交给系统回收，避免 shutdown 路径上的任何卡顿拖住重启。
+    diag::log("restartApp: ExitProcess 结束当前进程");
+    ExitProcess(0);
 }
 
 } // namespace app

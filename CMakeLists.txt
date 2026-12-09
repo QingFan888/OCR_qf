@@ -73,6 +73,7 @@ add_executable(OCR_qf
     app/main.cpp
     app/screen_capture.cpp
     app/tray.cpp          # 自写 Win32 系统托盘（shadow 掉 eui_neo.lib 内置托盘）
+    app/instance_control.cpp  # 单实例控制（互斥体/窗口激活/重启交接，2026-12-09）
     # GUI 分层模块（2026-12-07 重构：main.cpp 拆分）
     app/ui/ui_state.cpp
     app/ui/ui_flow.cpp
@@ -441,6 +442,17 @@ target_include_directories(settings_input_test PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 target_compile_options(settings_input_test PRIVATE /utf-8)
 target_compile_definitions(settings_input_test PRIVATE NOMINMAX)
 
+# 单实例控制逻辑测试（2026-12-09）：验证「重启后多实例并存」修复的三条判定路径。
+# 与 settings_input_test 同理，逻辑从头文件抽出即可脱离 EUI-NEO 测试。
+add_executable(instance_control_test
+    app/instance_control_test.cpp
+)
+target_include_directories(instance_control_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(instance_control_test PRIVATE /utf-8)
+target_compile_definitions(instance_control_test PRIVATE NOMINMAX)
+target_link_libraries(instance_control_test PRIVATE user32)
+add_test(NAME instance_control_test COMMAND instance_control_test)
+
 # 低对比度测试图生成（步骤 F 验证辅助）：生成灰字浅底 + 噪声的低对比度文字图，
 # 用于对比 rec.enhance（灰度化 + CLAHE）开/关时低置信块二次识别的收益。
 # 依赖 OpenCV（与 onnx 引擎同一 opencv_world455）。
@@ -499,6 +511,7 @@ add_test(NAME ctc_decode      COMMAND ctc_decode_test)
 add_test(NAME refine_crop     COMMAND refine_crop_test)
 add_test(NAME validate_config COMMAND validate_config_test)
 add_test(NAME settings_input COMMAND settings_input_test)
+add_test(NAME instance_control COMMAND instance_control_test)
 
 # ── 依赖 OpenCV / 引擎链接的测试（构建目录内可直接运行）──
 add_test(NAME session_json    COMMAND session_json_test)
@@ -512,6 +525,6 @@ set(OCRQF_TEST_TARGETS
     reading_order_test text_fix_test cli_utils_test http_util_test
     json_extract_test tile_dedup_test refine_select_test block_dedup_test
     ctc_decode_test refine_crop_test validate_config_test settings_input_test
-    session_json_test enhance_crop_test
+    session_json_test enhance_crop_test instance_control_test
 )
 add_custom_target(tests DEPENDS ${OCRQF_TEST_TARGETS})

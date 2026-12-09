@@ -26,6 +26,7 @@
 #include "config/app_config.hpp"
 #include "app/screen_capture.hpp"
 #include "app/diag_log.hpp"
+#include "app/instance_control.hpp"   // 单实例控制（2026-12-09 从本文件拆出）
 
 #include <algorithm>
 #include <chrono>
@@ -76,60 +77,14 @@ bool readTrayOnClose() {
     return ocr_qf::readIniBoolEarly(exeDir() + "config.ini", "ui.tray_on_close");
 }
 
-// ── 单实例：用命名互斥体保证 OCR_qf.exe 全局唯一。
-//    dslAppConfig() 在窗口/托盘初始化前被 SDK 调用，是最早的可控注入点。
-//    若互斥体已存在（已有实例在运行），激活已有实例的窗口并退出本进程，
-//    避免重复启动出第二个窗口。互斥体句柄为静态，随进程结束自动释放。
-static HANDLE g_instanceMutex = nullptr;
-
-// EnumWindows 回调：按窗口标题前缀 "OCR QF" 匹配已有实例的窗口。
-// WNDENUMPROC 要求 __stdcall 调用约定与 BOOL 返回。
-static BOOL CALLBACK ensureSingleInstanceEnum(HWND h, LPARAM lp) {
-    HWND* out = reinterpret_cast<HWND*>(lp);
-    wchar_t buf[256];
-    if (GetWindowTextW(h, buf, 256)) {
-        if (wcsncmp(buf, L"OCR QF", 6) == 0) {
-            *out = h;
-            return FALSE;  // 停止枚举
-        }
-    }
-    return TRUE;
-}
-
-bool ensureSingleInstance() {
-    static bool checked = false;
-    if (checked) return false;  // 已检测过：首次是新实例，后续调用放行
-    checked = true;
-
-    g_instanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\OCR_QF_SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        // 已有实例在运行：激活它的窗口（窗口标题可能带 " - N FPS" 后缀，
-        // 故用 EnumWindows 前缀匹配 "OCR QF"），然后退出本进程（调用方执行 ExitProcess）。
-        static HWND found = nullptr;
-        found = nullptr;
-        EnumWindows(&ensureSingleInstanceEnum, reinterpret_cast<LPARAM>(&found));
-        if (found) {
-            ShowWindow(found, SW_RESTORE);
-            SetForegroundWindow(found);
-        }
-        return true;  // 已有实例
-    }
-    // 新实例：保留互斥体句柄，正常继续启动。
-    return false;
-}
-
-// ── 重启支持：主动释放单实例互斥体 ──
-// 重启流程需要先启动新进程、再退出旧进程；但新进程启动时若旧进程仍持有
-// Local\OCR_QF_SingleInstance 互斥体，会误判「已有实例」而激活旧窗口后自杀。
-// 故重启前由 restartApp() 调用本函数关闭互斥体句柄（命名互斥体在最后一个
-// 句柄关闭时即被系统销毁），新进程随后 CreateProcess 即可正常获取。
-// 句柄置空防止重复释放；本函数幂等。
-void releaseInstanceMutex() {
-    if (g_instanceMutex) {
-        CloseHandle(g_instanceMutex);
-        g_instanceMutex = nullptr;
-    }
-}
+// ── 单实例：已迁移到 app/instance_control.hpp/.cpp（2026-12-09）──
+// 原实现（互斥体 + EnumWindows 激活）混在本文件里，且只做了「互斥体存在
+// → 激活旧窗口 → 退出」一层判定，导致重启交接的新进程被误判自杀。
+// 现由 instance_control 的三层判定接管：
+//   ① 重启交信号事件置位 → 接管互斥体继续启动；
+//   ② 枚举到活窗口 → 激活它并退出本进程；
+//   ③ 互斥体残影 → 接管继续启动。
+// 本文件只保留调用点（见 dslAppConfig）。
 
 // ── 自测：复现「真实 App（GLFW 主窗口活跃）+ 独立线程覆盖窗」的截图路径 ──
 // 由环境变量 OCRQF_SELFTEST=1 触发（App 首次 compose 时启动）。
@@ -189,7 +144,9 @@ void runSelfTest() {
 }
 
 const DslAppConfig& dslAppConfig() {
-    // 单实例：若已有 OCR_qf.exe 在运行，激活其窗口并退出本进程（不启动第二个窗口）。
+    // 单实例：若已有活实例在运行，激活其窗口并退出本进程（不启动第二个窗口）。
+    // 判定细节（含重启交接的竞态处理）见 app/instance_control.cpp。
+    // 注意：重启交接的新进程会在此走「接管」分支返回 false，正常继续启动。
     if (ensureSingleInstance()) {
         ExitProcess(0);
     }
@@ -239,11 +196,11 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
 
     // ── 托盘「重启」请求消费（UI 线程）──
     // 托盘菜单点「重启」→ tray.cpp 置位 atomic 标志 → 本处消费并调 restartApp()。
-    // restartApp 内部会保存配置、关引擎、释放互斥体、启新进程、shutdown 本进程，
+    // restartApp 内部会保存配置、关引擎、启新进程、ExitProcess 结束本进程，
     // 故此处调用后不再继续渲染（进程即将退出）。消费即复位，只触发一次。
     if (eui_tray_consume_restart_requested()) {
         restartApp(st);
-        return;   // restartApp 已 app::shutdown()，本帧不再渲染
+        return;   // restartApp 已 ExitProcess，本帧不再渲染
     }
 
     // ── 渲染快照：worker 会并发写 status/文本/块/耗时/可信度等，这里一次性锁内读入局部，

@@ -47,15 +47,13 @@ void doWork(AppState& st, std::vector<unsigned char> shot);
 void startRefreshThread();
 
 // ── 应用重启 ──
-// 安全重启：保存配置 → 关闭常驻引擎 → 释放单实例互斥体 → 启动新进程 →
-// 退出当前进程。供设置页「重启」按钮与托盘菜单「重启」项调用。
+// 安全重启：保存配置 → 关闭常驻引擎 → 启动新进程 → ExitProcess 结束本进程。
+// 供设置页「重启」按钮与托盘菜单「重启」项调用。
 // st：当前 AppState（用于 saveConfig 落盘最新配置）。
-// 必须在 UI 线程调用（内部会 app::shutdown()）。
+// 必须在 UI 线程调用（内部会 ExitProcess）。
 // 忙碌保护：g_busy 为 true 时拒绝重启（更新状态栏提示并返回），
 // 避免引擎 reset 与 doWork 的 recognize() 并发崩溃。
+// 新进程启动失败时同样拒绝退出（状态栏提示），保持当前实例可用。
 void restartApp(AppState& st);
-
-// 单实例互斥体释放（定义在 main.cpp，供 restartApp 调用）。
-void releaseInstanceMutex();
 
 } // namespace app
