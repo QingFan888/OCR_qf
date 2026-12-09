@@ -65,7 +65,11 @@ set(OCRQF_OPENCV_LIB "${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/runtime/opencv_wo
 # OnnxEngine 源码（ORT C API 动态加载 + pyclipper + 分块滑窗几何辅助）
 set(OCRQF_ONNX_SOURCES
     engines/onnx/ort_engine.cpp
+    engines/onnx/ort_lifecycle.cpp
+    engines/onnx/ort_pipeline.cpp
+    engines/onnx/ort_refine.cpp
     engines/onnx/det_tile.cpp
+    engines/onnx/char_dict.cpp
     engines/onnx/deps/src/pyclipper/clipper.cpp
 )
 # P2-1：clipper.cpp（第三方）含非 UTF-8 注释字符，/W4 下触发大量 C4828；
@@ -115,7 +119,9 @@ add_executable(OCR_qf
     app/instance_control.cpp  # 单实例控制（互斥体/窗口激活/重启交接，2026-12-09）
     # GUI 分层模块（2026-12-07 重构：main.cpp 拆分）
     app/ui/ui_state.cpp
-    app/ui/ui_flow.cpp
+    app/ui/ui_flow.cpp           # runFlow + restartApp（输入源流程入口）
+    app/ui/ui_flow_work.cpp      # doWork（后台 OCR/翻译工作线程，2026-12-09 拆分）
+    app/ui/ui_clipboard.cpp      # 剪贴板 + 提示弹窗 + 刷新线程（2026-12-09 拆分）
     app/ui/ui_theme.cpp      # 语义化主题系统（6 套配色 + toast 配色导出）
     app/ui/ui_widgets.cpp
     app/ui/ui_recognize_page.cpp

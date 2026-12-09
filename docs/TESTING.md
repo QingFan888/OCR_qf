@@ -9,7 +9,7 @@
 
 ## 1. 测试总览
 
-> **CTest 注册情况**：下表前 13 项（标注「无（纯逻辑）」/「无（纯几何）」/「OpenCV」的）已通过 `add_test` 注册进 CTest，可用 `ctest` 一键运行，也是 CI 的覆盖范围；后 3 项（`capture_cancel_test` / `ocr_qf_dll_test` / `ocr_qf_bench`）依赖真实输入或引擎运行时，**不注册 CTest**，需手动运行（原因见 §4）。
+> **CTest 注册情况**：下表中标注「无（纯逻辑）」/「无（纯几何）」的 15 项**无条件**注册进 CTest；`session_json_test` / `enhance_crop_test` 两项依赖 OpenCV 运行库，**仅在 configure 时检测到 `engines/onnx/runtime/` 下的运行时 dll 才注册**（缺失则跳过，见 §3.1 首次克隆提示）；`capture_cancel_test` / `ocr_qf_dll_test` / `ocr_qf_bench` 依赖真实输入或引擎运行时，**不注册 CTest**，需手动运行（原因见 §4）。故本地 dll 齐全时 `ctest` 共跑 **17 项**，CI（无 dll）跑 15 项。
 
 | 测试目标 | 源文件 | 依赖 | 用例数 | 覆盖内容 |
 |---|---|---|---|---|
@@ -21,6 +21,9 @@
 | `validate_config_test` | `app/validate_config_test.cpp` | 无（纯逻辑） | 116 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `clampGraphOpt` / `clampFontSize` / `clampToastDuration` / `clampToastFontSize` / `validHttpPort`（配置钳制：越界收敛、非法文本回落、NaN 防护、loadConfig 越界回落、saveConfig 落盘前兜底与 round-trip 一致性） |
 | `ctc_decode_test` | `app/ctc_decode_test.cpp` | 无（纯逻辑） | 18 断言 | `ctcDecodeProbs`（CTC 解码：空输入、全 blank、相邻重复合并、blank 断开、置信度均值、长序列、连续重复字符 888/777777 场景） |
 | `refine_crop_test` | `app/refine_crop_test.cpp` | 无（纯几何） | 11 断言 | `refineCropRect`（二次识别放大裁剪矩形：中心扩展、越界裁剪、超小块跳过、scale=1 与原外接矩形一致） |
+| `settings_input_test` | `app/settings_input_test.cpp` | 无（纯逻辑） | 24 断言 | `applyClampedInput`（设置页数值输入：解析失败不改动字段、越界钳制、NaN 防护、round-trip 落盘一致性） |
+| `instance_control_test` | `app/instance_control_test.cpp` | 无（Win32） | 19 断言 | 单实例控制判定路径（无互斥体/交信号接管/枚举活窗口、交信号事件置位复位与跨句柄存活） |
+| `status_layout_test` | `app/status_layout_test.cpp` | 无（纯逻辑） | 32 断言 | `statusFontSize`（跟随全局字号无上限钳制）/ `scrollHeightFor`（字号变大滚动区单调变小）/ `estimateTextWidth` / `truncateToWidth`（状态行布局纯函数） |
 | `cli_utils_test` | `app/cli_utils_test.cpp` | 无（纯逻辑） | 20 断言 | `cli::jsonStr` / `jsonEscape`（JSON 转义，P2-6） |
 | `http_util_test` | `app/http_util_test.cpp` | 无（纯逻辑） | 115 断言 | `http::base64Decode` / `base64LooksMalformed` / `parseBody` / `findHeaderLineStart` / `contentLength` 三态 / `headerValue` / `queryParam` / `tokenOk` / `parseRequest` / `jsonError` / `httpResponse`（HTTP 纯函数工具集，T2：含 P0-2/P0-3/S1 回归、S2 base64 阈值、C3 JSON 字面量校验） |
 | `json_extract_test` | `app/json_extract_test.cpp` | 无（纯逻辑） | 52 断言 | `jsonExtractString` / `jsonExtractNumber` / `jsonExtractArray` / `jsonParseBlocks`（引擎 JSON 字段提取，M1 收敛：转义还原、`\uXXXX`、引号数字、嵌套数组、块解析与 box 外接矩形修复） |
@@ -135,28 +138,30 @@
 
 ### 3.1 构建（需先导出 MSVC/SDK 环境变量，见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §8.2）
 
+> **⚠️ 首次克隆必读（运行时 dll）**：`session_json_test` / `enhance_crop_test` 静态链接 `opencv_world455.lib`，启动即需 `opencv_world455.dll` 等运行时库，而 `engines/onnx/runtime/*.dll` 被 `.gitignore` 忽略**不入库**。首次克隆后这些 dll 缺失，configure 会跳过这两个测试的 ctest 注册（只跑 15 个而非 17 个），且构建产物目录不会自动部署 dll。请先从内部渠道获取 `opencv_world455.dll`、`onnxruntime.dll`、`onnxruntime_providers_shared.dll` 三个文件放入 `engines/onnx/runtime/`，再执行 configure——configure 会探测到它们并自动注册这两个测试、自动把 dll 部署到各产物目录。CI 环境无 dll，正是按「跳过这两个测试」的路径跑的。
+
 ```bash
 cd build
 MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
-# 一次编译全部 13 个单元测试（聚合目标，CI 用同一目标）
+# 一次编译全部 16 个单元测试（聚合目标，CI 用同一目标）
 ninja tests
 # 截图类与 DLL 宿主测试不在聚合目标内，按需单独构建
 ninja capture_cancel_test ocr_qf_dll_test
 ```
 
-> **`tests` 聚合目标**（`CMakeLists.txt` 的 `add_custom_target(tests DEPENDS ...)`）：一次编译 `OCRQF_TEST_TARGETS` 列出的 13 个测试可执行文件，避免重复罗列 `-t` 参数。与 `ctest` 的分工——**目标只负责编译，ctest 负责运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。
+> **`tests` 聚合目标**（`CMakeLists.txt` 的 `add_custom_target(tests DEPENDS ...)`）：一次编译 `OCRQF_TEST_TARGETS` 列出的 16 个测试可执行文件，避免重复罗列 `-t` 参数。与 `ctest` 的分工——**目标只负责编译，ctest 负责运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。
 >
-> **无 EUI-NEO SDK 的环境**：configure 时加 `-DOCRQF_BUILD_GUI=OFF` 跳过 GUI 目标与 SDK 查找，13 个测试照常构建运行（CI 就是这么跑的）。
+> **无 EUI-NEO SDK 的环境**：configure 时加 `-DOCRQF_BUILD_GUI=OFF` 跳过 GUI 目标与 SDK 查找，测试照常构建运行（CI 就是这么跑的）。
 
 > **CMake 4.4 + Git Bash 注意**：`vs_link_exe --rc=rc` 在 Git Bash 下找不到 `rc.exe`（cmd 子进程 PATH 问题），`build/CMakeFiles/rules.ninja` 中的 rc 路径已改为完整路径；若重新 configure 需再改一次。详见工作日志。
 
 ### 3.2 运行
 
-**一键全跑（CTest，13 个已注册测试）**：
+**一键全跑（CTest）**：
 
 ```bash
 cd build
-ctest --output-on-failure          # 期望：13/13 通过，耗时 < 1s
+ctest --output-on-failure          # 本地 dll 齐全：期望 17/17；CI（无 dll）：15/15，耗时 < 1s
 ```
 
 **逐个运行**：
@@ -190,13 +195,13 @@ cd build
 |---|---|---|
 | 环境 | `ilammy/msvc-dev-cmd@v1`（arch x64） | `windows-latest` 自带 MSVC + Windows SDK |
 | 配置 | `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOCRQF_BUILD_GUI=OFF` | 跳过 GUI 目标与 EUI-NEO 依赖 |
-| 编译 | `cmake --build build --config Release --target tests` | 13 个测试目标 |
+| 编译 | `cmake --build build --config Release --target tests` | 16 个测试目标 |
 | 运行 | `ctest --output-on-failure -C Release` | 任一失败即 job 失败 |
 | 警告检查 | 干净全量编译后 `grep -aE "warning C[0-9]+"`（排除 `clipper.cpp`） | **自有代码警告数 > 0 即失败** |
 
 **覆盖范围与已知缺口**：
 
-- ✅ 覆盖：13 个纯逻辑 / 低依赖测试目标（§1 表格中标注「无（纯逻辑）」/「无（纯几何）」/「OpenCV」的项），以及全量 `/W4` 警告门禁。
+- ✅ 覆盖：15 个纯逻辑 / 低依赖测试目标（CI 无运行时 dll，故 `session_json` / `enhance_crop` 两个 OpenCV 测试不注册；本地 dll 齐全时为 17 个），以及全量 `/W4` 警告门禁。
 - ❌ **不覆盖 GUI 目标 `OCR_qf`**：它依赖 EUI-NEO 二进制 SDK（约 28MB，仓库外、无公开下载地址），GitHub runner 上无法获取。故 `app/` 下（`main.cpp` / `ui_*.cpp` / `screen_capture.cpp` / `tray.cpp` / `launcher.cpp`）的编译错误 CI 抓不到，**须靠本地构建发现**；GUI 行为变更须手动冒烟（§3.4）。
 - ❌ 不覆盖 `capture_*`（依赖真实鼠标输入与桌面会话）与 `ocr_qf_dll_test` / `ocr_qf_bench`（需引擎运行时与测试图），这三项须手动运行（§3.2 逐个运行清单的后三行）。
 - 核心逻辑（约 21k 行中的绝大部分）已被完整覆盖，日常改动的回归风险主要由 CI 承担。

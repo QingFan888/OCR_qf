@@ -1,0 +1,305 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// ui_flow_work.cpp — 后台识别/翻译工作线程（doWork）。
+// 声明见 ui_flow.hpp。2026-12-09 从 ui_flow.cpp 拆出（R 大文件治理）：
+// doWork 是单函数 280 行的核心后台逻辑（输入分派 → 常驻引擎 OCR → 翻译 →
+// 分段 → 状态提交），单独成文件。逻辑零改动，仅按行原样迁移。
+// 依赖：clipBmp/clipText/showToast 见 ui_clipboard.cpp（经 ui_flow.hpp 声明）。
+// ─────────────────────────────────────────────────────────────────────────────
+
+#include "app/ui/ui_flow.hpp"
+#include "app/ui/ui_names.hpp"
+#include "eui/app.h"          // app::requestUpdate
+#include "core/text_fix.hpp"  // looksLikeOneForEll（l/1 混淆检测）
+#include "core/ocr_engine.hpp" // createOcrEngine / OcrBlock / SegmentedText
+#include "core/translator.hpp"
+#include "app/diag_log.hpp"
+
+#include <chrono>
+#include <string>
+#include <vector>
+
+namespace app {
+
+// doWork 在后台线程执行 OCR/翻译。
+// 截图（模态覆盖窗口）已在 UI 主线程完成，结果通过 shot 传入，避免跨线程创建 Win32 窗口。
+// 跨线程安全：cfg/inputSource 在开头一次性快照；结果累积到局部变量，仅在 finish()
+// 里加锁一次性提交到 AppState，绝不把锁跨 OCR/翻译等耗时调用持有。
+void doWork(AppState& st, std::vector<unsigned char> shot) {
+    // ── 开头快照：读取 cfg / inputSource（worker 与主线程可能并发编辑 cfg）──
+    ocr_qf::AppConfig cfg;
+    int inputSource = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        cfg = st.cfg;
+        inputSource = st.inputSource;
+    }
+
+    // ── 结果累积到局部，finish() 里一次性锁内提交 ──
+    std::string status = "处理中...";
+    std::string originalText;
+    std::string translatedText;
+    std::vector<ocr_qf::OcrBlock> blocks;
+    double engineStartMs = 0.0;
+    double ocrMs = 0.0;
+    double engineStopMs = 0.0;
+    double translateMs = 0.0;
+    double totalMs = 0.0;
+    double confidence = 0.0;
+    bool hasConfidence = false;
+    bool lowConfidence = false;
+    bool lOneSuspect = false;
+    std::vector<ocr_qf::SegmentedText::Seg> segs;
+    bool translationOk = false;
+
+    // 把「忙碌标志复位 + 刷新界面」收口，避免任何提前返回把按钮永久锁死。
+    auto finish = [&]() {
+        {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            st.busy = false;
+            st.status = status;
+            st.originalText = std::move(originalText);
+            st.translatedText = std::move(translatedText);
+            st.blocks = std::move(blocks);
+            st.engineStartMs = engineStartMs;
+            st.ocrMs = ocrMs;
+            st.engineStopMs = engineStopMs;
+            st.translateMs = translateMs;
+            st.totalMs = totalMs;
+            st.confidence = confidence;
+            st.hasConfidence = hasConfidence;
+            st.lowConfidence = lowConfidence;
+            st.lOneSuspect = lOneSuspect;
+            st.segs = std::move(segs);
+            st.translationOk = translationOk;
+        }
+        g_busy.store(false, std::memory_order_relaxed);
+        app::requestUpdate();
+        diag::log("doWork finish: status=\"" + status + "\" originalText len=" + std::to_string(originalText.size()));
+    };
+
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        st.busy = true;
+    }
+    app::requestUpdate();
+
+    try {
+        std::vector<unsigned char> img;
+        std::string txt;
+
+        diag::log("doWork start, inputSource=" + std::to_string(inputSource) + ", shot size=" + std::to_string(shot.size()));
+        switch (inputSource) {
+            case 0: {
+                // 截图已由 worker 线程完成并通过 shot 传入；这里直接使用。
+                img = std::move(shot);
+                if (img.empty()) {
+                    // shot 为空 = 用户取消（Esc/右键）或未选中区域。
+                    // 取消是用户的正常操作，不应显示「错误」状态（那会让界面看起来像出错），
+                    // 而是静默恢复到初始状态：清空结果、复位忙碌标志、回到待命提示。
+                    // captureScreenRegion 已对取消做硬性短路（返回空），这里绝不触发识别。
+                    diag::log("doWork: shot EMPTY -> 截图已取消/未选中区域，静默恢复（不识别）");
+                    status = "已取消截图";
+                    originalText.clear();
+                    translatedText.clear();
+                    blocks.clear();
+                    segs.clear();
+                    engineStartMs = ocrMs = engineStopMs = translateMs = totalMs = 0.0;
+                    confidence = 0.0;
+                    hasConfidence = false;
+                    lowConfidence = false;
+                    lOneSuspect = false;
+                    translationOk = false;
+                    finish();
+                    return;
+                }
+                break;
+            }
+            case 1: {
+                img = clipBmp();
+                if (img.empty()) {
+                    status = "错误：剪贴板中无图片 (CF_DIB)";
+                    finish();
+                    return;
+                }
+                break;
+            }
+            case 2: {
+                txt = clipText();
+                if (txt.empty()) {
+                    status = "错误：剪贴板中无文字 (CF_UNICODETEXT)";
+                    finish();
+                    return;
+                }
+                break;
+            }
+            default:
+                break;
+        }
+
+        // 计时起点：拿到输入（截图/剪贴板文字）之后才开始算，
+        // 不把「用户框选截图」的等待时间计入总耗时。
+        const auto tStart = std::chrono::steady_clock::now();
+
+        if (!img.empty()) {
+            // ── 常驻引擎：复用同一实例，省掉每次的模型加载开销 ──
+            // cfg 里引擎路径是原始（相对）值；引擎 start 需要绝对路径，
+            // 在这里解析成副本 rcfg 交给引擎，cfg（供 UI/save）保持原始值。
+            const ocr_qf::AppConfig rcfg = resolvedEnginePaths(cfg);
+            const int idx = static_cast<int>(cfg.engine);
+            // 引擎复用判据的「模型路径」：取该引擎的关键资源路径。
+            // 新增引擎时在此补分支（无本地模型的引擎如 AI 用空串占位）。
+            std::string modelPath;
+            switch (cfg.engine) {
+                case ocr_qf::EngineType::Onnx:   modelPath = rcfg.onnx_model_dir; break;
+                default:                          modelPath = ""; break;  // AI 无本地模型
+            }
+            // 引擎复用条件追加 det_tile_size：设置页改了分块块大小后，
+            // 旧引擎实例的 start 快照已过期，必须重建才能生效。
+            const bool sameEngine = (g_engine != nullptr) && (g_engineIdx == idx)
+                                    && (g_engineModel == modelPath)
+                                    && (g_engineTileSize == rcfg.det_tile_size);
+
+            diag::log("doWork: sameEngine=" + std::to_string(sameEngine ? 1 : 0) + " engineIdx=" + std::to_string(idx));
+            if (!sameEngine) {
+                // 引擎类型/模型变化：先关闭旧引擎（计时），再创建并启动新引擎
+                if (g_engine) {
+                    const auto tStop0 = std::chrono::steady_clock::now();
+                    g_engine->stop();
+                    engineStopMs += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tStop0).count();
+                }
+                g_engine = ocr_qf::createOcrEngine(rcfg);
+                if (!g_engine) {
+                    // 注册表中无此引擎（配置损坏/枚举与名字表失配）
+                    status = "错误：OCR 引擎不可用（engine=" + std::to_string(idx) + "）";
+                    g_engineIdx = -1;
+                    finish();
+                    return;
+                }
+                const auto tEngineStart = std::chrono::steady_clock::now();
+                if (!g_engine->start(rcfg)) {
+                    status = "错误：OCR 引擎启动失败 (" + g_engine->name() + ")";
+                    g_engine.reset();
+                    g_engineIdx = -1;
+                    finish();
+                    return;
+                }
+                engineStartMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tEngineStart).count();
+                g_engineIdx = idx;
+                g_engineModel = modelPath;
+                g_engineTileSize = rcfg.det_tile_size;
+            }
+
+            const auto tOcr = std::chrono::steady_clock::now();
+            ocr_qf::OcrResult r = g_engine->recognize(img);
+            diag::log("doWork: recognize done, ok=" + std::to_string(r.ok ? 1 : 0) + " error=\"" + r.error + "\" blocks=" + std::to_string(r.blocks.size()));
+            const auto tOcrEnd = std::chrono::steady_clock::now();
+            ocrMs = std::chrono::duration<double, std::milli>(tOcrEnd - tOcr).count();
+            // 识别完成后不 stop，引擎常驻供下次复用（第二次起引擎启动≈0）。
+            if (!r.ok) {
+                status = "OCR 失败: " + r.error;
+                finish();
+                return;
+            }
+            // 分段拼接：segs 与 originalText 文本完全一致（buildSegmented 是
+            // fullText 的内部实现）。UI 据此仅对「问题块」段渲染警示黄。
+            auto segmented = r.buildSegmented();
+            originalText = r.fullTextOf(segmented);
+            segs = std::move(segmented.segs);
+            blocks = r.blocks;
+            // 可信度：各识别块置信度的算术平均
+            if (!r.blocks.empty()) {
+                double sum = 0.0;
+                for (const auto& b : r.blocks) sum += b.confidence;
+                confidence = sum / static_cast<double>(r.blocks.size());
+                // P1-4：置信度全为 0 表示引擎不提供置信度（AI vision 接口），
+                // 与 session 层 fillConfidence 同语义：视为无置信度，不触发警示。
+                hasConfidence = confidence > 0.0;
+                // 低于阈值 → 标记低可信度，UI 黄色高亮提示人工审核
+                lowConfidence = hasConfidence && confidence < kLowConfidenceThreshold;
+                // l/1 混淆检测：任一块含「字母间 1」（如 fu1Text）也标记需审核。
+                // 不自动替换（无法确定原图是单个 l 还是被吞的 ll），只提示人工核对。
+                if (!lOneSuspect) {
+                    for (const auto& b : r.blocks)
+                        if (ocr_qf::looksLikeOneForEll(b.text)) { lOneSuspect = true; break; }
+                }
+            }
+        } else {
+            originalText = txt;
+            segs.clear(); // 剪贴板文字输入无块级信息，原文整体按正常色渲染
+            // 剪贴板文字输入无识别块，无可信度（也无需低可信度/l1 高亮）
+            hasConfidence = false;
+            lowConfidence = false;
+            lOneSuspect = false;
+        }
+
+        if (!originalText.empty() && !cfg.target_lang.empty() && cfg.enable_translate) {
+            auto tr = createTranslator(cfg);
+            if (tr->start(cfg)) {
+                const auto tTr = std::chrono::steady_clock::now();
+                ocr_qf::TranslateResult trRes =
+                    tr->translate(originalText, cfg.source_lang, cfg.target_lang);
+                const auto tTrEnd = std::chrono::steady_clock::now();
+                translateMs = std::chrono::duration<double, std::milli>(tTrEnd - tTr).count();
+                tr->stop();
+                translatedText = trRes.ok ? trRes.text : ("翻译失败: " + trRes.error);
+                translationOk = trRes.ok;
+            } else {
+                translatedText = "翻译器启动失败";
+            }
+        } else if (originalText.empty()) {
+            translatedText = "(无输入)";
+        } else if (!cfg.enable_translate) {
+            translatedText = "(已禁用翻译)";
+        } else {
+            translatedText = "(目标语言为空，跳过翻译)";
+        }
+
+        const auto tEnd = std::chrono::steady_clock::now();
+        totalMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
+
+        status = std::string("完成 | 引擎:") + kEngineNames[static_cast<int>(cfg.engine)]
+                  + " | 后端:" + kBackendNames[static_cast<int>(cfg.translate_backend)]
+                  + " | 源:" + kSourceNames[inputSource];
+
+        // ── 识别后自动复制 ──
+        // 开启时：翻译有效则复制译文，否则复制原始识别文本；关闭时不复制。
+        // 识别成功提示弹窗：仅在「识别后自动复制」开启且为 OCR 源（非文字粘贴）时弹出——
+        // 第一行"已复制到剪贴板"只有真实发生复制后才成立；durationSec <= 0 表示不弹。
+        if (cfg.auto_copy && !originalText.empty()) {
+            const bool useTranslation = cfg.enable_translate && translationOk;
+            const std::string& copyText = useTranslation ? translatedText : originalText;
+            setClipboardText(copyText);
+            status += std::string(" | 已自动复制") + (useTranslation ? "（译文）" : "（原文）");
+            diag::log(std::string("auto_copy: copied ") + (useTranslation ? "translation" : "original") + " len=" + std::to_string(copyText.size()));
+
+            // ── 识别成功提示弹窗（OCR 源，非文字粘贴）──
+            // 弹窗文本取本次实际复制到剪贴板的文本；在独立线程弹出
+            //（showToast 内部创建 Win32 窗口 + 专属阻塞消息循环，不阻塞 GLFW 主线程）。
+            // toast_enabled 为总开关（设置页「识别后行为」卡）：开启保持原有
+            // 自动弹出逻辑，关闭则不再弹出；durationSec <= 0 同样不弹。
+            // 配色从当前主题导出（resolveUiTheme(cfg.ui_theme).toast），
+            // 保证「复制成功」提示框适配所有主题（在 worker 线程内解析，
+            // 纯值计算无共享状态，跨线程安全）。
+            if (cfg.toast_enabled && inputSource != 2 && cfg.toast_duration_sec > 0) {
+                const std::string toastText = copyText;
+                UiThemeName themeName = UiThemeName::Blue;
+                if (!uiThemeNameFromStr(cfg.ui_theme, themeName))
+                    themeName = UiThemeName::Blue;   // 非法值回落默认蓝色
+                const ToastColors toastColors = resolveUiTheme(themeName).toast;
+                std::thread([t = std::move(toastText), dur = cfg.toast_duration_sec,
+                             fs1 = cfg.toast_font_size_line1, fs2 = cfg.toast_font_size,
+                             colors = toastColors]() {
+                    showToast(t, dur, fs1, fs2, colors);
+                }).detach();
+            }
+        }
+    } catch (const std::exception& e) {
+        status = std::string("异常: ") + e.what();
+    }
+
+    finish();
+}
+
+} // namespace app
