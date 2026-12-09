@@ -5,7 +5,7 @@
 // 导出纯 C ABI（见 ocr_qf_api.hpp），引擎常驻、互斥保护、线程安全。
 //
 // 路径约定：相对路径按 **DLL 所在目录** 解析（与 CLI 的 exe 目录约定一致），
-// 因此 DLL 与 runtime/python、engines、assets/models 需位于同一 build 目录。
+// 因此 DLL 与 engines、assets/models 需位于同一 build 目录。
 #include <windows.h>
 
 #include <chrono>

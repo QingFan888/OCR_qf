@@ -450,28 +450,27 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
         const auto tStart = std::chrono::steady_clock::now();
 
         if (!img.empty()) {
-            // ── 常驻引擎：复用同一 worker 进程，省掉每次的模型加载与进程等待 ──
+            // ── 常驻引擎：复用同一实例，省掉每次的模型加载开销 ──
             // cfg 里引擎路径是原始（相对）值；引擎 start 需要绝对路径，
             // 在这里解析成副本 rcfg 交给引擎，cfg（供 UI/save）保持原始值。
             const ocr_qf::AppConfig rcfg = resolvedEnginePaths(cfg);
             const int idx = static_cast<int>(cfg.engine);
+            // 引擎复用判据的「模型路径」：取该引擎的关键资源路径。
+            // 新增引擎时在此补分支（无本地模型的引擎如 AI 用空串占位）。
             std::string modelPath;
             switch (cfg.engine) {
-                case ocr_qf::EngineType::Tiny:   modelPath = rcfg.tiny_model_dir; break;
-                case ocr_qf::EngineType::Paddle: modelPath = rcfg.paddle_model_dir; break;
                 case ocr_qf::EngineType::Onnx:   modelPath = rcfg.onnx_model_dir; break;
-                default:                          modelPath = rcfg.paddle_model_dir; break;  // AI 无 OCR 模型
+                default:                          modelPath = ""; break;  // AI 无本地模型
             }
-            const std::string pythonPath = rcfg.venv_python;
             // 引擎复用条件追加 det_tile_size：设置页改了分块块大小后，
             // 旧引擎实例的 start 快照已过期，必须重建才能生效。
             const bool sameEngine = (g_engine != nullptr) && (g_engineIdx == idx)
-                                    && (g_engineModel == modelPath) && (g_enginePython == pythonPath)
+                                    && (g_engineModel == modelPath)
                                     && (g_engineTileSize == rcfg.det_tile_size);
 
             diag::log("doWork: sameEngine=" + std::to_string(sameEngine ? 1 : 0) + " engineIdx=" + std::to_string(idx));
             if (!sameEngine) {
-                // 引擎类型/模型/解释器变化：先关闭旧引擎（计时），再创建并启动新引擎
+                // 引擎类型/模型变化：先关闭旧引擎（计时），再创建并启动新引擎
                 if (g_engine) {
                     const auto tStop0 = std::chrono::steady_clock::now();
                     g_engine->stop();
@@ -479,6 +478,13 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                         std::chrono::steady_clock::now() - tStop0).count();
                 }
                 g_engine = ocr_qf::createOcrEngine(rcfg);
+                if (!g_engine) {
+                    // 注册表中无此引擎（配置损坏/枚举与名字表失配）
+                    status = "错误：OCR 引擎不可用（engine=" + std::to_string(idx) + "）";
+                    g_engineIdx = -1;
+                    finish();
+                    return;
+                }
                 const auto tEngineStart = std::chrono::steady_clock::now();
                 if (!g_engine->start(rcfg)) {
                     status = "错误：OCR 引擎启动失败 (" + g_engine->name() + ")";
@@ -491,7 +497,6 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                     std::chrono::steady_clock::now() - tEngineStart).count();
                 g_engineIdx = idx;
                 g_engineModel = modelPath;
-                g_enginePython = pythonPath;
                 g_engineTileSize = rcfg.det_tile_size;
             }
 
@@ -648,7 +653,7 @@ void runFlow(AppState& st, int source) {
 // ── 应用重启 ──
 // 时序（解决单实例互斥体冲突 + 旧实例不退出的双问题）：
 //   1. 保存配置（saveConfig 落盘，新进程启动时读到最新值）；
-//   2. 关闭常驻引擎（释放 onnx/paddle 模型内存，避免新旧进程同时占模型文件）；
+//   2. 关闭常驻引擎（释放 onnx 模型内存，避免新旧进程同时占模型文件）；
 //   3. launchRestartSuccessor()：置位重启交信号事件 → 释放互斥体 → 启新进程；
 //   4. ExitProcess(0) 强制结束本进程。
 //
@@ -712,7 +717,6 @@ void restartApp(AppState& st) {
         g_engine.reset();
         g_engineIdx = -1;
         g_engineModel.clear();
-        g_enginePython.clear();
         g_engineTileSize = 0;
         diag::log("restartApp: engine stopped");
     }

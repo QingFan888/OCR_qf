@@ -23,21 +23,19 @@ static std::string trim(const std::string& s) {
 }
 
 // ---- 枚举 <-> 字符串 ----
+// 新增引擎时在此补映射（与 EngineType 枚举、kEngineNames 名字表保持同步，
+// session_json_test 用例 6 校验三者一致性）。
 static bool strToEngine(const std::string& s, EngineType& out) {
-    if (s == "Tiny")   { out = EngineType::Tiny;   return true; }
-    if (s == "Paddle") { out = EngineType::Paddle; return true; }
     if (s == "AI")     { out = EngineType::AI;     return true; }
     if (s == "Onnx")   { out = EngineType::Onnx;   return true; }
     return false;
 }
 static std::string engineToStr(EngineType e) {
     switch (e) {
-        case EngineType::Tiny:   return "Tiny";
-        case EngineType::Paddle: return "Paddle";
         case EngineType::AI:     return "AI";
         case EngineType::Onnx:   return "Onnx";
     }
-    return "Tiny";
+    return "Onnx";
 }
 
 static bool strToAiProvider(const std::string& s, AiProvider& out) {
@@ -189,7 +187,16 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
         std::string val = trim(line.substr(pos + 1));
 
         if (key == "engine") {
-            if (!strToEngine(val, cfg.engine)) return false;
+            // 2026-12-09：已移除的引擎名（Tiny/Paddle）不再让整份配置加载失败，
+            // 而是静默回落默认值 Onnx——旧 config.ini 升级后照常启动。
+            // 其他非法值（拼写错误）仍返回 false 走 loadConfig 失败回退。
+            if (!strToEngine(val, cfg.engine)) {
+                if (val == "Tiny" || val == "Paddle") {
+                    cfg.engine = EngineType::Onnx;  // 历史引擎名 → 默认引擎
+                } else {
+                    return false;
+                }
+            }
         } else if (key == "ai.provider") {
             if (!strToAiProvider(val, cfg.ai_provider)) return false;
         } else if (key == "translate.backend") {
@@ -229,16 +236,11 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             // 弹窗第二行字号。非法文本保持默认 12；越界/NaN 由
             // validateConfig 钳制到 8~48（C1）。
             try { cfg.toast_font_size = std::stof(val); } catch (...) {}
-        } else if (key == "paths.venv_python") {
-            cfg.venv_python = val;
-        } else if (key == "paths.tiny_worker") {
-            cfg.tiny_worker = val;
-        } else if (key == "paths.tiny_model_dir") {
-            cfg.tiny_model_dir = val;
-        } else if (key == "paths.paddle_exe") {
-            cfg.paddle_exe = val;
-        } else if (key == "paths.paddle_model_dir") {
-            cfg.paddle_model_dir = val;
+        } else if (key == "paths.venv_python" || key == "paths.tiny_worker" ||
+                   key == "paths.tiny_model_dir" || key == "paths.paddle_exe" ||
+                   key == "paths.paddle_model_dir") {
+            // 2026-12-09：tiny/paddle 路线移除，旧配置残留键静默忽略
+            //（不报错、不写回，保证旧 config.ini 升级后照常启动）。
         } else if (key == "paths.onnx_model_dir") {
             cfg.onnx_model_dir = val;
         } else if (key == "paths.onnx_runtime") {
@@ -343,11 +345,6 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "ui.toast_duration_sec=" << safe.toast_duration_sec << "\n";
     fout << "ui.toast_font_size_line1=" << safe.toast_font_size_line1 << "\n";
     fout << "ui.toast_font_size=" << safe.toast_font_size << "\n";
-    fout << "paths.venv_python=" << safe.venv_python << "\n";
-    fout << "paths.tiny_worker=" << safe.tiny_worker << "\n";
-    fout << "paths.tiny_model_dir=" << safe.tiny_model_dir << "\n";
-    fout << "paths.paddle_exe=" << safe.paddle_exe << "\n";
-    fout << "paths.paddle_model_dir=" << safe.paddle_model_dir << "\n";
     fout << "paths.onnx_model_dir=" << safe.onnx_model_dir << "\n";
     fout << "paths.onnx_runtime=" << safe.onnx_runtime << "\n";
     fout << "det.tile_size=" << safe.det_tile_size << "\n";

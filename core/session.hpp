@@ -18,7 +18,9 @@
 namespace ocr_qf {
 
 // ─── 共享名称表（原三处重复，统一移入此处） ───
-inline constexpr const char* kEngineNames[] = {"tiny", "paddle", "ai", "onnx"};
+// 2026-12-09：tiny/paddle 路线移除。新增引擎时在末尾追加名字，
+// 并保持与 EngineType 枚举顺序一致（session_json_test 用例 6 校验）。
+inline constexpr const char* kEngineNames[] = {"ai", "onnx"};
 inline constexpr const char* kBackendNames[] = {"mymemory", "onlineapi", "localhttp", "llamacpp"};
 
 inline std::string engineName(const AppConfig& cfg) { return kEngineNames[static_cast<int>(cfg.engine)]; }

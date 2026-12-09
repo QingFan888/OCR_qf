@@ -22,7 +22,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
                  │  session.cpp（门面：配置/OCR/翻译/JSON/常驻）    │
                  │  ocr_engine.cpp（引擎调度工厂）                 │
                  │  translator.cpp（翻译后端调度）                 │
-                 │  engines/{tiny,paddle,ai,onnx}                │
+                 │  engines/{ai,onnx}（注册表模式）              │
                  │  engines/translate/（4 个翻译后端）            │
                  └──────────────────────────────────────────────┘
                            │ 复用
@@ -40,10 +40,10 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 |---|---|---|
 | **配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关/分块/二次识别/增强预处理/会话选项/TLS 开关/HTTP 令牌/诊断日志），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value，45 个 key）；`validateConfig()` 集中钳制全部数值范围，load/save 两侧共用。`config.ini` 不入库（含 api_key），仓库只留 `config.example.ini` 模板 |
 | **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥；请求级配置经 `recognize/translate` 参数传入，不污染基线，并发隔离） |
-| **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
-| **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*`（分块几何）、`enhance_crop.hpp`（增强预处理）纯逻辑辅助；`core/pipe_reader.*`（带超时管道读，防子进程卡死）、`core/pipe_utils.*`（base64/utf8ToWide 共享实现） |
+| **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 经**注册表**（名字 → 工厂，`registerOcrEngine`）分发；2026-12-09 起 tiny/paddle 移除，新引擎注册即可接入；翻译后端同理 |
+| **引擎实现** | `engines/{ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*`（分块几何）、`enhance_crop.hpp`（增强预处理）纯逻辑辅助；`core/pipe_utils.*`（base64/utf8ToWide 共享实现，ai/翻译引擎使用）。历史：`core/pipe_reader.*`（带超时管道读）随 tiny/paddle 子进程路线于 2026-12-09 移除 |
 | **后处理** | `core/types.hpp`、`core/text_fix.cpp` | `OcrResult`（阅读顺序排序 `sortInReadingOrder`、分段渲染 `buildSegmented`）、`looksLikeOneForEll`（l/1 混淆检测） |
-| **纯逻辑单元** | `core/ctc_decode.hpp`、`core/refine_crop.hpp`、`core/refine_select.hpp`、`core/block_dedup.hpp`、`core/json_extract.hpp` | 从 `ort_engine.cpp` 抽出的无 ORT/UI 依赖单元：CTC 解码、refine 放大裁剪几何、二次识别候选选择/合并、文本级去重；`json_extract`（M1）收敛 ai/translators/tiny/paddle 四处重复的 JSON 字段提取；各有独立测试目标 |
+| **纯逻辑单元** | `core/ctc_decode.hpp`、`core/refine_crop.hpp`、`core/refine_select.hpp`、`core/block_dedup.hpp`、`core/json_extract.hpp` | 从 `ort_engine.cpp` 抽出的无 ORT/UI 依赖单元：CTC 解码、refine 放大裁剪几何、二次识别候选选择/合并、文本级去重；`json_extract`（M1）收敛各引擎重复的 JSON 字段提取；各有独立测试目标 |
 | **外壳层** | `app/`（GUI）、`cli/`、`http/`、`dll/` | 四种形态各自的入口，复用核心层 |
 
 ### 2.1 配置键（`config/app_config.cpp`）

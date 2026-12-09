@@ -21,7 +21,7 @@
 | `validate_config_test` | `app/validate_config_test.cpp` | 无（纯逻辑） | 116 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `clampGraphOpt` / `clampFontSize` / `clampToastDuration` / `clampToastFontSize` / `validHttpPort`（配置钳制：越界收敛、非法文本回落、NaN 防护、loadConfig 越界回落、saveConfig 落盘前兜底与 round-trip 一致性） |
 | `ctc_decode_test` | `app/ctc_decode_test.cpp` | 无（纯逻辑） | 18 断言 | `ctcDecodeProbs`（CTC 解码：空输入、全 blank、相邻重复合并、blank 断开、置信度均值、长序列、连续重复字符 888/777777 场景） |
 | `refine_crop_test` | `app/refine_crop_test.cpp` | 无（纯几何） | 11 断言 | `refineCropRect`（二次识别放大裁剪矩形：中心扩展、越界裁剪、超小块跳过、scale=1 与原外接矩形一致） |
-| `cli_utils_test` | `app/cli_utils_test.cpp` | 无（纯逻辑） | 20 断言 | `cli::jsonStr` / `jsonEscape` / `resolveVenvPython`（JSON 转义、Python 解释器路径解析，P2-6） |
+| `cli_utils_test` | `app/cli_utils_test.cpp` | 无（纯逻辑） | 20 断言 | `cli::jsonStr` / `jsonEscape`（JSON 转义，P2-6） |
 | `http_util_test` | `app/http_util_test.cpp` | 无（纯逻辑） | 115 断言 | `http::base64Decode` / `base64LooksMalformed` / `parseBody` / `findHeaderLineStart` / `contentLength` 三态 / `headerValue` / `queryParam` / `tokenOk` / `parseRequest` / `jsonError` / `httpResponse`（HTTP 纯函数工具集，T2：含 P0-2/P0-3/S1 回归、S2 base64 阈值、C3 JSON 字面量校验） |
 | `json_extract_test` | `app/json_extract_test.cpp` | 无（纯逻辑） | 52 断言 | `jsonExtractString` / `jsonExtractNumber` / `jsonExtractArray` / `jsonParseBlocks`（引擎 JSON 字段提取，M1 收敛：转义还原、`\uXXXX`、引号数字、嵌套数组、块解析与 box 外接矩形修复） |
 | `session_json_test` | `app/session_json_test.cpp` | OpenCV | 44 断言 | `session` JSON 序列化字段与 `has_confidence` 语义（P2-6）；引擎名表项数与枚举项数一致性（D1 回归，用例 6） |
@@ -111,7 +111,7 @@
 `ocr_qf_dll_test.exe` 覆盖 DLL 全部导出函数与错误路径（23 用例，接口与验证表见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §7）：
 
 - 未 init 调用返回 2、`last_error` 非空；空数据/空缓冲区/空文本返回 2；不存在文件返回 7；
-- 真实 PNG OCR（paddle）返回 0，3 块，置信度 0.898；
+- 真实 PNG OCR（onnx）返回 0，3 块；
 - 第二次 OCR（引擎热缓存）0.06s；
 - 损坏 BMP（头声明大小 ≠ 实际）返回 5，宿主不崩溃；
 - `shutdown` 后调用返回 2，可重新 `init`；
@@ -127,7 +127,7 @@
 ./ocr_qf_bench.exe --image shot.png --runs 3
 ```
 
-用于对比四引擎冷启动（onnx ~308ms vs tiny ~6158ms / paddle ~5801ms），数值见 [`engines/onnx/README.md`](../engines/onnx/README.md) §5。
+用于对比引擎冷启动（onnx ~308ms），数值见 [`engines/onnx/README.md`](../engines/onnx/README.md) §5。
 
 ---
 

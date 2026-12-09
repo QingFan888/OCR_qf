@@ -111,6 +111,12 @@ bool parseRequest(const std::vector<unsigned char>& raw, HttpRequest& req);
 // ── 响应构造 ──
 std::string jsonError(const std::string& msg, int code);
 
+// 从错误响应体提取 error_code 并映射为 HTTP 状态行（2026-12-09 修复）。
+// 业务路由（/ocr、/ocr_translate、/translate）此前只设响应体、状态行恒为
+// "200 OK"，导致缺字段（400）/ 引擎失败（500）/ 翻译失败（502）的响应
+// 对按状态码判断的客户端不友好。非错误体（无 "ok":false）原样返回 statusLine。
+std::string statusLineFor(const std::string& statusLine, const std::string& body);
+
 // 构造完整 HTTP/1.1 响应（含 CORS 头）。
 // S1（2026-12-08）：带 Access-Control-Allow-Methods/Headers/Max-Age，
 // 使 OPTIONS 预检能通过浏览器校验（否则前端带自定义头的跨域 POST 会被拦）。

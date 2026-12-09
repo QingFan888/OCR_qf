@@ -16,7 +16,7 @@ OCR_qf 是一个基于 C++17 的 OCR + 翻译工具，核心思想是 **"一套�
                     │  ocr_engine.cpp（引擎调度）                    │
                     │  translator.cpp（翻译后端调度）                 │
                     │  session.cpp（门面：配置/OCR/翻译/JSON/常驻）    │
-                    │  engines/{tiny,paddle,ai,onnx}                │
+                    │  engines/{ai,onnx}（注册表模式）              │
                     │  engines/translate/（4 个翻译后端）            │
                     └─────────────────────────────────────────────┘
                               │ 复用
@@ -32,20 +32,20 @@ OCR_qf 是一个基于 C++17 的 OCR + 翻译工具，核心思想是 **"一套�
 |---|---|---|
 | **数据/配置层** | `config/app_config.{hpp,cpp}` | `AppConfig`（引擎/后端/路径/UI/外部开关），`loadConfig`/`saveConfig` 读写 `config.ini`（key=value）；`validateConfig()` 集中钳制全部数值范围（load/save 两侧共用，config.ini 永远合法） |
 | **门面层** | `core/session.{hpp,cpp}` | `loadRuntimeConfig`（按 baseDir 解析相对路径）、`runOcr`/`runTranslate`、JSON 序列化、`OcrSession`（引擎常驻 + `std::mutex` 互斥） |
-| **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 按 `EngineType` 工厂分发到 4 引擎；翻译后端同理 |
-| **引擎实现** | `engines/{tiny,paddle,ai,onnx}` | 各自实现 `IOcrEngine`（`start`/`recognize`/`stop`/`name`） |
+| **引擎层** | `core/ocr_engine.cpp`、`core/translator.cpp` | `createOcrEngine(cfg)` 经**注册表**（名字 → 工厂）分发；2026-12-09 起 tiny/paddle 移除，新引擎注册即可接入，无需改 core 层；翻译后端同理 |
+| **引擎实现** | `engines/{ai,onnx}` | 各自实现 `IOcrEngine`（`start`/`recognize`/`stop`/`name`），经 `registerOcrEngine` 登记 |
 | **外壳层** | `app/`（GUI）、`cli/`、`http/`、`dll/` | 四种形态各自的入口，复用核心层 |
 
-### 1.1 四引擎
+### 1.1 双引擎
 
 | 引擎 | 实现方式 | 模型 | 冷启动（start） | OCR 识别 | 依赖 |
 |---|---|---|---|---|---|
-| `tiny` | Python 子进程（PaddleOCR 轻量模型） | `assets/models/PP-OCRv6_tiny` | ~2–5s | ~150–250ms | `runtime/python/` + `engines/tiny_worker/` |
-| `paddle` | 外部 exe（PaddleOCR 高精度） | `engines/paddle/models` | ~3–10s | ~150–250ms | `engines/paddle/PaddleOCR-json.exe` |
 | `ai` | 大模型（OpenAI 兼容 / Doubao / Kimi / Zhipu / Ollama） | 远端 LLM | 视网络 | 视网络 | 远端 API（`ai.*`） |
 | `onnx` | **原生 C++ ONNX Runtime**（ORT C API 动态加载，无 Python 子进程） | `assets/models/PP-OCRv6_tiny`（`det/rec.onnx`） | **~0.3s** | ~150–250ms | `engines/onnx/runtime/onnxruntime.dll` + `opencv_world455.dll` |
 
-> **onnx 引擎定位**：与 tiny/paddle 使用**同一份模型**（PP-OCRv6_tiny），但完全用 C++ 在进程内推理，不依赖 Python 子进程——冷启动比 tiny/paddle 快约 20 倍（~0.3s vs ~6s），OCR 识别本身三家速度相近。onnx 在 `onnxruntime_providers_cuda.dll` 存在时自动启用 CUDA 执行器，缺失时回退 CPU。
+> **历史**：tiny（Python 子进程）/ paddle（外部 exe）两条路线已于 2026-12-09 移除；引擎层改为注册表模式（`registerOcrEngine`），接入新引擎不再需要改动 core 层。
+>
+> **onnx 引擎定位**：完全用 C++ 在进程内推理，不依赖 Python 子进程，冷启动约 0.3s。onnx 在 `onnxruntime_providers_cuda.dll` 存在时自动启用 CUDA 执行器，缺失时回退 CPU。
 >
 > **分段基准**：`ocr_qf_bench.exe`（`bench/bench_main.cpp`）直接调用引擎 `start / recognize / stop` 三段分别计时（CLI/HTTP/DLL 的门面每次进程都重载模型，无法分段），`--image <png> --runs N` 可指定图片与次数。
 
@@ -100,10 +100,10 @@ OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
 
 | 区域 | 内容 |
 |---|---|
-| **识别配置卡** | 引擎分段选择器（`tiny` / `paddle` / `ai` / `onnx`）、翻译后端选择器（`mymemory`/`onlineapi`/`localhttp`/`llamacpp`）、源/目标语言输入 |
+| **识别配置卡** | 引擎分段选择器（仅列出已安装引擎：`ai` / `onnx`）、翻译后端选择器（`mymemory`/`onlineapi`/`localhttp`/`llamacpp`）、源/目标语言输入 |
 | **执行卡** | 三个输入源按钮：截图 / 剪贴板图 / 剪贴板文字。截图框选覆盖窗的选区外按 `kDim = 150`（≈0.59 亮度）暗化，取景时仍能看清屏幕内容 |
 | **结果卡** | 顶部三按钮「复制OCR内容 / 复制翻译 / **清空**」（清空：原文、译文、识别块、分段、可信度、警示标志与性能磁贴一并归零，状态栏提示「已清空识别结果」）；识别文本（按阅读顺序排序 + 段落聚合拼接）+ 译文，整段复制走顶部按钮，原文与译文各带独立「折叠 / 展开」按钮；识别块（bbox + 置信度）、性能指标（引擎启动 / OCR / 翻译 / 总耗时）、自动复制开关、识别成功提示弹窗（toast，字号可调）；**低置信度/疑似 l/1 混淆时顶部黄色警示横幅，原文仅对问题块按段渲染警示黄** |
-| **设置页** | 「界面」卡（**界面主题**（`ui.theme`：蓝/绿/紫/橙/红/深色 6 套配色，切换即时生效，「复制成功」提示弹窗配色随主题适配；全局默认字体为微软雅黑）/ 字号 / 关闭时最小化到托盘）、「识别后行为」卡（**识别后自动复制**、**复制成功提示弹窗开关**（`ui.toast_enabled`）/ 弹窗持续时长 / 弹窗两行字号）、「AI 识别」卡（服务商与 API 配置，仅已配置时显示）、「引擎路径」卡（Python 解释器 / tiny worker / 模型目录 / PaddleOCR exe / onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**、**低置信度二次识别开关与阈值**、**低置信块增强预处理开关**、**推理线程数与扩展图优化**）、「翻译参数」卡；仅列已安装引擎与当前后端相关项；数值输入非法/越界自动钳制（与 CLI 读配置同一套规则，见 §5.1）；末尾「应用」卡提供**重启**按钮（保存配置并重启应用，让会话级设置生效） |
+| **设置页** | 「界面」卡（**界面主题**（`ui.theme`：蓝/绿/紫/橙/红/深色 6 套配色，切换即时生效，「复制成功」提示弹窗配色随主题适配；全局默认字体为微软雅黑）/ 字号 / 关闭时最小化到托盘）、「识别后行为」卡（**识别后自动复制**、**复制成功提示弹窗开关**（`ui.toast_enabled`）/ 弹窗持续时长 / 弹窗两行字号）、「AI 识别」卡（服务商与 API 配置，仅已配置时显示）、「引擎路径」卡（onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**、**低置信度二次识别开关与阈值**、**低置信块增强预处理开关**、**推理线程数与扩展图优化**）、「翻译参数」卡；仅列已安装引擎与当前后端相关项；数值输入非法/越界自动钳制（与 CLI 读配置同一套规则，见 §5.1）；末尾「应用」卡提供**重启**按钮（保存配置并重启应用，让会话级设置生效） |
 | **外部入口页** | 开关 CLI / HTTP / DLL 三种外部形态（自动检测产物是否就绪、HTTP 服务是否运行），修改 HTTP 端口 / 绑定地址 |
 
 ### 3.3 交互流程
@@ -186,7 +186,7 @@ OCR_qf.exe --http --port 8080
 
 | 坏处 | 说明 |
 |---|---|
-| **引擎重复加载** | 每次调用重新 `start()`（tiny ~2–5s，paddle ~3–10s，onnx ~0.3s） |
+| **引擎重复加载** | 每次调用重新 `start()`（onnx ~0.3s） |
 | **无常驻** | 一次性进程，用完即 `stop()`，无引擎热缓存 |
 | **无并发** | 每次独立进程，无法共享引擎状态；高并发需多实例 |
 | **部署体积** | 需与 GUI/HTTP 共享同一份运行时依赖 |
@@ -210,7 +210,7 @@ ocr_qf_cli.exe [输入] [选项]
 
 | 参数 | 说明 | 默认 |
 |---|---|---|
-| `--engine <tiny\|paddle\|ai\|onnx>` | OCR 引擎（`onnx` = 原生 C++ ONNX Runtime，无 Python 子进程） | 读 `config.ini` |
+| `--engine <ai\|onnx>` | OCR 引擎（`onnx` = 原生 C++ ONNX Runtime，无 Python 子进程） | 读 `config.ini` |
 | `--backend <mymemory\|onlineapi\|localhttp\|llamacpp>` | 翻译后端 | 读 `config.ini` |
 | `--source-lang <code>` | 源语言（`auto` / `en` / `zh-CN`） | 读 `config.ini` |
 | `--target-lang <code>` | 目标语言（`zh-CN` / `en`） | 读 `config.ini` |
@@ -222,8 +222,6 @@ ocr_qf_cli.exe [输入] [选项]
 **示例**
 
 ```bash
-# 识别图片（paddle，不翻译）
-./build/ocr_qf_cli.exe --image shot.png --engine paddle --no-translate
 # 识别图片（onnx，原生 C++ ONNX Runtime，无 Python 子进程）
 ./build/ocr_qf_cli.exe --image shot.png --engine onnx --no-translate
 # 剪贴板图片 → 翻译成英文
@@ -277,8 +275,7 @@ else:
 
 - 四者默认都读 **自身所在目录**（exe 目录 / DLL 目录）的 `config.ini`；CLI/HTTP 可用 `--config` 覆盖，DLL 在 `ocr_qf_init` 时传入路径，GUI 读 exe 目录。
 - **config.ini 不入库**：含 `translate.online_api_key` / `ai.api_key` 等敏感字段，仓库只保留 `config.example.ini` 模板（`.gitignore` 已忽略 `/config.ini`）；首次运行程序会按默认值生成，或从模板复制后修改。
-- 相对路径（引擎、模型、Python、onnx）一律按自身目录解析（`resolvePath(baseDir, value)`），从任意工作目录启动都能找到依赖。
-- Python 回退：`runtime/python/Scripts/python.exe` 优先，缺失时回退 `paths.venv_python` 配置值（相对路径按 exe 目录解析；不再硬编码机器专属绝对路径）。
+- 相对路径（引擎、模型、onnx）一律按自身目录解析（`resolvePath(baseDir, value)`），从任意工作目录启动都能找到依赖。
 - **onnx 路径**：`paths.onnx_model_dir`（含 `det/det.onnx` + `rec/rec.onnx`）与 `paths.onnx_runtime`（`onnxruntime.dll` 路径，空时按 `runtime/onnxruntime.dll`、`engines/onnx/runtime/onnxruntime.dll`、`onnxruntime.dll` 自动探测）。
 - 配置均不热更新：CLI 一次性进程无此问题；HTTP 改配置需重启；DLL 需 `shutdown` + `init` 重载。
 - **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.dll.enabled` / `external.http.enabled`（默认 `1`）；`external.http.port`（默认 `8080`，**须为 1~65535 的纯数字**，非法值回落 8080 并打印告警）/ `external.http.bind`（默认 `127.0.0.1`）/ `external.http.token`（非回环 bind 时必填，见下）。
@@ -289,7 +286,7 @@ else:
 
 | 配置项 | 说明 |
 |---|---|
-| `engine` | OCR 引擎：`Tiny` / `Paddle` / `AI` / `Onnx` |
+| `engine` | OCR 引擎：`AI` / `Onnx`（2026-12-09 起 Tiny / Paddle 已移除，旧配置残留值静默回落 `Onnx`） |
 | `ai.provider` | AI 服务商：`OpenAiCompatible` / `Doubao` / `Kimi` / `Zhipu` / `Ollama` |
 | `translate.backend` | 翻译后端：`MyMemory` / `OnlineApi` / `LocalHttp` / `LlamaCpp` |
 | `translate.enabled` | 是否执行翻译（`1` = 开，`0` = 只识别） |
@@ -308,11 +305,8 @@ else:
 | `rec.enhance` | onnx 低置信块定向增强预处理开关（`1` = 开；默认 `0`）：二次识别的 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度场景准确率；需配合 `rec.refine=1`，仅 onnx 引擎生效 |
 | `rec.intra_threads` | ORT 推理线程数（`0` = 自动/物理核数）；物理核多时设 `4~8` 可避免超线程争抢（实测 32 核机器 8 倍提速）；范围 1~256，需重启引擎 |
 | `rec.graph_opt` | ORT 图优化等级（`0` = 默认 ORT_ALL；`1` = 扩展 ORT_EXTENDED）；需重启引擎 |
-| `paths.tiny_worker` / `paths.tiny_model_dir` | Tiny 引擎 Python 工作进程 / 模型目录 |
-| `paths.paddle_exe` / `paths.paddle_model_dir` | PaddleOCR 可执行文件 / 模型目录 |
 | `paths.onnx_model_dir` | Onnx 模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
 | `paths.onnx_runtime` | Onnx `onnxruntime.dll` 路径（空时自动探测） |
-| `paths.venv_python` | Tiny 引擎 Python 解释器（默认 `runtime/python/Scripts/python.exe`） |
 | `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled` | 外部入口开关（`1` = 开） |
 | `external.http.port` / `external.http.bind` | HTTP 监听端口（须为 1~65535 纯数字）/ 绑定地址（非回环值触发令牌强制校验） |
 | `external.http.token` | HTTP 服务访问令牌（≥8 位，非回环 bind 时必填，fail-closed；客户端经 `X-OCR-QF-Token` 头或 `?token=` 传递。传参优先级见 §5.1） |
@@ -360,7 +354,7 @@ CLI 退出码、DLL 返回值、HTTP `error_code` 使用同一套语义：
 
 ### 5.4 引擎与并发模型
 
-- OCR 引擎（tiny / paddle / ai / onnx）启动 0.3–10s（onnx 约 0.3s 冷启动，tiny 约 2–5s，paddle 约 3–10s），**非线程安全**：HTTP 与 DLL 均用 `std::mutex` 对 OCR 调用串行化；翻译 / 网络 I/O 并行。
+- OCR 引擎（ai / onnx）启动约 0.3s（onnx 冷启动），**非线程安全**：HTTP 与 DLL 均用 `std::mutex` 对 OCR 调用串行化；翻译 / 网络 I/O 并行。
 - **数据竞争防护**：HTTP 与 DLL 的每次调用取 `g_cfg` 本地副本修改参数，不触碰全局配置，并发调用互不污染。
 - **异常隔离**：HTTP 处理线程异常被 `try/catch` 捕获转 500 响应，服务进程存活（已验证）；DLL 通过错误码 + 互斥保护，但异常仍可能影响宿主。
 
@@ -437,7 +431,7 @@ ocr_qf_http.exe [--port <n>] [--bind <ip>] [--token <t> | --token-file <p>] [--c
 |---|---|---|---|
 | `image_base64` | `/ocr`、`/ocr_translate` | base64 编码的 PNG/BMP（**必填**） | — |
 | `text` | `/translate` | 待翻译文本（**必填**） | — |
-| `engine` | `/ocr`、`/ocr_translate` | `tiny` \| `paddle` \| `ai` \| `onnx`（`onnx` = 原生 C++ ONNX Runtime） | 读 `config.ini` |
+| `engine` | `/ocr`、`/ocr_translate` | `ai` \| `onnx`（`onnx` = 原生 C++ ONNX Runtime） | 读 `config.ini` |
 | `backend` | `/translate` | `mymemory` \| `onlineapi` \| `localhttp` \| `llamacpp` | 读 `config.ini` |
 | `source_lang` / `target_lang` | 全部 | 源 / 目标语言 | 读 `config.ini` |
 | `translate` | `/ocr` | 是否附带翻译 | `false` |
@@ -742,12 +736,10 @@ cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" -DOCRQF_BUILD_GUI=OFF ..
 
 | 引擎 | 冷启动（start） | OCR 识别（recognize） | 说明 |
 |---|---|---|---|
-| `tiny` | ~6158ms | ~200ms | Python 子进程 + 模型加载 |
-| `paddle` | ~5801ms | ~200ms | 外部 exe + 模型加载 |
 | `onnx` | **~308ms** | ~200ms | 原生 C++ ORT 动态加载 |
 | `ai` | 0ms | ~4000ms | 依赖外部 LLM 服务（网络延迟为主） |
 
-> onnx 引擎冷启动比 tiny/paddle 快约 **20 倍**（~308ms vs ~6s），OCR 识别本身三家速度相近（~200ms）。热调用（引擎常驻复用）实测 0.06s。
+> 热调用（引擎常驻复用）实测 0.06s。
 >
 > 分段计时用 `ocr_qf_bench.exe --image <png> --runs N`（直接调用引擎 start/recognize/stop，CLI/HTTP/DLL 门面每次进程都重载模型无法分段）。
 
@@ -776,9 +768,7 @@ OCR_qf/
 │   ├── ctc_decode.hpp      # CTC 解码纯逻辑（blank/相邻重复合并 / 置信度均值）
 │   ├── refine_crop.hpp     # 二次识别放大裁剪矩形几何（中心扩展 / 越界裁剪）
 │   └── cli_utils.cpp/.hpp   # 共享工具函数（resolvePath / fileExists）
-├── engines/          # OCR + 翻译引擎实现
-│   ├── tiny/           # Tiny OCR（PaddleOCR 轻量模型，Python 子进程）
-│   ├── paddle/         # PaddleOCR 高精度（外部 exe）
+├── engines/          # OCR + 翻译引擎实现（注册表模式）
 │   ├── ai/             # AI 大模型（多服务商）
 │   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）
 │   │   ├── ort_engine.cpp/.hpp  # 引擎实现（ORT C API 动态加载 + det/rec 管线 + 分块检测 + 二次识别）
@@ -788,7 +778,6 @@ OCR_qf/
 │   │   ├── deps/                # ORT/OpenCV 头文件 + pyclipper 源码
 │   │   ├── runtime/             # onnxruntime.dll + opencv_world455.dll/lib
 │   │   └── README.md            # onnx 引擎说明（设计 / 管线 / 分块 / 性能 / 验证）
-│   ├── tiny_worker/    # Tiny 引擎 Python 工作进程
 │   └── translate/      # 翻译后端（MyMemory/OnlineApi/LocalHttp/LlamaCpp）
 ├── bench/            # 分段性能基准
 │   └── bench_main.cpp   # ocr_qf_bench：start/recognize/stop 三段计时
@@ -803,9 +792,7 @@ OCR_qf/
 │   ├── ocr_qf_dll.cpp   # DLL 实现
 │   └── test_dll.cpp     # 验证宿主
 ├── assets/           # 模型文件、字体
-├── runtime/          # 内置 Python 运行时
 ├── tools/
-│   ├── build_runtime.py   # 构建内置 Python 运行时
 │   └── make_lowcontrast_img.cpp  # 低对比度测试图生成（rec.enhance 端到端验证用）
 ├── docs/             # 文档
 │   ├── USAGE_GUIDE.md    # 本文：四种形态完整使用指南（主使用文档）

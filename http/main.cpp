@@ -14,7 +14,7 @@
 // 请求体（JSON）字段：
 //   image_base64   base64 编码的 PNG/BMP
 //   text           待翻译文本
-//   engine         tiny | paddle | ai（默认读 config.ini）
+//   engine         ai | onnx（默认读 config.ini）
 //   backend        mymemory | onlineapi | localhttp | llamacpp（默认读 config.ini）
 //   source_lang    源语言（默认读 config.ini）
 //   target_lang    目标语言（默认读 config.ini）
@@ -156,9 +156,9 @@ std::string doOcr(const hu::ParsedBody& body, bool withTranslate) {
 
     std::string eng = hu::jsonField(body, "engine");
     if (!eng.empty()) {
-        // 循环上界必须与 kEngineNames 的项数一致（当前 4 项：tiny/paddle/ai/onnx）。
-        // 旧实现写死 k < 3，导致 "onnx" 永远匹配不上、被误报为「未知引擎」400，
-        // 与 CLI 侧（cli/main.cpp 用 k < 4）行为不一致（2026-12-08 修复）。
+        // 循环上界由 kEngineNames 推导（当前 2 项：ai/onnx），增删引擎自适应。
+        // 历史教训：旧实现写死 k < 3，导致 "onnx" 永远匹配不上、被误报为
+        // 「未知引擎」400（2026-12-08 修复）——本处必须保持 sizeof 推导。
         bool ok = false;
         constexpr int kEngineCount = static_cast<int>(sizeof(ocr_qf::kEngineNames) / sizeof(ocr_qf::kEngineNames[0]));
         for (int k = 0; k < kEngineCount; ++k)
@@ -534,7 +534,11 @@ int main(int argc, char** argv) {
                 respBody = hu::jsonError(std::string("内部错误: ") + e.what(), 500);
                 ocr_qf::cli::print("请求处理异常: " + std::string(e.what()) + "\n");
             }
-            std::string resp = hu::httpResponse(status, respBody);
+            // 2026-12-09 修复：业务路由（doOcr/doTranslate）的错误响应体里
+            // error_code 是 400/500/502，但状态行此前恒为 "200 OK"，
+            // 按状态码判断的客户端会误判成功。统一在此把错误体映射回
+            // 对应状态行；成功体（含协议层已显式设码的响应）原样通过。
+            std::string resp = hu::httpResponse(hu::statusLineFor(status, respBody), respBody);
             const char* p = resp.data();
             int sent = 0;
             while (sent < static_cast<int>(resp.size())) {

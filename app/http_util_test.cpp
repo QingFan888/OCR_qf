@@ -343,6 +343,39 @@ void testResponse() {
           "CORS max-age (S1)");
 }
 
+// ── statusLineFor（2026-12-09：业务错误响应状态行映射）──
+// 回归背景：业务路由（/ocr、/translate）的错误体 error_code 为 400/500/502，
+// 但状态行此前恒为 "200 OK"，按状态码判断的客户端会误判成功。
+void testStatusLineFor() {
+    std::printf("[statusLineFor]\n");
+    // 错误体 → 对应状态行
+    check(hu::statusLineFor("200 OK", hu::jsonError("bad", 400)) == "400 Bad Request",
+          "400 mapped");
+    check(hu::statusLineFor("200 OK", hu::jsonError("srv", 500)) == "500 Internal Server Error",
+          "500 mapped");
+    check(hu::statusLineFor("200 OK", hu::jsonError("tr", 502)) == "502 Bad Gateway",
+          "502 mapped");
+    check(hu::statusLineFor("200 OK", hu::jsonError("auth", 401)) == "401 Unauthorized",
+          "401 mapped");
+    check(hu::statusLineFor("200 OK", hu::jsonError("nf", 404)) == "404 Not Found",
+          "404 mapped");
+    // 成功体 → 原样（不被误映射）
+    check(hu::statusLineFor("200 OK", "{\"ok\":true,\"status\":\"ok\"}") == "200 OK",
+          "success body keeps 200");
+    check(hu::statusLineFor("200 OK", "{\"ok\":true}") == "200 OK",
+          "minimal success body keeps 200");
+    // 防御：非错误形态的体不篡改
+    check(hu::statusLineFor("200 OK", "error_code:400 without json") == "200 OK",
+          "non-json-error body untouched");
+    check(hu::statusLineFor("413 Payload Too Large", hu::jsonError("x", 413)) == "413 Payload Too Large",
+          "explicit status preserved for mapped code");
+    // 非常见 4xx/5xx 码原样透出；越界码不篡改
+    check(hu::statusLineFor("200 OK", hu::jsonError("x", 418)) == "418",
+          "uncommon 4xx passthrough");
+    check(hu::statusLineFor("200 OK", hu::jsonError("x", 999)) == "200 OK",
+          "out-of-range code keeps original");
+}
+
 } // namespace
 
 int main() {
@@ -356,6 +389,7 @@ int main() {
     testTokenOk();
     testParseRequest();
     testResponse();
+    testStatusLineFor();
     std::printf("\n=== %d/%d passed, %d failed ===\n", g_total - g_fail, g_total, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

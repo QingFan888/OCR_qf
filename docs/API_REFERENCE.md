@@ -128,7 +128,7 @@ curl http://127.0.0.1:8080/health
 |---|---|---|---|
 | `image_base64` | `/ocr`、`/ocr_translate` | string | base64 编码的 PNG/BMP。**必需**，缺失或解码为空 → 400 |
 | `text` | `/translate` | string | 待翻译文本。**必需**，缺失 → 400 |
-| `engine` | `/ocr`、`/ocr_translate` | string | `tiny` \| `paddle` \| `ai` \| `onnx`。非法值 → 400 |
+| `engine` | `/ocr`、`/ocr_translate` | string | `ai` \| `onnx`。非法值 → 400 |
 | `backend` | **仅** `/translate` | string | `mymemory` \| `onlineapi` \| `localhttp` \| `llamacpp`。非法值 → 400 |
 | `source_lang` | 全部 | string | 源语言（如 `auto` / `en` / `zh-CN`）。空则用配置值 |
 | `target_lang` | 全部 | string | 目标语言。空则用配置值 |
@@ -452,7 +452,7 @@ ocr_qf_cli.exe [输入] [选项]
 
 | 参数 | 说明 |
 |---|---|
-| `--engine <tiny\|paddle\|ai\|onnx>` | OCR 引擎。默认读 `config.ini` |
+| `--engine <ai\|onnx>` | OCR 引擎。默认读 `config.ini` |
 | `--backend <mymemory\|onlineapi\|localhttp\|llamacpp>` | 翻译后端。默认读 `config.ini` |
 | `--source-lang <code>` | 源语言（`auto` / `en` / `zh-CN` …） |
 | `--target-lang <code>` | 目标语言 |
@@ -669,15 +669,15 @@ DLL 在 **初始化时**拦截：
 ### 6.1 引擎名（`core/session.hpp`）
 
 ```cpp
-inline constexpr const char* kEngineNames[] = {"tiny", "paddle", "ai", "onnx"};
+inline constexpr const char* kEngineNames[] = {"ai", "onnx"};
 ```
 
 | 索引 | 名称 | 枚举 | 说明 |
 |---|---|---|---|
-| 0 | `tiny` | `EngineType::Tiny` | 内置 Python 运行时 + PaddleOCR-json |
-| 1 | `paddle` | `EngineType::Paddle` | 独立 PaddleOCR-json 子进程 |
-| 2 | `ai` | `EngineType::AI` | 视觉大模型（OpenAI 兼容 / 豆包 / Kimi / 智谱 / Ollama） |
-| 3 | `onnx` | `EngineType::Onnx` | 原生 C++ ONNX Runtime（**推荐**，无 Python 依赖） |
+| 0 | `ai` | `EngineType::AI` | 视觉大模型（OpenAI 兼容 / 豆包 / Kimi / 智谱 / Ollama） |
+| 1 | `onnx` | `EngineType::Onnx` | 原生 C++ ONNX Runtime（**推荐**，无 Python 依赖） |
+
+> 2026-12-09：tiny / paddle 两条路线已移除；引擎创建经注册表（`registerOcrEngine`），新增引擎在枚举与名字表末尾追加即可。
 
 ### 6.2 翻译后端名（`core/session.hpp`）
 

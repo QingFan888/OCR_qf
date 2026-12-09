@@ -5,6 +5,7 @@
 #include "http_util.hpp"
 
 #include <cctype>
+#include <stdexcept>   // std::stoi（statusLineFor 解析 error_code）
 #include <string>
 
 namespace ocr_qf {
@@ -226,6 +227,33 @@ std::string jsonError(const std::string& msg, int code) {
     std::string j = "{\"ok\":false,\"error\":" + ocr_qf::cli::jsonStr(msg)
               + ",\"error_code\":" + std::to_string(code) + "}";
     return j;
+}
+
+std::string statusLineFor(const std::string& statusLine, const std::string& body) {
+    // 仅处理错误响应体（jsonError 产物：以 {"ok":false 开头、含 "error_code":）。
+    // 成功体（{"ok":true...}）不含该模式，直接沿用调用方状态行。
+    const std::string marker = "\"error_code\":";
+    const size_t pos = body.find(marker);
+    if (body.rfind("{\"ok\":false", 0) != 0 || pos == std::string::npos) return statusLine;
+    // error_code 是整数值，紧跟冒号后的数字串即状态码（400/401/404/413/500/502...）。
+    int code = 0;
+    try {
+        code = std::stoi(body.substr(pos + marker.size()));
+    } catch (const std::exception&) {
+        return statusLine;   // 解析失败不改变原状态行（防御性）
+    }
+    switch (code) {
+        case 400: return "400 Bad Request";
+        case 401: return "401 Unauthorized";
+        case 404: return "404 Not Found";
+        case 413: return "413 Payload Too Large";
+        case 500: return "500 Internal Server Error";
+        case 502: return "502 Bad Gateway";
+        case 503: return "503 Service Unavailable";
+        default:  return (code >= 400 && code < 600)
+                       ? std::to_string(code)          // 非常见码原样透出
+                       : statusLine;                  // 非法码不篡改
+    }
 }
 
 std::string httpResponse(const std::string& statusLine, const std::string& body) {

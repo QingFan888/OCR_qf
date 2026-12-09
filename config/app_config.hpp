@@ -10,12 +10,17 @@ namespace ocr_qf {
 // 发版时只改这里（并同步 CHANGELOG.md 标题）。
 inline constexpr const char* kAppVersion = "v1.0.4";
 
-enum class EngineType { Tiny, Paddle, AI, Onnx };
+// OCR 引擎枚举（2026-12-09：tiny/paddle 两条路线移除）。
+// 新增引擎：在末尾追加枚举值（保持与 kEngineNames 名字表顺序一致，
+// session_json_test 用例 6 会校验「名字表项数 == 枚举项数」），
+// 并在 config/app_config.cpp 的 strToEngine/engineToStr 补映射、
+// core/ocr_engine.cpp 的 registerBuiltinEngines 登记工厂。
+enum class EngineType { AI, Onnx };
 enum class AiProvider { OpenAiCompatible, Doubao, Kimi, Zhipu, Ollama };
 enum class TranslateBackend { MyMemory, OnlineApi, LocalHttp, LlamaCpp };
 
 struct AppConfig {
-    EngineType engine = EngineType::Tiny;
+    EngineType engine = EngineType::Onnx;
     AiProvider ai_provider = AiProvider::Ollama;
     TranslateBackend translate_backend = TranslateBackend::MyMemory;
     // 是否执行翻译；关闭后只出识别结果，跳过翻译步骤
@@ -48,12 +53,11 @@ struct AppConfig {
     // 关闭时最小化到系统托盘（而非退出）。开启后点窗口「X」缩进托盘，
     // 仅托盘右键「退出」才真正退出；关闭则点「X」直接退出。默认开启。
     bool tray_on_close = true;
-    // Python 解释器路径（tiny 引擎专用）。空值时 loadRuntimeConfig/loadConfig
-    // 会回退到出厂相对路径 runtime/python/Scripts/python.exe（内置轻量运行时，
-    // 由 tools/build_runtime.py 生成）；内置运行时不存在时使用本字段值
-    //（相对路径按 exe 目录解析）。2026-12-08 起不再硬编码机器专属绝对路径回退。
-    std::string venv_python, tiny_worker, tiny_model_dir;
-    std::string paddle_exe, paddle_model_dir;
+    // 引擎专属路径字段：各引擎实现自行声明所需字段（如 onnx 的模型目录/运行时）。
+    // 2026-12-09：tiny/paddle 路线移除，其 venv_python / tiny_worker /
+    // tiny_model_dir / paddle_exe / paddle_model_dir 字段一并下线；
+    // 旧 config.ini 里的 paths.venv_python / paths.tiny_* / paths.paddle_* 键
+    // 在 loadConfig 中被静默忽略（不再写回 saveConfig），不影响启动。
     // OnnxEngine（原生 C++ ORT）：模型目录与 onnxruntime.dll 路径
     std::string onnx_model_dir;   // 默认 assets/models/PP-OCRv6_tiny（含 det/det.onnx, rec/rec.onnx）
     std::string onnx_runtime;     // onnxruntime.dll 路径（空则按 runtime/onnxruntime.dll 探测）

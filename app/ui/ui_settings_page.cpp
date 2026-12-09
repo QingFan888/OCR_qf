@@ -243,28 +243,12 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
     });
 
     // 引擎路径卡：只列出「已安装引擎」的路径项。
-    // 主 zip 仅自带 onnx → 只剩 2 个输入框（onnx 模型目录 + onnxruntime.dll），
-    // 未下载的 tiny/paddle 路径不再显示。
+    // 2026-12-09：tiny/paddle 路线移除，其路径输入框（venv/worker/model/exe）
+    // 一并下线；新增引擎时在此按 engineAvailable 分支补输入框。
     // 用局部计数判断是否至少有一个引擎可用，避免空卡片。
-    const bool anyEngine = engineAvailable(rs.cfg, ocr_qf::EngineType::Tiny)
-                        || engineAvailable(rs.cfg, ocr_qf::EngineType::Paddle)
-                        || engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx);
+    const bool anyEngine = engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx);
     if (anyEngine) {
         widgets::addCard(ui, "card_paths", "引擎路径", style, inW, [&]() {
-            if (engineAvailable(rs.cfg, ocr_qf::EngineType::Tiny)) {
-                widgets::addInput(ui, "set_venv", "Python 解释器 / 轻量运行时", live.cfg.venv_python,
-                                  style, inW, ctx);
-                widgets::addInput(ui, "set_tiny_worker", "tiny worker 脚本", live.cfg.tiny_worker,
-                                  style, inW, ctx);
-                widgets::addInput(ui, "set_tiny_model", "tiny 模型目录", live.cfg.tiny_model_dir,
-                                  style, inW, ctx);
-            }
-            if (engineAvailable(rs.cfg, ocr_qf::EngineType::Paddle)) {
-                widgets::addInput(ui, "set_paddle_exe", "PaddleOCR-json.exe", live.cfg.paddle_exe,
-                                  style, inW, ctx);
-                widgets::addInput(ui, "set_paddle_model", "PaddleOCR 模型目录", live.cfg.paddle_model_dir,
-                                  style, inW, ctx);
-            }
             if (engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx)) {
                 widgets::addInput(ui, "set_onnx_model", "onnx 模型目录（det/rec）", live.cfg.onnx_model_dir,
                                   style, inW, ctx);

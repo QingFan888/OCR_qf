@@ -78,16 +78,13 @@ OCR_qf-vX.Y.Z-win64/
 正确做法：
 
 1. 从仓库的 `config.example.ini` 复制（该文件已确认无盘符路径）。
-2. **手工改 `engine=Onnx`**。
-   - `config.example.ini` 第 5 行是 `engine=Tiny`，但 **Tiny 引擎依赖 `runtime/python/`（773MB，不入库）**。
-   - 不改的话用户双击 exe 会走到 tiny 引擎 → 找不到解释器 → 启动失败。
-   - v1.0.2 包能用恰恰是因为有人手工改过这一步，**不能靠记性，必须写进清单**。
-   - **[踩坑 2026-12-08]** 该文件写法是 `engine=Tiny`（**等号两边无空格**）。
-     若照搬 `sed 's/engine = Paddle/engine = Onnx/'` 这种带空格的模板，**匹配不上、静默不生效**，
-     包里就留着 `engine=Tiny`。正确写法：`sed -i 's/^engine=.*/engine=Onnx/' config.ini`，
-     改完必须 `grep -n "^engine" config.ini` 回读确认。
-3. `paths.venv_python` 留空（onnx 引擎不需要 Python）。
-4. 其余键保持 example 默认值。
+2. **确认 `engine=Onnx`**（2026-12-09 起 example 默认已是 Onnx，通常无需手改）。
+   - 历史背景：tiny / paddle 两条路线已于 2026-12-09 从代码中移除，
+     `config.example.ini` 默认 `engine=Onnx`，不再存在「example 默认 Tiny 需手改」的问题。
+   - 旧 config.ini 里残留的 `engine=Tiny` / `engine=Paddle` 会被加载逻辑静默回落为 Onnx，
+     不会导致启动失败；但打包前仍建议回读确认。
+3. 其余键保持 example 默认值（`paths.tiny_*` / `paths.paddle_*` / `paths.venv_python`
+   键已随路线移除，example 中不再存在）。
 
 校验：`grep -E "E:/|C:/|D:/" config.ini` 应**零命中**，且 `grep -n "^engine"` 显示 `engine=Onnx`。
 
@@ -104,9 +101,9 @@ OCR_qf-vX.Y.Z-win64/
 | `*_diagnose.log` / `*.log.1` | 运行时诊断日志，v1.0.2 包里误带了一个 7.6KB 的。程序运行时会在 exe 同目录生成，打包前必须删。 |
 | `JingNanJunJunTi-*.ttf`、`YouSheBiaoTiHei-*.ttf` | 已弃用的艺术字体（`app/main.cpp:211` 注释明确「观感突兀，弃用」），现用微软雅黑。v1.0.2 包带了 3.4MB 无用字体。 |
 | `assets/music/`、`assets/shaders/` | SDK 示例资源（mp3 + shadertoy），应用代码零引用（已 grep 确认）。v1.0.2 没带，保持一致。 |
-| `assets/models/**/inference.*` | `inference.json` / `inference.pdiparams` / `inference.yml` 是 **PaddlePaddle 框架专属**文件。onnx 引擎只读 `det.onnx` / `rec.onnx`（`ort_engine.cpp:276-277`）。paddle 引擎不随包发，这些文件是死重量（约 8MB）。 |
-| `engines/` 整个目录 | 按既定规则：发布包只含 onnx 引擎。paddle（308MB）/ tiny 需从源码构建。 |
-| `runtime/` | 773MB 内置 Python 运行时，不入库也不随包发。 |
+| `assets/models/**/inference.*` | `inference.json` / `inference.pdiparams` / `inference.yml` 是 **PaddlePaddle 框架专属**文件。onnx 引擎只读 `det.onnx` / `rec.onnx`。这些文件是死重量，已于 2026-12-09 从仓库删除（模型目录现仅保留 `det.onnx` / `rec.onnx`）。 |
+| `engines/` 整个目录 | 按既定规则：发布包只含 onnx 引擎（2026-12-09 起 tiny / paddle 路线已从代码移除，仓库内 `engines/` 只剩 onnx / ai / translate）。 |
+| `runtime/` | 773MB 内置 Python 运行时，不入库也不随包发（2026-12-09 起 tiny 路线移除，`runtime/python` 已从仓库删除）。 |
 | `*_test.exe` | 测试可执行文件，不属于发布产物。 |
 
 ---

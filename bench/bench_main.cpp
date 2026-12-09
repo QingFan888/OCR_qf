@@ -22,7 +22,9 @@
 
 using ocr_qf::EngineType;
 
-static const char* kNames[] = { "tiny", "paddle", "ai", "onnx" };
+// 与 core/session.hpp 的 kEngineNames 保持一致（2026-12-09：tiny/paddle 移除）。
+// 新增引擎时同步追加，循环上界由名字表推导。
+static const char* kNames[] = { "ai", "onnx" };
 
 namespace {
 
@@ -93,7 +95,8 @@ int main(int argc, char** argv) {
     ocr_qf::cli::print("=== OCR 引擎分段性能基准 ===\n");
     ocr_qf::cli::print("image=" + image + "  runs=" + std::to_string(runs) + "\n\n");
 
-    const int nEngines = 4;
+    // 循环上界由名字表推导（增删引擎自适应，避免硬编码失配）
+    constexpr int nEngines = static_cast<int>(sizeof(kNames) / sizeof(kNames[0]));
     for (int e = 0; e < nEngines; ++e) {
         cfg.engine = static_cast<EngineType>(e);
         auto engine = ocr_qf::createOcrEngine(cfg);

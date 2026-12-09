@@ -2,6 +2,42 @@
 
 本项目遵循 [语义化版本](https://semver.org/)：`MAJOR.MINOR.PATCH`。
 
+## [未发布] - 2026-12-09
+
+### 修复
+
+- **CI 红叉：`enhance_crop` / `session_json` 测试 0xc0000135（DLL 缺失）**（`CMakeLists.txt`）：这两个测试静态链接 `opencv_world455.lib`，进程启动即需 `opencv_world455.dll`；但该 dll 被 `.gitignore` 忽略不入库，GitHub runner 上 ctest 直接「找不到 opencv_world455.dll」弹窗退出（本地因 build/ 目录里有手动拷入的 dll 而一直通过，掩盖了问题）。修复分两层：① configure 阶段探测 `engines/onnx/runtime/` 下的运行时 dll（opencv_world455 / onnxruntime / providers_shared），存在则注册各目标（GUI/CLI/HTTP/DLL/bench/dll_test/两个 OpenCV 测试/两个造图工具）POST_BUILD `copy_if_different` 自动部署到产物目录，本地不再需要手动拷 dll；② dll 不存在的环境（CI）下，`session_json` / `enhance_crop` 两个测试不再注册进 ctest（其余 15 个纯逻辑测试照常跑），避免无条件注册导致的必然失败。验证：带 dll 环境 configure → POST_BUILD 自动部署 3 个 dll → ctest 17/17；模拟 CI（dll 缺失）→ 部署跳过、15 测试注册、ctest 全过。
+
+### 清理（2026-12-09 仓库瘦身，累计约 1.3GB）
+
+- **删除已下线路线的物理残留**：`engines/paddle/`（304MB，Paddle 推理运行时 + 多语言模型权重）、`runtime/`（773MB，tiny 路线的内置 Python 运行时，2026-12-09 起不再被任何代码引用）、`engines/onnx/runtime/opencv_world4100.dll`（62MB，paddle 路线旧版 OpenCV；onnx 引擎实际链接的是 455）。
+- **删除模型目录中的 Paddle 死重量**：`assets/models/PP-OCRv6_tiny/{det,rec}/inference.{json,pdiparams,yml}` 共 6 个文件（约 6.4MB）。onnx 引擎只读 `det.onnx` / `rec.onnx`，这些 PaddlePaddle 框架专属文件自始就是死重量（见 `PACKAGING.md` §3）。
+- **删除空的 `assets/icons_tmp/`** 临时目录（无任何引用）。
+- **删除 `build/` 目录**（200MB）：内含约 20 个调试期遗留的 `.bat` 脚本（`run_tiny_*.bat` 等）与约 80 个调试输出/日志（`dbg_*.log`、`ti*.txt` 等），随目录一并清理；下次构建重新 configure 即可。
+- 以上被删项均已移入 `.recycle_bin/`（gitignore，不入库），确认无误后可整体清空；`release/`、`.vs/`、`docs/`、`config.ini`、`.workbuddy/` 保留。
+- 文档同步：`.gitignore` 删除 `/runtime/` 与 `engines/paddle/*` 忽略段、新增 `.recycle_bin/`；`docs/USAGE_GUIDE.md` 目录树去掉 `runtime/` 与 `build_runtime.py`；`dll/ocr_qf_dll.cpp` 路径约定注释去掉 `runtime/python`；`PACKAGING.md` §3 的 `inference.*` 条目改为「已删除」表述。
+
+### 移除
+
+- **tiny / paddle 两条 OCR 引擎路线整体移除，引擎架构改为注册表模式**：
+  - **删除**：`engines/tiny/`（C++ 子进程引擎）、`engines/tiny_worker/`（Python worker）、`engines/paddle/`（外部 exe 引擎 + 308MB 运行时资产）、`core/pipe_reader.{hpp,cpp}`（子进程管道读取，仅这两条路线使用）、`tools/build_runtime.py`（内置 Python 运行时构建脚本）。`runtime/python/`（773MB，gitignore 不入库）不再被任何代码引用，可手动删除。
+  - **配置字段下线**：`AppConfig` 的 `venv_python` / `tiny_worker` / `tiny_model_dir` / `paddle_exe` / `paddle_model_dir` 五个字段与 `cli::resolveVenvPython()` 移除；`EngineType` 枚举收敛为 `{AI, Onnx}`，默认引擎由 Tiny 改为 Onnx。
+  - **向后兼容**：旧 `config.ini` 里的 `engine=Tiny` / `engine=Paddle` 与 `paths.tiny_*` / `paths.paddle_*` / `paths.venv_python` 键在 `loadConfig` 中静默忽略/回落 Onnx，不再导致整份配置加载失败；`saveConfig` 不再写回这些键。
+  - **UI**：识别页引擎分段与设置页「引擎路径」卡只保留现存引擎；`g_enginePython` 常驻引擎缓存字段移除。
+
+### 新增
+
+- **引擎注册表架构（`core/ocr_engine.{hpp,cpp}`）**：`createOcrEngine` 由硬编码 `switch` 改为「名字 → 工厂」注册表（`registerOcrEngine` / `registeredOcrEngines`），core 层不再 include 具体引擎头。接入新引擎只需：实现 `IOcrEngine` → 加 `EngineType` 枚举与名字映射 → 注册工厂 → 加入 `CMakeLists.txt` 的 `OCRQF_ENGINE_SOURCES`（新增的统一引擎源列表，GUI/CLI/HTTP/DLL/bench/测试六个目标共用）。
+- **注册表契约测试（`app/session_json_test.cpp` 用例 7）**：钉住「`kEngineNames` 每个名字都已注册工厂、注册表项数与名字表一致」，增删引擎漏注册时 ctest 立刻失败。
+
+### 变更
+
+- `session_json_test` 用例 6 的引擎名断言同步收敛为 `{ai, onnx}`；CLI `--engine` 帮助、HTTP 请求体注释、bench 名字表同步更新，循环上界全部由 `sizeof` 推导。
+
+### 修复
+
+- **HTTP 业务错误响应状态码恒为 200（四接口测试发现）**（`http/http_util.{hpp,cpp}`、`http/main.cpp`）：业务路由（`/ocr`、`/ocr_translate`、`/translate`）的错误响应体里 `error_code` 为 400/500/502，但 HTTP 状态行恒为 `200 OK`——只有协议层错误（非法 JSON、未知路由、令牌）才返回真实状态码，与 [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) §1.8 声明的契约不符，按状态码判断的客户端会把「缺字段 / 引擎失败 / 翻译失败」误判为成功。新增 `hu::statusLineFor()`：从错误体提取 `error_code` 映射为对应状态行（400/401/404/413/500/502/503，非常见 4xx/5xx 码原样透出，越界码不篡改），在响应发送处统一套用；成功体与协议层已显式设码的响应原样通过。`http_util_test` 新增 10 条 `statusLineFor` 断言（126/126），端到端复测：缺字段/非法引擎/缺 text → 400，llamacpp 翻译失败 → 502，正常识别/翻译/health → 200。
+
 ## [v1.0.4] - 2026-12-08
 
 ### 新增

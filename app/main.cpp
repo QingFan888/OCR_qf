@@ -23,6 +23,7 @@
 #include "app/ui/ui_recognize_page.hpp"
 #include "app/ui/ui_settings_page.hpp"
 #include "app/ui/ui_external_page.hpp"
+#include "app/ui/status_layout.hpp"   // 状态行字号钳制 + 按宽截断（2026-12-09）
 #include "config/app_config.hpp"
 #include "app/screen_capture.hpp"
 #include "app/diag_log.hpp"
@@ -240,7 +241,17 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
     // 相比旧值（SB_W=188/MAIN_PAD=18/限宽 760）横向多出约 80px 呼吸空间。
     const float contentMaxW = 820.0f;
     const float scrollW = std::min(mainW - 2.0f * MAIN_PAD, contentMaxW);
-    const float scrollH = std::max(240.0f, screen.height - 2.0f * MAIN_PAD - 58.0f);
+    // ── 滚动区高度：按状态行实际高度反推，不再用硬编码 58 ──
+    // 旧实现 `screen.height - 2*MAIN_PAD - 58` 的 58 是按默认字号 13 的状态行
+    // 估的常量。状态行在 column 里按内容测量，字号 40 时实测高度约 48px，
+    // 子项总高超出可用高度后 measureColumnContent 走 overflow 分支，把状态行
+    // 排到滚动区之下 → 被挤出窗口底部、只剩半截（2026-12-09 用户报告的根因）。
+    // 改为按标题/状态行的真实字号算高度，字号变大时滚动区自动收窄，
+    // 状态行始终贴底完整显示（见 app/ui/status_layout.hpp 文件头说明）。
+    const float titleFont = widgets::scaledFont(fs, 18.0f);
+    const float statusFont = app::status_layout::statusFontSize(fs);
+    const float scrollH = app::status_layout::scrollHeightFor(
+        screen.height, MAIN_PAD, titleFont, statusFont, 10.0f);
 
     auto root = ui.stack("root")
                   .size(screen.width, screen.height)
@@ -351,7 +362,7 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 // 主标题降调（18px/600）：原 20px/700 加粗配合艺术字体观感过重，
                 // 收敛后与卡片标题形成一致的层级节奏。
                 ui.text("main.title")
-                   .text(pageTitle).fontSize(widgets::scaledFont(fs, 18.0f)).fontWeight(600)
+                   .text(pageTitle).fontSize(titleFont).fontWeight(600)
                    .color(th.text).build();
 
                 auto scroll = components::scrollView(ui, "main_scroll");
@@ -373,28 +384,60 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                 });
                 scroll.build();
 
-                // ── 状态行（忙碌反馈，2026-12-08）──
+                // ── 状态行（忙碌反馈，2026-12-08；布局预算修正，2026-12-09）──
                 // 忙碌时：前置 FA spinner 图标（0xF110）+ 强调色，配合 doWork 的
                 // "处理中..." 文案给出明确进度提示；空闲时恢复中性灰纯文本。
                 // 注意：SDK TextBuilder 的 icon(codepoint) 会整体替换 text 且
                 // 切换字体为 "Icon"，icon(0) 不是安全空值——故忙/闲分开构建，
                 // 两种形态共用同一元素 ID "status_line"（retained-mode 按 ID 识别）。
+                //
+                // ── 状态行显示 bug 的正确修法（2026-12-09，用户报告）──
+                // 症状：字号调大后状态栏文字显示不全、模糊。
+                // 根因：滚动区高度用硬编码 `- 58` 扣状态栏空间，而状态行在 column
+                //   里按内容测量，字号 40 时行高约 48px 远超预算 → 子项总高溢出，
+                //   measureColumnContent 把状态行排到滚动区之下、挤出窗口底部。
+                // 修法（字体跟着变化 + 变大的时候往上移）：
+                //   1. 字号跟随全局 ui.font_size（statusFontSize 只做下限保护），
+                //      不再钳死在 16px——状态行本就该跟着一起变大；
+                //   2. 滚动区高度按状态行实际高度反推（scrollHeightFor，见上方
+                //      scrollH 计算处），字号变大时滚动区收窄，状态行贴底不被挤；
+                //   3. 状态行给固定高度 statusBoxHeight + 显式 lineHeight + 垂直
+                //      居中：字号 40 时文本宽约 1600px 远超窗口，SDK 的行数裁剪
+                //      （runtime_render.h:1043 floor(frame.height / 行高)）会算出
+                //      0 行导致整段不画；固定高度使行数恒为 1，配合按宽截断保证
+                //      单行完整呈现。
+                // 可用宽度 = 主区内容宽（scrollW 同口径）- 少量内边距；忙碌形态
+                // 前置 spinner 图标占约 1.2 倍字号宽，截断预算相应扣除。
+                const float statusAvailW = std::max(120.0f, scrollW - 24.0f);
+                const float statusBoxH = app::status_layout::statusBoxHeight(statusFont);
                 if (rs.busy) {
+                    // spinner 图标（Icon 字体）按 1.2 * 字号宽估算，从文本预算扣除。
+                    const float iconW = 1.2f * statusFont + 6.0f;
+                    const std::string shown = app::status_layout::truncateToWidth(
+                        rs.status, statusAvailW - iconW, statusFont);
                     ui.text("status_line")
-                       .text(rs.status)
+                       .text(shown)
                        .icon(0xF110)
-                       .fontSize(widgets::scaledFont(fs, 13.0f))
+                       .fontSize(statusFont)
+                       .lineHeight(app::status_layout::statusLineHeight(statusFont))
+                       .width(statusAvailW)
+                       .height(statusBoxH)
                        .color(thAccent)
                        .overflow(core::overflow::Ellipsis)
-                       .align(core::Align::CENTER, core::Align::CENTER)
+                       .verticalAlign(core::VerticalAlign::Center)
                        .build();
                 } else {
+                    const std::string shown = app::status_layout::truncateToWidth(
+                        rs.status, statusAvailW, statusFont);
                     ui.text("status_line")
-                       .text(rs.status)
-                       .fontSize(widgets::scaledFont(fs, 13.0f))
+                       .text(shown)
+                       .fontSize(statusFont)
+                       .lineHeight(app::status_layout::statusLineHeight(statusFont))
+                       .width(statusAvailW)
+                       .height(statusBoxH)
                        .color(components::theme::withOpacity(th.text, 0.85f))
                        .overflow(core::overflow::Ellipsis)
-                       .align(core::Align::CENTER, core::Align::CENTER)
+                       .verticalAlign(core::VerticalAlign::Center)
                        .build();
                 }
             });

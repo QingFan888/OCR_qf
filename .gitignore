@@ -1,7 +1,7 @@
 # Visual Studio 工作区缓存（含被独占锁定的 .vsidx 文件）
 .vs/
 
-# 构建产物（含部署到 exe 旁的 308MB 内置资源副本，不入库）
+# 构建产物（含部署到 exe 旁的内置资源副本，不入库）
 build/
 out/
 
@@ -18,22 +18,12 @@ __pycache__/
 # 本地临时备份（功能回退/实验前的文件快照，不入库）
 .wb_backup/
 
-# 内置轻量运行时（由 tools/build_runtime.py 生成，体积较大，不入库；仅指仓库根目录的 runtime/）
-/runtime/
+# 回收暂存区（待删除文件的移动目标，清空前不入库）
+.recycle_bin/
 
 # onnx 引擎运行时 dll（终端用户运行时依赖，走下载脚本，不入库；
 # 但 opencv_world455.lib 是构建链接必需，需入库，故仅忽略 *.dll）
 engines/onnx/runtime/*.dll
-
-# paddle 引擎运行时 dll 与模型权重（历史包袱，体积大，走下载脚本，不入库）
-engines/paddle/mklml.dll
-engines/paddle/opencv_world4100.dll
-engines/paddle/paddle_inference.dll
-engines/paddle/mkldnn.dll
-engines/paddle/onnxruntime.dll
-engines/paddle/paddle2onnx.dll
-engines/paddle/models/*/*.pdiparams
-engines/paddle/models/*/*.pdmodel
 
 # 用户运行时配置（2026-12-08，P2-SEC3）：含 translate.online_api_key /
 # ai.api_key 等敏感字段，绝不入库；首次运行由程序从 config.example.ini

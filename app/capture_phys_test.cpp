@@ -39,8 +39,12 @@ int main() {
         auto shot = ocr_qf::captureScreenRegion();
         printf("[capture-thread] captureScreenRegion returned, size=%zu\n", shot.size());
         if (!shot.empty()) {
-            FILE* f = fopen("capture_phys_out.bmp", "wb");
-            if (f) { fwrite(shot.data(), 1, shot.size(), f); fclose(f); }
+            // 与 ort_engine.cpp / diag_log.hpp 一致：用 fopen_s 规避 MSVC C4996 弃用警告
+            FILE* f = nullptr;
+            if (fopen_s(&f, "capture_phys_out.bmp", "wb") == 0 && f) {
+                fwrite(shot.data(), 1, shot.size(), f);
+                fclose(f);
+            }
             printf("[capture-thread] wrote capture_phys_out.bmp (%zu bytes)\n", shot.size());
         } else {
             printf("[capture-thread] EMPTY -> 物理点击未完成选择\n");

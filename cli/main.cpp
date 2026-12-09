@@ -22,7 +22,7 @@
 //   7  输入读取失败（文件不存在 / 剪贴板为空）
 //
 // 用法示例：
-//   ocr_qf_cli.exe --image shot.png --engine tiny
+//   ocr_qf_cli.exe --image shot.png --engine onnx
 //   ocr_qf_cli.exe --clipboard-image --translate --target-lang en
 //   ocr_qf_cli.exe --text "hello world" --backend mymemory --target-lang zh-CN
 //   ocr_qf_cli.exe --image shot.png --no-translate
@@ -64,7 +64,7 @@ void printHelp() {
         "  --clipboard-text      剪贴板中的文字（跳过 OCR）\n"
         "\n"
         "选项:\n"
-        "  --engine <tiny|paddle|ai|onnx>   OCR 引擎（默认读 config.ini）\n"
+        "  --engine <ai|onnx>   OCR 引擎（默认读 config.ini）\n"
         "  --backend <mymemory|onlineapi|localhttp|llamacpp>  翻译后端\n"
         "  --source-lang <code>        源语言（如 auto / en / zh-CN）\n"
         "  --target-lang <code>        目标语言（如 zh-CN / en）\n"

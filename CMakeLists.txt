@@ -26,6 +26,17 @@ endif()
 # 注：CMake 4.4 Ninja 生成器未将 CMAKE_MSVC_RUNTIME_LIBRARY 注入 MSVC 编译标志，
 # 故改为对 GUI 目标显式加 /MD（仅链接 EUI-NEO 的目标需要，非 GUI 目标保持默认）。
 
+# ── 引擎注册表说明（2026-12-09 架构重构）──
+# 所有 OCR 引擎实现集中登记于 OCRQF_ENGINE_SOURCES（定义在 OCRQF_ONNX_SOURCES
+# 之后），各可执行目标（GUI/CLI/HTTP/DLL/bench/测试）统一引用，不再各自罗列。
+# 接入新引擎只需两步：
+#   1. 在 engines/<name>/ 实现 IOcrEngine（见 core/ocr_engine.hpp 的注册说明）；
+#   2. 把源文件加进 OCRQF_ENGINE_SOURCES，并在 config/app_config.{hpp,cpp}
+#      增加 EngineType 枚举值与名字映射、在 core/ocr_engine.cpp 注册表加一行工厂。
+# 历史：tiny（Python 子进程）/ paddle（外部 exe）两条路线已于 2026-12-09 移除，
+# 其子进程管道基础设施（core/pipe_reader）一并下线；pipe_utils 仍被 ai/翻译引擎
+# 使用（base64/宽字符转换），保留。
+
 # ── 是否构建 GUI 目标（2026-12-08）──
 # GUI 目标 OCR_qf 是全项目唯一依赖 EUI-NEO 的目标（eui_neo_configure_app）；
 # 其余目标（cli / http / dll / bench / 13 个测试）均不链接 EUI-NEO。
@@ -66,6 +77,34 @@ if(MSVC)
         PROPERTIES COMPILE_OPTIONS "/wd4828;/wd4456")
 endif()
 
+# ── 引擎注册表（必须在 OCRQF_ONNX_SOURCES 之后定义）──
+set(OCRQF_ENGINE_SOURCES
+    engines/ai/ai_engine.cpp
+    ${OCRQF_ONNX_SOURCES}
+)
+
+# ── 运行时 DLL 自动部署（2026-12-09，修 CI 红叉）──
+# enhance_crop_test / session_json_test 静态链接 opencv_world455.lib，进程启动
+# 时即需 opencv_world455.dll；CI（GitHub runner）上该 dll 不入库（.gitignore
+# 忽略 engines/onnx/runtime/*.dll），ctest 一跑就 0xc0000135（DLL 缺失）。
+# 修复：configure 阶段探测 engines/onnx/runtime/ 下的运行时 dll，存在则记录
+# 到 OCRQF_RUNTIME_DLLS，由各目标 POST_BUILD 拷到产物目录（见文件后部
+# 「运行时 DLL 部署」段）；不存在（如 CI）则为空，同时这两个测试不注册进
+# ctest（见「依赖 OpenCV 运行库的测试」段），本地/CI 行为一致，零破坏。
+set(OCRQF_RUNTIME_DLL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/runtime")
+set(OCRQF_RUNTIME_DLLS "")
+foreach(_dll opencv_world455.dll onnxruntime.dll onnxruntime_providers_shared.dll)
+    if(EXISTS "${OCRQF_RUNTIME_DLL_DIR}/${_dll}")
+        list(APPEND OCRQF_RUNTIME_DLLS "${OCRQF_RUNTIME_DLL_DIR}/${_dll}")
+    endif()
+endforeach()
+if(OCRQF_RUNTIME_DLLS)
+    message(STATUS "OCR_qf: 检测到运行时 dll，将自动部署到产物目录")
+else()
+    message(STATUS "OCR_qf: 未检测到运行时 dll（engines/onnx/runtime/），跳过部署；"
+                   "依赖 OpenCV 的测试（session_json / enhance_crop）不注册进 ctest")
+endif()
+
 if(OCRQF_GUI_ENABLED)
 
 add_executable(OCR_qf
@@ -86,14 +125,10 @@ add_executable(OCR_qf
     core/ocr_engine.cpp
     core/translator.cpp
     core/text_fix.cpp
-    core/cli_utils.cpp     # resolveVenvPython（GUI 与 CLI/DLL 共用 Python 解释器解析）
-    core/pipe_reader.cpp   # 带超时的子进程管道读取（paddle/tiny 防卡死，P0-REL1/REL2）
+    core/cli_utils.cpp     # JSON 转义/路径解析/剪贴板（GUI 与 CLI/DLL 共用）
     core/pipe_utils.cpp    # base64/utf8ToWide/appendUtf8 共享实现（P2-MAINT1）
     core/json_extract.cpp  # 引擎 JSON 字段提取收敛（M1）
-    engines/tiny/tiny_engine.cpp
-    engines/paddle/paddle_engine.cpp
-    engines/ai/ai_engine.cpp
-    ${OCRQF_ONNX_SOURCES}
+    ${OCRQF_ENGINE_SOURCES}
     engines/translate/translators.cpp
 )
 
@@ -163,14 +198,10 @@ add_executable(ocr_qf_cli
     core/translator.cpp
     core/cli_utils.cpp
     core/text_fix.cpp
-    core/pipe_reader.cpp
     core/pipe_utils.cpp
     core/json_extract.cpp
     config/app_config.cpp
-    engines/tiny/tiny_engine.cpp
-    engines/paddle/paddle_engine.cpp
-    engines/ai/ai_engine.cpp
-    ${OCRQF_ONNX_SOURCES}
+    ${OCRQF_ENGINE_SOURCES}
     engines/translate/translators.cpp
 )
 target_include_directories(ocr_qf_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
@@ -190,14 +221,10 @@ add_executable(ocr_qf_http
     core/cli_utils.cpp
     core/json_parse.cpp    # 递归下降 JSON 解析（HTTP 请求体，P0-3）
     core/text_fix.cpp
-    core/pipe_reader.cpp
     core/pipe_utils.cpp
     core/json_extract.cpp
     config/app_config.cpp
-    engines/tiny/tiny_engine.cpp
-    engines/paddle/paddle_engine.cpp
-    engines/ai/ai_engine.cpp
-    ${OCRQF_ONNX_SOURCES}
+    ${OCRQF_ENGINE_SOURCES}
     engines/translate/translators.cpp
 )
 target_include_directories(ocr_qf_http PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
@@ -207,7 +234,7 @@ target_link_libraries(ocr_qf_http PRIVATE winhttp ws2_32 ${OCRQF_OPENCV_LIB})
 
 # ── DLL 动态链接库（ocr_qf_api.dll）──
 # 独立于 GUI：复用 core / engines（OCR + 翻译），导出纯 C ABI（ocr_qf_api.hpp），
-# 引擎常驻 + 互斥保护 + 线程安全。相对路径按 DLL 目录解析，需与 runtime/engines/assets 同目录。
+# 引擎常驻 + 互斥保护 + 线程安全。相对路径按 DLL 目录解析，需与 engines/assets 同目录。
 add_library(ocr_qf_api SHARED
     dll/ocr_qf_dll.cpp
     core/session.cpp
@@ -215,14 +242,10 @@ add_library(ocr_qf_api SHARED
     core/translator.cpp
     core/cli_utils.cpp
     core/text_fix.cpp
-    core/pipe_reader.cpp
     core/pipe_utils.cpp
     core/json_extract.cpp
     config/app_config.cpp
-    engines/tiny/tiny_engine.cpp
-    engines/paddle/paddle_engine.cpp
-    engines/ai/ai_engine.cpp
-    ${OCRQF_ONNX_SOURCES}
+    ${OCRQF_ENGINE_SOURCES}
     engines/translate/translators.cpp
 )
 target_include_directories(ocr_qf_api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
@@ -266,14 +289,10 @@ add_executable(ocr_qf_bench
     core/translator.cpp
     core/cli_utils.cpp
     core/text_fix.cpp
-    core/pipe_reader.cpp
     core/pipe_utils.cpp
     core/json_extract.cpp
     config/app_config.cpp
-    engines/tiny/tiny_engine.cpp
-    engines/paddle/paddle_engine.cpp
-    engines/ai/ai_engine.cpp
-    ${OCRQF_ONNX_SOURCES}
+    ${OCRQF_ENGINE_SOURCES}
     engines/translate/translators.cpp
 )
 target_include_directories(ocr_qf_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
@@ -318,14 +337,10 @@ add_executable(session_json_test
     core/translator.cpp
     core/cli_utils.cpp
     core/text_fix.cpp
-    core/pipe_reader.cpp
     core/pipe_utils.cpp
     core/json_extract.cpp
     config/app_config.cpp
-    engines/tiny/tiny_engine.cpp
-    engines/paddle/paddle_engine.cpp
-    engines/ai/ai_engine.cpp
-    ${OCRQF_ONNX_SOURCES}
+    ${OCRQF_ENGINE_SOURCES}
     engines/translate/translators.cpp
 )
 target_include_directories(session_json_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
@@ -453,6 +468,16 @@ target_compile_definitions(instance_control_test PRIVATE NOMINMAX)
 target_link_libraries(instance_control_test PRIVATE user32)
 add_test(NAME instance_control_test COMMAND instance_control_test)
 
+# 状态行布局纯逻辑测试（2026-12-09 状态栏文字显示 bug 修复）：验证字号钳制
+# 与按宽截断。逻辑在 app/ui/status_layout.hpp（纯函数、零 EUI-NEO 依赖）。
+add_executable(status_layout_test
+    app/status_layout_test.cpp
+)
+target_include_directories(status_layout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(status_layout_test PRIVATE /utf-8)
+target_compile_definitions(status_layout_test PRIVATE NOMINMAX)
+add_test(NAME status_layout_test COMMAND status_layout_test)
+
 # 低对比度测试图生成（步骤 F 验证辅助）：生成灰字浅底 + 噪声的低对比度文字图，
 # 用于对比 rec.enhance（灰度化 + CLAHE）开/关时低置信块二次识别的收益。
 # 依赖 OpenCV（与 onnx 引擎同一 opencv_world455）。
@@ -494,8 +519,9 @@ target_link_libraries(capture_phys_test PRIVATE user32 gdi32)
 #     依赖覆盖窗与真实鼠标输入，无法无人值守运行，不注册；
 #     如需运行，手动执行对应 exe（见 docs/DEVELOPMENT.md 的测试说明）。
 #   · 依赖 OpenCV 运行库的测试（enhance_crop_test / session_json_test）
-#     注册但打 OPENMP 标签之外的常规标签，运行前需保证 opencv_world455.dll
-#     在 PATH 或 exe 旁（CMake 构建目录默认满足）。
+#     仅在 configure 阶段检测到 engines/onnx/runtime/ 下有运行时 dll 时才注册
+#     （2026-12-09：CI runner 上 dll 不入库，无条件注册会让 ctest 直接
+#     0xc0000135 红叉；本地有 dll 时行为不变，仍全部注册）。
 enable_testing()
 
 # ── 纯逻辑测试（零外部依赖，任意机器可跑）──
@@ -513,9 +539,11 @@ add_test(NAME validate_config COMMAND validate_config_test)
 add_test(NAME settings_input COMMAND settings_input_test)
 add_test(NAME instance_control COMMAND instance_control_test)
 
-# ── 依赖 OpenCV / 引擎链接的测试（构建目录内可直接运行）──
-add_test(NAME session_json    COMMAND session_json_test)
-add_test(NAME enhance_crop    COMMAND enhance_crop_test)
+# ── 依赖 OpenCV / 引擎链接的测试（仅在运行时 dll 可用时注册）──
+if(OCRQF_RUNTIME_DLLS)
+    add_test(NAME session_json    COMMAND session_json_test)
+    add_test(NAME enhance_crop    COMMAND enhance_crop_test)
+endif()
 
 # ── 测试聚合目标（2026-12-08，CI 用）──
 # 一次构建全部 13 个测试可执行文件，避免 CI 里重复罗列 -t 参数。
@@ -525,6 +553,23 @@ set(OCRQF_TEST_TARGETS
     reading_order_test text_fix_test cli_utils_test http_util_test
     json_extract_test tile_dedup_test refine_select_test block_dedup_test
     ctc_decode_test refine_crop_test validate_config_test settings_input_test
-    session_json_test enhance_crop_test instance_control_test
+    session_json_test enhance_crop_test instance_control_test status_layout_test
 )
 add_custom_target(tests DEPENDS ${OCRQF_TEST_TARGETS})
+
+# ── 运行时 DLL 部署（2026-12-09，修 CI 红叉；目标定义见文件后部）──
+# 把 configure 阶段探测到的运行时 dll（OCRQF_RUNTIME_DLLS）拷到每个产物目录，
+# 保证 exe/dll 与依赖同目录可直接运行（ctest / 手动跑测试 / 打包均受益）。
+# CI 上 dll 不入库 → 列表为空 → 本段全部跳过，不产生任何副作用。
+foreach(_rt_target OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_bench
+                   ocr_qf_dll_test session_json_test enhance_crop_test
+                   make_lowcontrast_img make_repeat_test_img)
+    if(TARGET ${_rt_target})
+        foreach(_rt_dll ${OCRQF_RUNTIME_DLLS})
+            add_custom_command(TARGET ${_rt_target} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${_rt_dll}" "$<TARGET_FILE_DIR:${_rt_target}>"
+                VERBATIM)
+        endforeach()
+    endif()
+endforeach()

@@ -121,13 +121,13 @@ struct RenderState {
 RenderState snapshotState(const AppState& st);
 
 // ── 常驻 OCR 引擎 ──
-// 引擎类型 + 模型路径 + venv 一致时复用同一进程，避免每次识别都重新
-// 拉起 Python worker 并加载 PP-OCR 模型（秒级开销）。仅当配置变化时重建。
+// 引擎类型 + 模型路径一致时复用同一实例，避免每次识别都重新
+// 加载模型（秒级开销）。仅当配置变化时重建。
 // 由 ui_flow.cpp 的 doWork 读写（单 worker 线程，无需额外锁）。
+// 2026-12-09：tiny/paddle 路线移除，g_enginePython（Python 解释器路径）下线。
 extern std::unique_ptr<ocr_qf::IOcrEngine> g_engine;
 extern int g_engineIdx;         // 当前常驻引擎类型索引（-1 表示尚未创建）
 extern std::string g_engineModel; // 当前常驻引擎的模型路径
-extern std::string g_enginePython; // 当前常驻引擎的 Python 解释器路径
 extern int g_engineTileSize;    // 当前常驻引擎的 det 分块块大小（改动需重建引擎）
 
 // ── 路径与引擎工具 ──
@@ -148,12 +148,9 @@ bool exists(const std::string& path);
 ocr_qf::AppConfig resolvedEnginePaths(const ocr_qf::AppConfig& cfg);
 
 // ── 引擎可用性检测 ──
-// 只有运行时文件真正存在的引擎才在 UI 中列出，避免主 zip（仅自带 onnx）
-// 却显示未下载的 tiny/paddle 选项。
+// 只有运行时真正就绪的引擎才在 UI 中列出，避免显示不可用选项。
 // cfg 里引擎路径是原始（相对）值，检测前先 resolve 成绝对路径。
-// 判定规则：
-//   · tiny   → tiny_worker 脚本存在（worker.py）
-//   · paddle → PaddleOCR-json.exe 存在
+// 判定规则（新增引擎时在此与 ui_state.cpp 的 engineAvailable 同步补分支）：
 //   · ai     → 已配置 AI API URL（AI 识别引擎依赖外部 API，无本地运行时文件）
 //   · onnx   → onnx 模型目录存在（含 det/rec 模型）
 bool engineAvailable(const ocr_qf::AppConfig& cfg, ocr_qf::EngineType t);

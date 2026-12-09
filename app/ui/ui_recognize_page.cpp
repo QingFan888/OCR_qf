@@ -270,9 +270,10 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
         widgets::hint(ui, "grp_engine", "引擎与翻译", style);
 
         // 只列出运行时真正已安装的引擎（主 zip 仅自带 onnx）。
-        // 收集可用引擎索引：
+        // 收集可用引擎索引（上界由名字表推导，增删引擎自适应）：
+        constexpr int kEngineCount = static_cast<int>(sizeof(kEngineNames) / sizeof(kEngineNames[0]));
         std::vector<int> avail;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kEngineCount; ++i) {
             if (engineAvailable(rs.cfg, static_cast<ocr_qf::EngineType>(i)))
                 avail.push_back(i);
         }
@@ -339,7 +340,7 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
         // 输入按钮统一用中性色（surface，theme(th,false)），
         // 与下方蓝色（primary）复制按钮形成视觉对比。
         // ── 忙碌禁用（2026-12-08）──
-        // 识别进行中（rs.busy）时三个按钮禁用：识别耗时可达数秒（tiny 冷启动、
+        // 识别进行中（rs.busy）时三个按钮禁用：识别耗时可达数秒（引擎冷启动、
         // 大图），期间禁用按钮给出明确视觉反馈，同时杜绝重复触发入口。
         // runFlow 内部 g_busy.exchange 去重逻辑保留，作双保险。
         auto btnShot = components::button(ui, "btn_shot");

@@ -158,6 +158,7 @@ int main() {
     // 导致 "onnx" 匹配不上、被误报「未知引擎」400（CLI 用 k < 4 才正常）。
     // 这里把「名字表项数 == 枚举值个数」钉成断言：今后增删引擎/后端时，
     // 本用例会立刻失败，提醒同步校验循环的上界（现用 sizeof 推导，已自适应）。
+    // 2026-12-09：tiny/paddle 路线移除，引擎名表收敛为 {ai, onnx}。
     {
         constexpr int kEngineCount = static_cast<int>(
             sizeof(ocr_qf::kEngineNames) / sizeof(ocr_qf::kEngineNames[0]));
@@ -171,17 +172,33 @@ int main() {
               "case6a: 引擎名字表项数 == EngineType 枚举项数");
         check(kBackendCount == kBackendEnumCount,
               "case6b: 后端名字表项数 == TranslateBackend 枚举项数");
-        checkEqStr(std::string(ocr_qf::kEngineNames[3]), std::string("onnx"),
-                "case6c: 索引 3 是 onnx（旧实现 k<3 会漏掉它）");
+        checkEqStr(std::string(ocr_qf::kEngineNames[kEngineCount - 1]), std::string("onnx"),
+                "case6c: 末位是 onnx");
         checkEqStr(std::string(ocr_qf::kBackendNames[3]), std::string("llamacpp"),
                 "case6d: 索引 3 是 llamacpp");
         // 名字表内容本身（供 HTTP/CLI 校验循环与文档共同依赖）
-        checkEqStr(std::string(ocr_qf::kEngineNames[0]), std::string("tiny"), "case6e: [0]=tiny");
-        checkEqStr(std::string(ocr_qf::kEngineNames[1]), std::string("paddle"), "case6f: [1]=paddle");
-        checkEqStr(std::string(ocr_qf::kEngineNames[2]), std::string("ai"), "case6g: [2]=ai");
+        checkEqStr(std::string(ocr_qf::kEngineNames[0]), std::string("ai"), "case6e: [0]=ai");
+        checkEqStr(std::string(ocr_qf::kEngineNames[1]), std::string("onnx"), "case6f: [1]=onnx");
         checkEqStr(std::string(ocr_qf::kBackendNames[0]), std::string("mymemory"), "case6h: [0]=mymemory");
         checkEqStr(std::string(ocr_qf::kBackendNames[1]), std::string("onlineapi"), "case6i: [1]=onlineapi");
         checkEqStr(std::string(ocr_qf::kBackendNames[2]), std::string("localhttp"), "case6j: [2]=localhttp");
+    }
+
+    // ── 用例 7：引擎注册表契约（2026-12-09 注册表架构）──
+    // 钉住「kEngineNames 里每个名字都已注册工厂」：今后增删引擎时
+    // 漏注册工厂会在此立刻失败，而不是运行时才发现「引擎不可用」。
+    {
+        const auto reg = ocr_qf::registeredOcrEngines();
+        bool allRegistered = true;
+        for (const char* n : ocr_qf::kEngineNames) {
+            bool found = false;
+            for (const auto& r : reg) if (r == n) { found = true; break; }
+            if (!found) { allRegistered = false; break; }
+        }
+        check(allRegistered, "case7a: kEngineNames 全部已注册工厂");
+        // 反向：注册表里不应有名字表之外的引擎（防残留注册）
+        check(reg.size() == (sizeof(ocr_qf::kEngineNames) / sizeof(ocr_qf::kEngineNames[0])),
+              "case7b: 注册表项数 == 名字表项数");
     }
 
     printf("=== %s (%d failures) ===\n", g_fail == 0 ? "ALL PASS" : "FAILURES", g_fail);

@@ -4,7 +4,7 @@
 
 OCR_qf 是一个基于 C++17 的 **OCR + 翻译** 工具，核心思想是 **"一套核心逻辑，四种部署形态"**：
 `OCR_qf.exe`（GUI）/ `ocr_qf_cli.exe`（命令行）/ `ocr_qf_http.exe`（HTTP 服务）/ `ocr_qf_api.dll`（动态库）。
-内置四种 OCR 引擎：`tiny` / `paddle` / `ai` / `onnx`。
+内置两种 OCR 引擎：`ai` / `onnx`（2026-12-09 起 tiny / paddle 路线已移除，引擎层为注册表模式，便于接入新引擎）。
 
 ## 目录布局（扁平）
 
@@ -31,7 +31,7 @@ OCR_qf 是一个基于 C++17 的 **OCR + 翻译** 工具，核心思想是 **"�
 
 ## 第一步：GUI
 
-双击 `OCR_qf.exe` 启动图形界面（EUI-NEO）。截图 → 选引擎（tiny/paddle/ai/onnx）→ 识别 → 翻译 → 复制到剪贴板。
+双击 `OCR_qf.exe` 启动图形界面（EUI-NEO）。截图 → 选引擎（ai/onnx，仅列出已安装的）→ 识别 → 翻译 → 复制到剪贴板。
 在「设置」页可调整字体大小、引擎路径（含 onnx 模型目录 / onnxruntime.dll 路径）、大图分块检测、低置信度二次识别与推理线程数；末尾「应用」卡提供**重启**按钮（保存配置并重启应用，让会话级设置生效）。系统托盘右键菜单为「显示 / 重启 / 退出」。
 
 ## 第二步：CLI（最快上手）
@@ -41,7 +41,7 @@ ocr_qf_cli.exe --engine onnx --image icon.png --no-translate
 ```
 
 - 输出单行 JSON：`{"ok":true,"original_text":"...","blocks":[{"text":"...","confidence":0.95,"box":[x,y,w,h]},...],...}`
-- `--engine`：`tiny` / `paddle` / `ai` / `onnx`（缺省读 `config.ini`）
+- `--engine`：`ai` / `onnx`（缺省读 `config.ini`）
 - `--no-translate`：跳过翻译，仅识别
 - 退出码：`0` 成功 / `2` 参数错误 / `4` 引擎启动失败 / `5` OCR 失败 / `6` 翻译失败（识别结果仍返回）/ `7` 输入读取失败
 
@@ -78,11 +78,9 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 [`docs/USAGE
 | 引擎 | 冷启动 | OCR 识别 | 说明 |
 |---|---|---|---|
 | `onnx` | **~308 ms** | ~200 ms | 原生 C++ ONNX Runtime，无子进程 |
-| `tiny` | ~6158 ms | ~200 ms | Python 子进程 + 模型 |
-| `paddle` | ~5801 ms | ~200 ms | 外部 exe + 模型 |
 | `ai` | 0 ms | ~4000 ms | 依赖外部 LLM 服务 |
 
-> onnx 冷启动比 tiny/paddle 快约 **20 倍**。热调用（引擎常驻复用）实测 ~0.06s。
+> 热调用（引擎常驻复用）实测 ~0.06s。
 
 ## 配置
 

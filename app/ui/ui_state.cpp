@@ -6,7 +6,6 @@
 #include "app/ui/ui_state.hpp"
 #include "app/ui/ui_names.hpp"
 #include "app/diag_log.hpp"    // 诊断日志开关（P2-5：loadConfig 后按 diag.enabled 设置）
-#include "core/cli_utils.hpp"   // resolveVenvPython（GUI/CLI 共用 Python 解释器解析）
 
 #include <fstream>
 
@@ -21,7 +20,6 @@ std::mutex g_stateMtx;
 std::unique_ptr<ocr_qf::IOcrEngine> g_engine;
 int g_engineIdx = -1;
 std::string g_engineModel;
-std::string g_enginePython;
 int g_engineTileSize = 0;
 
 RenderState snapshotState(const AppState& st) {
@@ -72,10 +70,6 @@ bool exists(const std::string& path) {
 ocr_qf::AppConfig resolvedEnginePaths(const ocr_qf::AppConfig& cfg) {
     const std::string base = exeDir();
     ocr_qf::AppConfig r = cfg;
-    r.tiny_worker    = resolvePath(base, r.tiny_worker);
-    r.tiny_model_dir = resolvePath(base, r.tiny_model_dir);
-    r.paddle_exe     = resolvePath(base, r.paddle_exe);
-    r.paddle_model_dir = resolvePath(base, r.paddle_model_dir);
     r.onnx_model_dir = resolvePath(base, r.onnx_model_dir);
     r.onnx_runtime   = resolvePath(base, r.onnx_runtime);
     return r;
@@ -83,9 +77,8 @@ ocr_qf::AppConfig resolvedEnginePaths(const ocr_qf::AppConfig& cfg) {
 
 bool engineAvailable(const ocr_qf::AppConfig& cfg, ocr_qf::EngineType t) {
     const ocr_qf::AppConfig r = resolvedEnginePaths(cfg);
+    // 新增引擎时在此补判定分支（与 EngineType 枚举、kEngineNames 同步）。
     switch (t) {
-        case ocr_qf::EngineType::Tiny:   return exists(r.tiny_worker);
-        case ocr_qf::EngineType::Paddle: return exists(r.paddle_exe);
         case ocr_qf::EngineType::AI:     return !r.ai_api_url.empty();
         case ocr_qf::EngineType::Onnx:   return exists(r.onnx_model_dir);
     }
@@ -97,34 +90,24 @@ void loadConfig(AppState& st) {
     ocr_qf::AppConfig cfg;
     if (!ocr_qf::loadConfig(base + "config.ini", cfg)) {
         cfg = ocr_qf::defaultConfig();
-        cfg.tiny_worker = "engines/tiny_worker/worker.py";
-        cfg.tiny_model_dir = "assets/models/PP-OCRv6_tiny";
-        cfg.paddle_exe = "engines/paddle/PaddleOCR-json.exe";
-        cfg.paddle_model_dir = "engines/paddle/models";
         cfg.onnx_model_dir = "assets/models/PP-OCRv6_tiny";
-        cfg.venv_python = "runtime/python/Scripts/python.exe";
     }
 
-    // 内置轻量运行时优先，config 里配置的 venv_python 作为兼容回退
-    //（旧代码硬编码回退 "E:/Functional/ppocr_venv/..." 机器专属路径，换机即失效，
-    //  2026-12-08 改为共用 cli::resolveVenvPython，与 CLI/DLL 行为一致）。
-    cfg.venv_python = ocr_qf::cli::resolveVenvPython(base, cfg.venv_python);
-
-    // 引擎路径字段（tiny_worker / tiny_model_dir / paddle_exe / paddle_model_dir /
-    // onnx_model_dir / onnx_runtime）保持 config.ini 里的**原始（相对）值**存入 cfg：
+    // 引擎路径字段（onnx_model_dir / onnx_runtime）保持 config.ini 里的
+    // **原始（相对）值**存入 cfg：
     //   · UI 设置框直接显示原始值（直观、可移植）；
     //   · saveConfig 回写原始值，不污染出厂的相对路径，整个目录搬到别处仍能跑。
     // 真正需要绝对路径时（可用性检测、启动引擎）由 resolvedEnginePaths() 临时解析。
-    // venv_python 本质是机器相关的绝对路径（内置运行时或外部 venv），保留解析。
-    cfg.venv_python = resolvePath(base, cfg.venv_python);
+    // 2026-12-09：tiny/paddle 路线移除，venv_python 解析一并下线。
     // onnx 路径缺失（config.ini 未配置）时给默认值，保证 onnx 引擎开箱可用
     if (cfg.onnx_model_dir.empty()) cfg.onnx_model_dir = "assets/models/PP-OCRv6_tiny";
 
-    // 配置里的引擎若运行时不存在（如主 zip 仅自带 onnx 却配了 Tiny），
+    // 配置里的引擎若运行时不存在（如未配置 AI API URL 却配了 AI），
     // 吸附到第一个可用引擎，保证「UI 隐藏不可用引擎」与实际运行引擎一致，
-    // 避免主 zip 开箱即报「引擎启动失败」。
+    // 避免开箱即报「引擎启动失败」。循环上界由枚举项数推导（自适应增删）。
     if (!engineAvailable(cfg, cfg.engine)) {
-        for (int i = 0; i < 4; ++i) {
+        constexpr int kEngineCount = static_cast<int>(sizeof(kEngineNames) / sizeof(kEngineNames[0]));
+        for (int i = 0; i < kEngineCount; ++i) {
             if (engineAvailable(cfg, static_cast<ocr_qf::EngineType>(i))) {
                 cfg.engine = static_cast<ocr_qf::EngineType>(i);
                 break;

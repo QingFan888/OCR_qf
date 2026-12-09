@@ -9,14 +9,14 @@
 
 ## 1. 设计定位
 
-`onnx` 是第四个 OCR 引擎，与 `tiny` / `paddle` 使用**同一份模型**（`assets/models/PP-OCRv6_tiny` 的 `det.onnx` + `rec.onnx`），但**完全用 C++ 在进程内推理**，不依赖任何 Python 子进程。
+`onnx` 是主力 OCR 引擎，使用 `assets/models/PP-OCRv6_tiny` 的 `det.onnx` + `rec.onnx`，**完全用 C++ 在进程内推理**，不依赖任何 Python 子进程。
 
 | 引擎 | 推理方式 | 模型 | 冷启动 | 子进程 |
 |---|---|---|---|---|
-| `tiny` | Python 子进程（PaddleOCR） | PP-OCRv6_tiny | 约 2–5s | 有 |
-| `paddle` | 外部 exe（PaddleOCR） | paddle 模型 | 约 3–10s | 有 |
 | `ai` | 远端大模型（LLM） | 远端 LLM | 视网络 | 有 |
 | **`onnx`** | **原生 C++ ONNX Runtime（进程内）** | **PP-OCRv6_tiny（det/rec.onnx）** | **约 0.3s** | **无** |
+
+> 历史：tiny（Python 子进程）/ paddle（外部 exe）两条路线已于 2026-12-09 移除，引擎层改为注册表模式（见 `core/ocr_engine.hpp`）。
 
 ### 核心设计要点
 
@@ -185,7 +185,7 @@ rec.refine = 1 时启用
 
 > 数值配置（`det.tile_size` / `rec.refine_threshold` / `rec.intra_threads` / `rec.graph_opt`）的越界钳制由 `config/app_config.*` 的 `validateConfig()` 集中处理（load/save 两侧共用），单元测试 `validate_config_test`（52 断言）；本引擎只消费合法值。
 
-> `onnx_model_dir` 与 tiny 引擎的 `paths.tiny_model_dir` 指向同一目录，但 tiny 走 Python 子进程，onnx 直接在进程内加载 `det/rec.onnx`。
+> onnx 直接在进程内加载 `det/rec.onnx`，无子进程开销。
 
 ### 命令行 / API 切换
 
@@ -201,12 +201,10 @@ rec.refine = 1 时启用
 
 | 引擎 | 启动模型 start | OCR 识别 ocr | 关闭 stop |
 |---|---|---|---|
-| `tiny` | 约 6158ms | ~150–250ms | 进程回收（Python 子进程退出） |
-| `paddle` | 约 5801ms | ~150–250ms | 进程回收（外部 exe 退出） |
 | **`onnx`** | **约 308ms** | ~150–250ms | 进程内释放（无子进程） |
 
-- **冷启动差距**：onnx 冷启动（~308ms）比 tiny/paddle（~5800–6158ms）快约 **20 倍**，差距主要在 start/stop 的进程管理（fork Python/exe + 模型加载）开销。
-- **OCR 识别本身**：三家速度相近（~150–250ms），识别本身不是瓶颈。
+- **冷启动**：onnx 冷启动约 308ms，无子进程管理开销。
+- **OCR 识别本身**：~150–250ms，识别本身不是瓶颈。
 - **常驻场景**：onnx 在 HTTP/DLL 常驻下复用引擎，单次识别 ~0.1–0.25s，无重复启动。
 - **CPU EP 线程数调优**：ORT 默认 intra-op 线程数 = 物理核数。物理核多（如 32 核）时超线程/频率争抢反而拖慢——实测 800×640 图，默认（32 线程）ocr ~381ms，设 `rec.intra_threads=4` 降至 ~56ms、`=8` 降至 ~49ms（**约 8 倍提速**）。推荐物理核 ≥16 的机器显式设 4~8。
 - **图优化等级**：`rec.graph_opt=1`（ORT_EXTENDED）对 PP-OCRv6_tiny 实测**无收益**（ocr 465→582ms，反而变慢），保持默认 0 即可；该优化对图结构复杂的大模型才可能见效。
@@ -225,7 +223,7 @@ rec.refine = 1 时启用
 
 - CMake 目标：`OCR_qf`、`ocr_qf_cli`、`ocr_qf_http`、`ocr_qf_api`、`ocr_qf_bench` 均包含 `OCRQF_ONNX_SOURCES`（`ort_engine.cpp` + `deps/src/pyclipper/clipper.cpp`）。
 - 链接：`engines/onnx/runtime/opencv_world455.lib`（静态链接，运行期依赖 `opencv_world455.dll`）。
-- 部署：`build/` 需含 `engines/onnx/runtime/onnxruntime.dll` + `opencv_world455.dll`，与 exe/DLL 同目录（或按 `onnx_runtime` 探测）。
+- 部署：`build/` 需含 `engines/onnx/runtime/onnxruntime.dll` + `opencv_world455.dll`，与 exe/DLL 同目录（或按 `onnx_runtime` 探测）。2026-12-09 起 CMake 会在 configure 阶段自动探测 `engines/onnx/runtime/` 下的运行时 dll 并通过 POST_BUILD 拷到各产物目录（exe/dll 旁），无需手动拷贝；dll 缺失的环境（如 CI）自动跳过部署，且依赖 OpenCV 的测试（session_json / enhance_crop）不注册进 ctest。
 - 构建命令：
 
 ```bash
@@ -240,8 +238,8 @@ ninja OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_bench
 
 | 用例 | 预期 | 结果 |
 |---|---|---|
-| 4 引擎端到端（CLI） | tiny/paddle/ai/onnx 均识别成功 | ✅ |
-| onnx 冷启动 | ~308ms（vs tiny ~6158ms / paddle ~5801ms） | ✅ |
+| 引擎端到端（CLI） | ai/onnx 均识别成功 | ✅ |
+| onnx 冷启动 | ~308ms | ✅ |
 | onnx OCR 识别 | 识别块 + 置信度，文本准确 | ✅ |
 | onnx GPU 回退 | 无 CUDA dll → 自动回退 CPU，识别正常 | ✅ |
 | onnx 常驻（HTTP/DLL） | 引擎复用，单次识别 ~0.1–0.25s | ✅ |
