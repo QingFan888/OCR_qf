@@ -8,7 +8,7 @@ namespace ocr_qf {
 // 禁止再手写字符串——旧代码 main.cpp 水印硬编码 "v1.0.3"，
 // 与 CHANGELOG 发布版本无单一来源，易漂移。
 // 发版时只改这里（并同步 CHANGELOG.md 标题）。
-inline constexpr const char* kAppVersion = "v1.0.6";
+inline constexpr const char* kAppVersion = "v1.0.5";
 
 // OCR 引擎枚举（2026-12-09：tiny/paddle 两条路线移除）。
 // 新增引擎：在末尾追加枚举值（保持与 kEngineNames 名字表顺序一致，
