@@ -55,6 +55,10 @@ struct AppState {
     bool hasConfidence = false; // 文字输入源无块，无可信度
     bool lowConfidence = false; // 本次 OCR 平均可信度低于阈值（结果需人工审核，UI 黄色高亮）
     bool lOneSuspect = false;   // 本次识别存在「疑似 l/1 混淆」块（字母间 1，如 fu1Text），需人工审核
+    // 低置信块 AI 复核（2026-12-10 新增）：>0 表示本次有 N 个低置信块
+    // 经 AI 视觉模型重读并替换文本（见 ui_flow_work.cpp 的 AI 复核段）。
+    // 状态栏追加「AI 复核 N 块」提示；复核块本身带 reviewedByAI 标记。
+    int aiReviewedCount = 0;
     // 原文分段渲染：每段文本 + 对应块索引。UI 仅对「问题块」段（块级低置信度
     // 或 l/1 嫌疑）渲染警示黄，其余段保持正常色，便于快速定位问题位置。
     // 与 originalText 的文本拼接完全一致（buildSegmented 是 fullText 的内部实现）。
@@ -119,6 +123,7 @@ struct RenderState {
     bool hasConfidence = false;
     bool lowConfidence = false;
     bool lOneSuspect = false;
+    int aiReviewedCount = 0;   // 本次经 AI 复核替换的块数（快照自 AppState）
     std::vector<ocr_qf::SegmentedText::Seg> segs;
     bool translationOk = false;
     bool collapseOrig = false;   // 原文区块是否折叠（快照自 AppState）

@@ -15,6 +15,12 @@ struct OcrBlock {
     std::string text;       // 识别文本
     double confidence = 0.0; // 置信度 [0,1]
     int x = 0, y = 0, w = 0, h = 0; // 外接矩形
+    // 低置信块 AI 复核标记（2026-12-10 新增）：true 表示本块文本已被
+    // AI 视觉模型重读并替换（见 engines/ai/ai_engine.cpp recognizeRegions）。
+    // AI 不返回数值置信度，复核块 confidence 统一置 0（无置信度语义），
+    // UI 据此标记「AI 复核过」供人工核对——幻觉风险下用户必须能看出
+    // 哪些块是 AI 改的。默认 false，onnx/CLI/HTTP 路径不受影响。
+    bool reviewedByAI = false;
 };
 
 // 拼接分段结果：与 fullText() 的拼接逻辑完全一致，但额外返回每段的

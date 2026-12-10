@@ -40,7 +40,7 @@ OCR_qf 是一个基于 C++17 的 OCR + 翻译工具，核心思想是 **"一套�
 
 | 引擎 | 实现方式 | 模型 | 冷启动（start） | OCR 识别 | 依赖 |
 |---|---|---|---|---|---|
-| `ai` | 大模型（OpenAI 兼容 / Doubao / Kimi / Zhipu / Ollama） | 远端 LLM | 视网络 | 视网络 | 远端 API（`ai.*`） |
+| `ai` | 大模型（OpenAI 兼容 vision 接口；OpenAI / Doubao / Kimi / Zhipu / Ollama 等均用同一格式，只需配 URL + Key + 模型名） | 远端 LLM | 视网络 | 视网络 | 远端 API（`ai.*`） |
 | `onnx` | **原生 C++ ONNX Runtime**（ORT C API 动态加载，无 Python 子进程） | `assets/models/PP-OCRv6_tiny`（`det/rec.onnx`） | **~0.3s** | ~150–250ms | `engines/onnx/runtime/onnxruntime.dll` + `opencv_world455.dll` |
 
 > **历史**：tiny（Python 子进程）/ paddle（外部 exe）两条路线已于 2026-12-09 移除；引擎层改为注册表模式（`registerOcrEngine`），接入新引擎不再需要改动 core 层。
@@ -103,21 +103,21 @@ OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
 | **识别配置卡** | 引擎分段选择器（仅列出已安装引擎：`ai` / `onnx`）、翻译后端选择器（`mymemory`/`onlineapi`/`localhttp`/`llamacpp`）、源/目标语言输入 |
 | **执行卡** | 三个输入源按钮：截图 / 剪贴板图 / 剪贴板文字。截图框选覆盖窗的选区外按 `kDim = 150`（≈0.59 亮度）暗化，取景时仍能看清屏幕内容 |
 | **结果卡** | 顶部三按钮「复制OCR内容 / 复制翻译 / **清空**」（清空：原文、译文、识别块、分段、可信度、警示标志与性能磁贴一并归零，状态栏提示「已清空识别结果」）；识别文本（按阅读顺序排序 + 段落聚合拼接）+ 译文，整段复制走顶部按钮，原文与译文各带独立「折叠 / 展开」按钮；识别块（bbox + 置信度）、性能指标（引擎启动 / OCR / 翻译 / 总耗时）、自动复制开关、识别成功提示弹窗（toast，字号可调）；**低置信度/疑似 l/1 混淆时顶部黄色警示横幅，原文仅对问题块按段渲染警示黄** |
-| **设置页** | 「界面」卡（**界面主题**（`ui.theme`：蓝/绿/紫/橙/红/深色 6 套配色，切换即时生效，「复制成功」提示弹窗配色随主题适配；全局默认字体为微软雅黑）/ 字号 / 关闭时最小化到托盘）、「识别后行为」卡（**识别后自动复制**、**复制成功提示弹窗开关**（`ui.toast_enabled`）/ 弹窗持续时长 / 弹窗两行字号）、「AI 识别」卡（服务商与 API 配置，仅已配置时显示）、「引擎路径」卡（onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**、**低置信度二次识别开关与阈值**、**低置信块增强预处理开关**、**推理线程数与扩展图优化**）、「翻译参数」卡；仅列已安装引擎与当前后端相关项；数值输入非法/越界自动钳制（与 CLI 读配置同一套规则，见 §5.1）；末尾「应用」卡提供**重启**按钮（保存配置并重启应用，让会话级设置生效） |
-| **外部入口页** | 开关 CLI / HTTP / DLL 三种外部形态（自动检测产物是否就绪、HTTP 服务是否运行），修改 HTTP 端口 / 绑定地址 / **交互式截图开关与超时**（`external.http.interactive_capture` / `external.http.capture_timeout_sec`，2026-12-09 新增）；HTTP 卡片提供**「启动服务 / 停止服务」按钮**（2026-12-09 新增）直接拉起或关闭 `ocr_qf_http.exe` 进程——启动前做端口预检（占用即提示不盲启），服务以**独立进程**运行（GUI 关闭后继续存活，需手动停止），启停结果在状态行提示（错误用警示色） |
+| **设置页** | 「界面」卡（**界面主题**（`ui.theme`：蓝/绿/紫/橙/红/深色 6 套配色，切换即时生效，「复制成功」提示弹窗配色随主题适配；全局默认字体为微软雅黑）/ 字号 / 关闭时最小化到托盘）、「识别后行为」卡（**识别后自动复制**（默认开）、**复制成功提示弹窗开关**（`ui.toast_enabled`）/ 弹窗持续时长 / 弹窗两行字号）、「AI 识别」卡（**常显**；OpenAI 兼容 vision 接口的 URL / Key / 模型名三项——原「服务商」5 段选择已于 2026-12-10 删除，5 家服务商全走同一格式，无需区分；**低置信块 AI 复核开关 + 触发阈值 + 块数上限**（2026-12-10 新增，默认关，见下方交互流程第 3 条）、「引擎路径」卡（onnx 模型目录 / onnxruntime.dll 路径 / **大图分块检测开关与块大小**（默认开，512px）、**低置信度二次识别开关与阈值**（默认开）、**低置信块增强预处理开关**（默认开）、**推理线程数与扩展图优化**（默认开））、「翻译参数」卡（**执行翻译**默认关；按所选后端只列相关项——OnlineApi 后端含 URL / Key / **翻译模型名**（2026-12-10 新增，此前借用 AI 卡的视觉模型名））；仅列已安装引擎与当前后端相关项；数值输入非法/越界自动钳制（与 CLI 读配置同一套规则，见 §5.1）；末尾「应用」卡提供**重启**与**退出**两个按钮（2026-12-10 新增退出）：重启 = 保存配置 + 关引擎 + 启新实例 + 退本进程（让会话级设置生效）；退出 = 保存配置 + 关引擎 + 释放互斥体 + 退本进程（不启新实例） |
+| **外部入口页** | 开关 CLI / HTTP / DLL 三种外部形态（自动检测产物是否就绪、HTTP 服务是否运行），修改 HTTP 端口 / 绑定地址 / **交互式截图开关与超时**（`external.http.interactive_capture` / `external.http.capture_timeout_sec`，2026-12-09 新增）；HTTP 卡片提供**「启动服务 / 停止服务」按钮**（2026-12-09 新增）直接拉起或关闭 `ocr_qf_http.exe` 进程——启动前做端口预检（占用即提示不盲启），服务以**独立进程**运行（GUI 关闭后继续存活，需手动停止），启停结果在状态行提示（错误用警示色）；**「服务跟随 UI 同开同关」开关**（2026-12-10 新增，`external.http.follow_ui`）开启后服务随 GUI 启动自动拉起、随 GUI 关闭自动停止；**「显示 HTTP 服务控制台窗口」开关**（`external.http.no_window`，默认隐藏） |
 
 ### 3.3 交互流程
 
 1. **选择输入源**：截图（框选覆盖窗 → 捕获，支持取消；选区外按 `kDim = 150` 暗化，兼顾「突出选区」与「看清取景」）、剪贴板图（`CF_BITMAP`/`CF_DIB`）、剪贴板文字（`CF_UNICODETEXT`）。
 2. **引擎常驻复用**：`doWork` 中比较「引擎类型 + 模型路径 + Python 解释器」，一致则复用常驻引擎（`g_engine`），仅配置变化时重建。第二次起引擎启动 ≈ 0ms。
-3. **识别**：`g_engine->recognize(img)` 返回 `OcrResult`（`blocks` + `fullText()`）。blocks 先经 `sortInReadingOrder()` 按阅读顺序重排（行聚类 → 行内按 x → 行按 y），`fullText()` 再按段落聚合拼接（同行直拼、跨行换行）。onnx 引擎开启「低置信度二次识别」（`rec.refine`）时，置信度低于阈值的块会放大后重识别一次，更可信才替换；开启「低置信块增强预处理」（`rec.enhance`）时，二次识别的 crop 先做灰度化 + CLAHE 增强（见 §5.1 配置表）。
+3. **识别**：`g_engine->recognize(img)` 返回 `OcrResult`（`blocks` + `fullText()`）。blocks 先经 `sortInReadingOrder()` 按阅读顺序重排（行聚类 → 行内按 x → 行按 y），`fullText()` 再按段落聚合拼接（同行直拼、跨行换行）。onnx 引擎开启「低置信度二次识别」（`rec.refine`）时，置信度低于阈值的块会放大后重识别一次，更可信才替换；开启「低置信块增强预处理」（`rec.enhance`）时，二次识别的 crop 先做灰度化 + CLAHE 增强；开启「低置信块 AI 复核」（`ai.refine_enabled`，2026-12-10 新增，默认关）时，二次识别后仍低于 `ai.refine_threshold` 的块裁成小图（外扩 4px 边距）一次性交给 AI 视觉模型重读（`AIEngine::recognizeRegions`，一次请求带全部图片、按编号逐张输出），结果替换原块文本并标记 `reviewedByAI`（AI 无置信度，复核块 confidence 置 0），状态栏与结果卡横幅提示复核块数（见 §5.1 配置表）。
 4. **翻译**（`enable_translate` 开启时）：`createTranslator(cfg)` 逐次 start/stop，得到译文。
 5. **自动复制**（`auto_copy` 开启）：翻译有效则复制译文，否则复制原文；`toast_enabled` 开启且 `toast_duration_sec > 0` 且为 OCR 源时弹提示窗（`toast_enabled` 关闭则不再弹出，见设置页「识别后行为」卡）。
-6. **低置信度/ l/1 审核提示**：平均可信度 < 0.75（`kLowConfidenceThreshold`）或任一块疑似 l/1 混淆（`looksLikeOneForEll`）时，结果卡顶部显示黄色警示横幅；原文渲染走 `buildSegmented()` 分段，仅对问题块（单块 confidence < 0.75 或 l/1 嫌疑）着警示黄，其余段保持正常色。
+6. **低置信度/ l/1 审核提示**：平均可信度 < 0.75（`kLowConfidenceThreshold`）或任一块疑似 l/1 混淆（`looksLikeOneForEll`）时，结果卡顶部显示黄色警示横幅；原文渲染走 `buildSegmented()` 分段，仅对问题块（单块 confidence < 0.75 或 l/1 嫌疑）着警示黄，其余段保持正常色。若本次有块经 AI 复核替换（`ai.refine_enabled` 开启且存在低置信块），结果卡额外显示蓝色「AI 复核 N 块」横幅（复核块 confidence=0 本就触发标黄，横幅语义是「已处理、请核对」而非「可疑」）。
 7. **结果文本复制**：整段复制走结果卡顶部「复制OCR内容 / 复制翻译」按钮（复制的是完整原文 / 译文）。
 8. **清空结果**：点「清空」按钮，加锁清除 `originalText` / `translatedText` / `blocks` / `segs` / 可信度与警示标志 / 五个耗时字段，并把两个折叠状态复位为展开；性能磁贴显示 `—`。清空只是抹掉界面结果，不改动引擎与配置。
 9. **原文 / 译文独立折叠**：两个区块的标签行右侧各有「折叠 / 展开」按钮（`btn_fold_orig` / `btn_fold_trans`），状态存 `AppState::collapseOrig` / `collapseTrans`，互不影响；折叠时只隐藏内容区，标签行保留，便于在长文本间快速跳转。
-10. **应用重启**：设置页「应用」卡的「重启」按钮，或系统托盘右键菜单「显示 / **重启** / 退出」中的「重启」。重启流程：保存当前配置 → 关闭常驻 OCR 引擎 → 释放单实例互斥体 → 启动新进程 → 退出旧进程。用于让仅重启生效的会话级设置（`rec.intra_threads` / `rec.graph_opt` / `det.tile_size`）重新加载。
+10. **应用重启 / 退出**：设置页「应用」卡的「重启」「退出」两个按钮，或系统托盘右键菜单「显示 / **重启** / 退出」。重启流程：保存当前配置 → 关闭常驻 OCR 引擎 → 释放单实例互斥体 → 启动新进程 → 退出旧进程（用于让仅重启生效的会话级设置 `rec.intra_threads` / `rec.graph_opt` / `det.tile_size` 重新加载）；退出流程：保存配置 → 关引擎 → 释放互斥体 → 退出本进程（不启新实例）。两者共用忙碌保护（识别进行中拒绝）与「保存配置」步骤。
 11. **状态栏**：`就绪 | 引擎:onnx | 后端:mymemory | 源:截图`，完成后追加耗时与复制状态。
 
 ### 3.4 线程安全
@@ -290,7 +290,7 @@ else:
 - 相对路径（引擎、模型、onnx）一律按自身目录解析（`resolvePath(baseDir, value)`），从任意工作目录启动都能找到依赖。
 - **onnx 路径**：`paths.onnx_model_dir`（含 `det/det.onnx` + `rec/rec.onnx`）与 `paths.onnx_runtime`（`onnxruntime.dll` 路径，空时按 `runtime/onnxruntime.dll`、`engines/onnx/runtime/onnxruntime.dll`、`onnxruntime.dll` 自动探测）。
 - 配置均不热更新：CLI 一次性进程无此问题；HTTP 改配置需重启；DLL 需 `shutdown` + `init` 重载。**唯一例外是 GUI**：设置页改动走「写内存态 + 落盘」双通道，当次会话立即生效（`rec.refine` / `rec.enhance` 等引擎内开关在下次识别时即用新值，无需重启）。手改 `config.ini` 文件对已运行的 GUI 同样不生效，需重启。
-- **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.dll.enabled` / `external.http.enabled`（默认 `1`）；`external.http.port`（默认 `8080`，**须为 1~65535 的纯数字**，非法值回落 8080 并打印告警）/ `external.http.bind`（默认 `127.0.0.1`）/ `external.http.token`（非回环 bind 时必填，见下）；**抓屏开关**（2026-12-09 新增）：`external.http.interactive_capture`（默认 `0`，交互式截图总开关）与 `external.http.capture_timeout_sec`（默认 `60`，合法域 10~300）。
+- **外部入口**（GUI「外部入口」页管理）：`external.cli.enabled` / `external.dll.enabled` / `external.http.enabled`（默认 `1`）；`external.http.port`（默认 `8080`，**须为 1~65535 的纯数字**，非法值回落 8080 并打印告警）/ `external.http.bind`（默认 `127.0.0.1`）/ `external.http.token`（非回环 bind 时必填，见下）；**抓屏开关**（2026-12-09 新增）：`external.http.interactive_capture`（默认 `0`，交互式截图总开关）与 `external.http.capture_timeout_sec`（默认 `60`，合法域 10~300）；**服务跟随开关**（2026-12-10 新增）：`external.http.follow_ui`（默认 `0`，开启后服务随 GUI 同开同关）与 `external.http.no_window`（默认 `1`，控制台窗口隐藏）。
 - **HTTP 认证（fail-closed）**：`bind` 为回环地址（`127.0.0.1`/`localhost`/`::1`）时令牌可选；为非回环地址（`0.0.0.0` 或局域网 IP）时**必须**配置令牌（≥8 字符），否则服务拒绝启动。客户端经 `X-OCR-QF-Token` 请求头或 `?token=` 查询串传递；`/health` 与 `OPTIONS` 预检豁免。并发连接上限 16，超限回 `503`。
 - **令牌传参优先级**（高 → 低）：`--token-file <p>`（读文件、去首尾空白，**推荐**）> 环境变量 `OCR_QF_HTTP_TOKEN` > `--token <t>`（会出现在进程命令行，仅临时调试）> `external.http.token`。前两种途径不会把令牌暴露给同机能列进程的用户（Windows 下 Process Explorer 等可见完整命令行）。启动日志只打印实际生效的**来源**，不打印令牌本身。完整契约见 [`API_REFERENCE.md`](API_REFERENCE.md) §1.1。
 
@@ -299,24 +299,28 @@ else:
 | 配置项 | 说明 |
 |---|---|
 | `engine` | OCR 引擎：`AI` / `Onnx`（2026-12-09 起 Tiny / Paddle 已移除，旧配置残留值静默回落 `Onnx`） |
-| `ai.provider` | AI 服务商：`OpenAiCompatible` / `Doubao` / `Kimi` / `Zhipu` / `Ollama` |
+| ~~`ai.provider`~~ | **2026-12-10 已废弃删除**。原值 `OpenAiCompatible` / `Doubao` / `Kimi` / `Zhipu` / `Ollama`——这 5 家全部提供 OpenAI 兼容接口，`ai_engine.cpp` 构造的就是标准 chat completions 请求体，该键**无任何消费点**（选哪家运行时行为完全一致），厂商差异由 `ai.api_url` / `ai.api_key` / `ai.model` 三件套表达。旧配置残留行被静默忽略，下次保存时自然抹掉 |
 | `translate.backend` | 翻译后端：`MyMemory` / `OnlineApi` / `LocalHttp` / `LlamaCpp` |
-| `translate.enabled` | 是否执行翻译（`1` = 开，`0` = 只识别） |
+| `translate.online_api_model` | 翻译「OnlineApi」后端的模型名（**2026-12-10 新增**，设置页「翻译参数」卡选 OnlineApi 后端时出现）。此前该后端借用 `ai.model`（AI OCR 的视觉模型名），但翻译卡没有模型名输入框——拿 `qwen2.5-vl` 之类视觉模型翻译文本会失败/乱码且无处可改。现独立成键，与 `translate.local_http_model` / `translate.llamacpp_model` 对称；**留空则沿用 `ai.model`**（兼容旧配置，行为不变） |
+| `translate.enabled` | 是否执行翻译（`1` = 开，`0` = 只识别）。**2026-12-10 起默认 `0`（关）**：翻译走 MyMemory 免费接口（有每日配额且依赖外网），默认关闭避免被动吃网络往返；需要时在设置页勾选 |
 | `translate.source_lang` | 源语言（`auto` = 自动检测） |
 | `translate.target_lang` | 目标语言（如 `zh-CN`） |
-| `ui.auto_copy` | 识别后自动复制结果到剪贴板（`1` = 开） |
+| `ui.auto_copy` | 识别后自动复制结果到剪贴板（`1` = 开）。**2026-12-10 起默认 `1`（开）**：使用姿势是「截一块 → 拿去别处粘贴」，自动复制省掉手动点按钮 |
 | `ui.theme` | 界面主题：`Blue` / `Green` / `Purple` / `Orange` / `Red` / `Dark`（设置页「界面」卡可切换，即时生效；旧配置无此键时默认 `Blue`） |
 | `ui.toast_enabled` | 识别成功提示弹窗总开关（`1` = 开，默认；`0` = 关闭后不再弹出。仅在 `ui.auto_copy=1` 且为 OCR 源时生效；旧配置无此键时默认开启） |
 | `ui.font_size` | 结果文本字号（范围 10~40，超范围自动钳制） |
 | `ui.tray_on_close` | 关闭时最小化到系统托盘（`1` = 开；`0` = 点「X」直接退出，下次启动生效） |
 | `ui.toast_duration_sec` | 识别成功提示弹窗持续秒数（`0` = 不弹；范围 0~10，超范围自动钳制） |
 | `ui.toast_font_size` / `ui.toast_font_size_line1` | 提示弹窗字号（范围 8~48，超范围自动钳制） |
-| `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；推荐 `512`；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效 |
-| `rec.refine` | onnx 低置信度二次识别开关（`1` = 开；默认 `0`），仅 onnx 引擎生效。**生效时机分模式**：GUI 设置页勾选即时生效；CLI/HTTP/DLL 启动时读取一次，运行中改配置需重启进程 |
+| `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 推荐（**2026-12-10 起默认**）；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效 |
+| `rec.refine` | onnx 低置信度二次识别开关（`1` = 开；**2026-12-10 起默认 `1`**），仅 onnx 引擎生效。**生效时机分模式**：GUI 设置页勾选即时生效；CLI/HTTP/DLL 启动时读取一次，运行中改配置需重启进程 |
 | `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别（范围 0.1~0.99，默认 `0.75`）。生效时机同 `rec.refine` |
-| `rec.enhance` | onnx 低置信块定向增强预处理开关（`1` = 开；默认 `0`）：二次识别的 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度场景准确率；需配合 `rec.refine=1`，仅 onnx 引擎生效。生效时机同 `rec.refine` |
-| `rec.intra_threads` | ORT 推理线程数（`0` = 自动/物理核数）；物理核多时设 `4~8` 可避免超线程争抢（实测 32 核机器 8 倍提速）；范围 1~256，需重启引擎 |
-| `rec.graph_opt` | ORT 图优化等级（`0` = 默认 ORT_ALL；`1` = 扩展 ORT_EXTENDED）；需重启引擎 |
+| `rec.enhance` | onnx 低置信块定向增强预处理开关（`1` = 开；**2026-12-10 起默认 `1`**）：二次识别的 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度场景准确率；需配合 `rec.refine=1`，仅 onnx 引擎生效。生效时机同 `rec.refine` |
+| `ai.refine_enabled` | 低置信块 AI 复核开关（`1` = 开；`0` = 关，**默认**；**2026-12-10 新增**）。开启后 onnx 主识别 + 二次识别之后置信度仍低于 `ai.refine_threshold` 的块裁成小图，一次性交给 AI 视觉模型重读并替换结果；复核块带 `reviewedByAI` 标记，状态栏与结果卡横幅提示复核块数。AI 是网络往返（秒级）且可能被幻觉改错，默认关闭；需 `ai.api_url` 已配置，仅 onnx 引擎生效。生效时机同 `rec.refine` |
+| `ai.refine_threshold` | AI 复核触发阈值：低于该值的块才送 AI（范围 0.1~0.99，默认 `0.9`；**2026-12-10 新增**）。刻意高于 `rec.refine_threshold`（0.75）——实测 onnx 对糊图「自信地错」，字符级错误的块置信度仍 >0.88，0.5 阈值零触发；0.9 才能覆盖「高置信但错」的硬块。复核块会标记「AI 已复核」+ 横幅提示，可人工核对。生效时机同 `rec.refine` |
+| `ai.refine_max_blocks` | 单次最多复核块数（范围 1~20，默认 `5`；**2026-12-10 新增**）。防止糊图一次送几十块，请求体与延迟失控；超出时按置信度取最低的 N 块。生效时机同 `rec.refine` |
+| `rec.intra_threads` | ORT 推理线程数（`0` = 自动，默认）。**2026-12-10 起自动模式按 `min(逻辑核数, 8)` 显式设置**（`resolveIntraThreads`）——ORT 默认按全部逻辑核建常驻线程池，高核机器上会拖垮 GUI 响应；显式配置的值（`1~256`）原样使用、不受上限 8 覆盖。需重启引擎 |
+| `rec.graph_opt` | ORT 图优化等级（`0` = ORT_ALL；`1` = 扩展 ORT_EXTENDED）。**2026-12-10 起默认 `1`**；需重启引擎 |
 | `paths.onnx_model_dir` | Onnx 模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
 | `paths.onnx_runtime` | Onnx `onnxruntime.dll` 路径（空时自动探测） |
 | `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled` | 外部入口开关（`1` = 开） |
@@ -324,7 +328,8 @@ else:
 | `external.http.token` | HTTP 服务访问令牌（≥8 位，非回环 bind 时必填，fail-closed；客户端经 `X-OCR-QF-Token` 头或 `?token=` 传递。传参优先级见 §5.1） |
 | `external.http.interactive_capture` | HTTP 交互式截图开关（`1` = 允许客户端触发服务器屏幕框选截图；默认 `0` 关闭。**第二步覆盖层接入的开关**，第一版无头抓屏不受此开关限制） |
 | `external.http.capture_timeout_sec` | 交互式截图等待用户框选的超时秒数（默认 `60`，合法域 `10~300`，超范围/非法值自动钳制回落；超时返回 `408`。仅 `interactive_capture=1` 时有意义） |
-| `external.http.no_window` | HTTP 服务控制台窗口隐藏开关（`1` = 隐藏黑色控制台窗口；默认 `0` 显示窗口）。仅影响下一次启动的服务进程——GUI「启动服务」按钮与统一入口 `--http` 转发都读此键；排查问题时临时关闭看窗口，或开 `diag.enabled=1` 写日志文件 |
+| `external.http.no_window` | HTTP 服务控制台窗口隐藏开关（`1` = 隐藏黑色控制台窗口；**默认 `1` 隐藏**，2026-12-10 起）。仅影响下一次启动的服务进程——GUI「启动服务」按钮与统一入口 `--http` 转发都读此键；排查问题时临时写 `0` 看窗口，或开 `diag.enabled=1` 写日志文件 |
+| `external.http.follow_ui` | HTTP 服务跟随 UI 同开同关（`1` = 服务随 GUI 启动自动拉起、随 GUI 关闭自动停止；**默认 `0` 不跟随**，2026-12-10 新增）。受 `external.http.enabled` 授权开关约束；自动启动走端口预检与去重，失败静默。不跟随时服务需手动点「启动服务」且 GUI 退出后存活。修改后对下一次 GUI 启动生效 |
 | `diag.enabled` | 诊断日志开关（`1` = 开；默认 `0`）。开启后写 exe 同目录 `OCR_qf_diagnose.log`，单文件超 2MB 自动轮转 |
 | `security.allow_invalid_cert` | TLS 证书校验放宽开关（`0` = 默认严格校验，防中间人截获 API key；`1` = 仅企业代理/自签场景放宽，只影响 HTTPS） |
 | `translate.*` / `ai.*` | 各翻译后端与 AI 服务商参数（URL / Key / 模型名） |
@@ -430,7 +435,7 @@ ocr_qf_http.exe [--port <n>] [--bind <ip>] [--token <t> | --token-file <p>] [--c
 > **令牌传参优先级**（高 → 低）：`--token-file` > 环境变量 `OCR_QF_HTTP_TOKEN` > `--token` > `config.ini` 的 `external.http.token`。
 > 令牌长度不足 8 位时拒绝启动（退出码 `2`）。启动日志打印实际生效的**来源**，不打印令牌本身。
 
-> **端口/地址/抓屏开关可在 GUI「外部入口」页修改**（`external.http.port` / `external.http.bind` / `external.http.interactive_capture` / `external.http.capture_timeout_sec` / `external.http.no_window`）；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置需重启服务。其中 `external.http.no_window=1` 可隐藏 HTTP 服务的黑色控制台窗口（服务仍后台运行，仅无窗口可看）。
+> **端口/地址/抓屏开关可在 GUI「外部入口」页修改**（`external.http.port` / `external.http.bind` / `external.http.interactive_capture` / `external.http.capture_timeout_sec` / `external.http.no_window` / `external.http.follow_ui`）；命令行 `--port` / `--bind` 显式传参时优先覆盖。改配置需重启服务。其中 `external.http.no_window=1`（**默认**）可隐藏 HTTP 服务的黑色控制台窗口（服务仍后台运行，仅无窗口可看）；`external.http.follow_ui=1` 可让服务随 GUI 同开同关（见 §5.1 配置表）。
 
 > **认证（fail-closed）**：`--bind` 为非回环地址（如 `0.0.0.0`）时必须提供令牌（`--token` 或 `external.http.token`，≥8 字符），否则服务拒绝启动（退出码 `2`）。请求经 `X-OCR-QF-Token` 头或 `?token=` 查询串携带令牌；`/health` 与 `OPTIONS` 豁免。无令牌/令牌错误回 `401`；并发连接超 16 回 `503`。
 

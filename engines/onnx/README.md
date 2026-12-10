@@ -127,7 +127,7 @@ det.tile_size > 0 且（宽 > 1200px 或 高 > 1200px）时启用
 
 | 超参 | 值 | 说明 |
 |---|---|---|
-| `det.tile_size`（配置） | `0`（默认关闭） | 分块边长；推荐 `512`；范围 64~4096，超范围自动钳制 |
+| `det.tile_size`（配置） | `512`（**2026-12-10 起默认开启**） | 分块边长；`0` = 关闭（整图检测）；范围 64~4096，超范围自动钳制 |
 | `kTileMin` | 64 | 分块最小边长 |
 | `kTileMax` | 4096 | 分块最大边长 |
 | `kTileMinDim` | 1200 | 触发门槛：图宽或高 > 1200px 才分块 |
@@ -154,9 +154,9 @@ rec.refine = 1 时启用
 
 | 超参 | 值 | 说明 |
 |---|---|---|
-| `rec.refine`（配置） | `0`（默认关闭） | 低置信度二次识别总开关；仅 onnx 引擎生效 |
+| `rec.refine`（配置） | `1`（**2026-12-10 起默认开启**） | 低置信度二次识别总开关；仅 onnx 引擎生效 |
 | `rec.refine_threshold`（配置） | `0.75` | 触发阈值；范围 0.1~0.99，超范围自动钳制 |
-| `rec.enhance`（配置） | `0`（默认关闭） | 低置信块定向增强预处理开关；需配合 `rec.refine=1`；提升模糊/低对比度/光照不均场景准确率 |
+| `rec.enhance`（配置） | `1`（**2026-12-10 起默认开启**） | 低置信块定向增强预处理开关；需配合 `rec.refine=1`；提升模糊/低对比度/光照不均场景准确率 |
 | `kRefineMinCropSide` | 20 | 块外接矩形任一边 < 20px 不放大（放大只会引入插值噪声） |
 | 放大倍数 | 2.0 | 低置信块 crop 中心扩展 2 倍后重新识别 |
 | CLAHE 参数 | clipLimit=2.0，tile 8×8 | `enhanceCrop()`：BGR→灰度→CLAHE→GRAY2BGR（模型输入形状不变） |
@@ -176,14 +176,14 @@ rec.refine = 1 时启用
 | `engine=Onnx` | 选用 onnx 引擎 | — |
 | `paths.onnx_model_dir` | 模型目录，需含 `det/det.onnx` 与 `rec/rec.onnx` | `assets/models/PP-OCRv6_tiny` |
 | `paths.onnx_runtime` | `onnxruntime.dll` 路径；**为空时按顺序探测**：`runtime/onnxruntime.dll` → `engines/onnx/runtime/onnxruntime.dll` → `onnxruntime.dll` | 空（自动探测） |
-| `det.tile_size` | 分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 推荐；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效（见 §3.4） | `0` |
-| `rec.refine` | 低置信度二次识别开关：`1` = 开；仅 onnx 引擎生效（见 §3.5） | `0` |
+| `det.tile_size` | 分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 默认（推荐）；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效（见 §3.4） | `512` |
+| `rec.refine` | 低置信度二次识别开关：`1` = 开（默认）；仅 onnx 引擎生效（见 §3.5） | `1` |
 | `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别；范围 0.1~0.99，超范围自动钳制 | `0.75` |
-| `rec.enhance` | 低置信块定向增强预处理开关：`1` = 开（crop 先灰度化 + CLAHE 再进 rec，提升模糊/低对比度场景准确率）；需配合 `rec.refine=1`，仅 onnx 引擎生效（见 §3.5） | `0` |
-| `rec.intra_threads` | ORT 推理线程数：`0` = 自动（ORT 默认=物理核数）；物理核多时设 `4~8` 避免超线程争抢；范围 1~256；**改后需重启引擎**（会话选项只在 CreateSession 时生效） | `0` |
-| `rec.graph_opt` | ORT 图优化等级：`0` = ORT_ALL（默认，基础算子融合/常量折叠）；`1` = ORT_EXTENDED（图分割等高级优化，首次编译开销略增）；**改后需重启引擎** | `0` |
+| `rec.enhance` | 低置信块定向增强预处理开关：`1` = 开（默认；crop 先灰度化 + CLAHE 再进 rec，提升模糊/低对比度场景准确率）；需配合 `rec.refine=1`，仅 onnx 引擎生效（见 §3.5） | `1` |
+| `rec.intra_threads` | ORT 推理线程数：`0` = 自动（默认，引擎按 `min(逻辑核数, 8)` 显式设置——高核机器不再铺满常驻线程拖垮 GUI）；显式值 `1~256` 原样使用；**改后需重启引擎**（会话选项只在 CreateSession 时生效） | `0` |
+| `rec.graph_opt` | ORT 图优化等级：`0` = ORT_ALL（基础算子融合/常量折叠）；`1` = ORT_EXTENDED（图分割等高级优化，首次编译开销略增，**2026-12-10 起默认**）；**改后需重启引擎** | `1` |
 
-> 数值配置（`det.tile_size` / `rec.refine_threshold` / `rec.intra_threads` / `rec.graph_opt`）的越界钳制由 `config/app_config.*` 的 `validateConfig()` 集中处理（load/save 两侧共用），单元测试 `validate_config_test`（52 断言）；本引擎只消费合法值。
+> 数值配置（`det.tile_size` / `rec.refine_threshold` / `rec.intra_threads` / `rec.graph_opt`）的越界钳制由 `config/app_config.*` 的 `validateConfig()` 集中处理（load/save 两侧共用），单元测试 `validate_config_test`（168 断言，含 `resolveIntraThreads` 归一）；本引擎只消费合法值。
 
 > onnx 直接在进程内加载 `det/rec.onnx`，无子进程开销。
 
@@ -206,8 +206,8 @@ rec.refine = 1 时启用
 - **冷启动**：onnx 冷启动约 308ms，无子进程管理开销。
 - **OCR 识别本身**：~150–250ms，识别本身不是瓶颈。
 - **常驻场景**：onnx 在 HTTP/DLL 常驻下复用引擎，单次识别 ~0.1–0.25s，无重复启动。
-- **CPU EP 线程数调优**：ORT 默认 intra-op 线程数 = 物理核数。物理核多（如 32 核）时超线程/频率争抢反而拖慢——实测 800×640 图，默认（32 线程）ocr ~381ms，设 `rec.intra_threads=4` 降至 ~56ms、`=8` 降至 ~49ms（**约 8 倍提速**）。推荐物理核 ≥16 的机器显式设 4~8。
-- **图优化等级**：`rec.graph_opt=1`（ORT_EXTENDED）对 PP-OCRv6_tiny 实测**无收益**（ocr 465→582ms，反而变慢），保持默认 0 即可；该优化对图结构复杂的大模型才可能见效。
+- **CPU EP 线程数调优**：ORT 默认 intra-op 线程数 = **逻辑核数**（2026-12-10 口径纠正，原表述「物理核数」有误），且该线程池随 `CreateSession` 创建后进程生命周期常驻——高核机器上 idle 也占满调度配额，表现为 GUI 卡顿。核多（如 32 核）时超线程/频率争抢还反而拖慢——实测 800×640 图，默认（32 线程）ocr ~381ms，设 `rec.intra_threads=4` 降至 ~56ms、`=8` 降至 ~49ms（**约 8 倍提速**）。现「自动」（0）已按 `min(逻辑核数, kAutoIntraThreadsCap=8)` 显式设置，高核机器无需再手动调；≤8 核机器行为不变。
+- **图优化等级**：`rec.graph_opt=1`（ORT_EXTENDED）对 PP-OCRv6_tiny 的旧实测为**无收益**（ocr 465→582ms，反而变慢）；该优化对图结构复杂的大模型才可能见效。⚠ 2026-12-10 起默认值已改为 1（用户要求默认开启扩展图优化），上述旧结论**尚未在新默认配置上复测**——若基准显示识别变慢，优先怀疑此项，可临时置 0 对照。
 
 > 具体数值来自 `ocr_qf_bench.exe` 实测（`--runs 3` 取平均/最快）；不同硬件/图片尺寸会有差异。
 

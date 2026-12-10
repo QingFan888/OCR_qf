@@ -2,6 +2,61 @@
 
 本项目遵循 [语义化版本](https://semver.org/)：`MAJOR.MINOR.PATCH`。
 
+## [未发布]
+
+### 新增
+
+- **低置信块 AI 复核：onnx 识别后仍低的块交 AI 视觉模型重读**（`config/app_config.{hpp,cpp}`、`engines/ai/ai_engine.{hpp,cpp}`、`app/ui/ui_flow_work.cpp`、`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_settings_page.cpp`、`app/ui/ui_recognize_page.cpp`、`core/types.hpp`、`config.example.ini`）：
+  - **动机**：onnx tiny 的弱项（手写体 40.1%、裁剪鲁棒性 44.8%、复杂版面）恰是 VLM 强项；`rec.refine` 已救过一轮，但「放大重识别后仍然低」的硬块仍需要更强的模型。定位是**低置信块的 AI 复核**，不是整体准确率提升（那要靠模型档位与评测集）。
+  - **触发条件**：`ai.refine_enabled=1`（**默认关**——网络往返秒级且可能被幻觉改错）+ `ai.api_url` 已配置 + 当前是 onnx 引擎 + 存在置信度低于 `ai.refine_threshold`（默认 0.9，刻意高于 refine 的 0.75——实测 onnx 对糊图「自信地错」，字符级错误的块置信度仍 >0.88，0.5 阈值零触发）的块。
+  - **流程**：筛块（超过 `ai.refine_max_blocks`，默认 5，时按置信度升序取最低的 N 块）→ `cv::imdecode` 原图 + 按块外接矩形裁小图（外扩 4px 边距防 det 框贴边切字）→ `AIEngine::recognizeRegions` **一次请求**携带全部图片（OpenAI 兼容多模态数组，图片按「图 1/图 2...」编号）→ 模型按「编号. 文本」逐行输出 → 解析按行首编号匹配，缺行视为空串。
+  - **替换策略（关键决策）**：AI vision 接口 `confidence` 恒 0，现有 refine 的「更可信才替换」规则对 AI 结果**永远换不进去**——故改为**无条件替换**，但块标记 `reviewedByAI` + `confidence` 置 0（无置信度语义），状态栏追加「AI 复核 N 块」，结果卡额外渲染蓝色横幅「✦ 已用 AI 复核 N 个低置信块并替换结果，AI 可能出错，建议人工核对」（蓝色系与黄色警示区分：复核是「已处理、请核对」，警示是「结果可疑」）。幻觉风险下用户必须能看出哪些块是 AI 改的——这是无条件替换的安全网。
+  - **失败不阻断**：AI 复核失败（网络/超时/无 content）保留 onnx 结果，状态栏提示「AI 复核失败: <原因>」，主流程继续。
+  - **设置页**：「AI 识别」卡新增「低置信块 AI 复核」复选框 + 触发阈值（0.1~0.99，默认 0.9）+ 块数上限（1~20，默认 5）两个输入框（`addClampedInput`，钳制复用 `clampRefineThreshold` / 新增 `clampAiRefineMaxBlocks`）。
+  - **测试**：`validate_config_test` 新增 case23（22 断言：默认值 / 缺键保持默认 / 正常解析 / 阈值越界钳制 / 非法文本回落 / 块数钳制 / 纯函数直测 / 落盘与 round-trip / 开关关落盘）。累计 **203 断言**。
+  - **影响面**：仅 GUI 编排层；CLI/HTTP/DLL 通道不经过 `doWork`，不受影响（将来若普及需把逻辑下沉到引擎层）。`OcrBlock` 新增 `reviewedByAI` 字段默认 false，onnx/翻译/session 路径零感知。
+- **AI 引擎无文字图处理：system prompt 加 `NULL` 哨兵指令 + 引擎侧精确判定**（`engines/ai/ai_engine.cpp`、`app/ui/ui_flow_work.cpp`）：
+  - **问题**：reasoning 模型（实测本地部署的推理型视觉模型）在无文字图上**不会输出空串，而是描述图片**——旧 prompt 下 5/5 全部返回「There is no text to recognize in this image.」「（无文字）」「No text」这类元叙述，被引擎当 OCR 文本原样上屏；且 AI vision 接口 `confidence` 恒 0，低置信度警示也挡不住。
+  - **方案演进（两条更"聪明"的路都不可靠，实测否决）**：① 只加「无文字则输出空字符串」→ 5 轮 5 种花样（`⚗` / `null` / ` ```{}``` ` / `Empty.` / `Empty string`），模型根本不守模糊指令；② 引擎侧做元叙述启发式过滤（正则 + 元词占比）→ 29 样本反复误判，`I need to buy milk`、`TEXT`、`No text on the label...` 全被误杀，纯启发式不可靠。
+  - **落地方案**：system prompt 改为「输出图中识别文本，原样照抄；不解释、不描述图片；**若无可读文字，输出 exactly: `NULL`**」。给模型一个**精确可判定**的目标，比「留空」可靠得多。引擎侧对 `content` 做 trim + 大小写不敏感的**精确全等**判定（非 contains / 非正则），命中则返回 `ok=true` + 空 blocks——无文字不是错误，与 onnx 引擎检不出 block 的语义一致。实测 **8/8 全对**：泄漏图 5/5 输出 `NULL`，有字图 3/3 正确识别；纯白图边界同样正确。
+  - **顺带修 `max_tokens` 截断的报错语义**：`content` 为空时区分两种成因——`finish_reason=length`（思维链耗尽预算，实测 `max_tokens=20` 时 content=0 / reasoning=101）报「AI 响应被截断（max_tokens 不足，思维链耗尽预算）」，其他情况仍报「AI 响应无 content」。引擎硬编码 2000 通常够用，但用户改小后会撞上前者。
+  - **状态栏提示**：OCR 源（0=截图 / 1=剪贴板图）识别成功但文本为空时，状态追加「| 未识别到文字」——否则只显示「完成」，用户会以为识别出了空内容或程序出错。剪贴板文字源（2）不加此提示：空串是用户给的内容，不是识别结果。
+  - **影响面**：仅 AI 引擎；onnx / translate / core 均未触及。下游对空 blocks 本就安全（`session.cpp` 的 `fillConfidence` 与 `ui_flow_work.cpp` 均有 `!blocks.empty()` 守卫）。
+
+- **AI 设置卡精简：删除「服务商」5 段选择（`ai.provider` 废弃）+ 翻译 OnlineApi 后端模型名独立成键**（`config/app_config.{hpp,cpp}`、`app/ui/ui_settings_page.cpp`、`engines/translate/translators.cpp`、`config.example.ini`、`README.md`、`docs/USAGE_GUIDE.md`）：
+  - **`ai.provider` 是死配置，已删除**：原分段选择 `OpenAI / Doubao / Kimi / Zhipu / Ollama`（键 `ai.provider`）给用户「要为不同厂商做适配」的心理暗示，但全项目**没有任何消费点**读 `cfg_.ai_provider`——`engines/ai/ai_engine.cpp` 构造的请求体就是标准 OpenAI chat completions 格式（`model` + `messages` + `image_url`），而这 5 家全部提供 OpenAI 兼容接口，选哪家运行时行为完全一致。厂商差异早已被 `ai.api_url` / `ai.api_key` / `ai.model` 三件套吸收。删除枚举 `AiProvider`、`strToAiProvider` / `aiProviderToStr`、设置页分段控件与落盘行；「AI 识别」卡从 4 个控件瘦到 3 个（URL / Key / 模型名）。
+  - **兼容性**：旧 config.ini 残留的 `ai.provider=xxx` 行落到 `loadConfig` 的「无匹配键」路径（if-else 链尾无 else），**静默忽略、不报错**，与历史上废弃的 tiny/paddle 路径键行为一致；下次 `saveConfig` 整份重写时自然抹掉，无需迁移代码。**特意没有**为它单加空分支——那会传递「此键仍受支持」的错误信号；也没打 `diag::log`，因为 `config/` 是底层库（CLI/HTTP/DLL 都链接），`app/diag_log.hpp` 在 GUI 层，反向依赖破坏分层，且 diag 开关此时尚未由配置启用。
+  - **修翻译 OnlineApi 借用 `ai.model` 的 bug**：`OnlineApiTranslator::translate` 此前传 `cfg_.ai_model` 当模型名，但翻译卡的 OnlineApi 分支**只暴露 URL 和 Key，没有模型名输入框**——用户在 AI 卡填的视觉模型名（如 `qwen2.5-vl`）会被悄悄拿去翻译文本，要么失败要么输出乱码，且用户无处可改。对比 LocalHttp（`local_http_model`）与 LlamaCpp（`llamacpp_model`）都有各自字段，只有 OnlineApi 是借的。现新增 `translate.online_api_model` 键 + 翻译卡「翻译模型名」输入框，与另两个后端对称；**为空时回落借 `ai.model`**（旧 config.ini 无此键 → 行为不变，升级不炸）。
+  - **测试**：`validate_config_test` 新增 case22（13 断言：默认空值 / 废弃键不 fail loadConfig / 其余键仍解析 / 5 个历史值全部静默忽略 / `online_api_model` 解析含 trim / 缺键保持空 / 落盘含新键且**不再含** `ai.provider` / `ai.model` 未受牵连 / round-trip / 空串 round-trip）；新增 `readAll()` 辅助函数读回整个文件做「落盘文本含/不含某键」断言。累计 **181 断言**。
+  - **文档**：`config.example.ini`（废弃说明 + 新键）、`README.md`（功能清单双引擎描述 + 配置键表）、`docs/USAGE_GUIDE.md`（§引擎表 + 设置页描述 + 配置表）同步。
+- **默认设置调整：识别后自动复制开 / 翻译关 / 分块检测开 / 二次识别开 / 增强预处理开 / 扩展图优化开**（`config/app_config.hpp`、`config.example.ini`、`docs/USAGE_GUIDE.md`、`docs/ARCHITECTURE.md`）：
+  - `ui.auto_copy` `0 → 1`：使用姿势是「截一块 → 拿去别处粘贴」，自动复制省掉手动点按钮；
+  - `translate.enabled` `1 → 0`：翻译走 MyMemory 免费接口（每日配额 + 依赖外网），默认关闭避免被动吃网络往返；需要时在「设置 → 翻译参数」卡勾选；
+  - `det.tile_size` `0 → 512`、`rec.refine` `false → true`、`rec.enhance` `false → true`、`rec.graph_opt` `0 → 1`：四项均为「准确率优先」路径——分块只在大图（宽/高 > 1200px）触发、二次识别与增强只作用于低置信块（高置信块直通零开销），速度代价可控。
+  - **兼容性**：旧 config.ini 显式写旧值（如 `ui.auto_copy=0`）时**按文件值解析**，用户选择优先于新默认；键缺失时才落到新默认（`loadConfig` 逐键解析，无「整份覆盖」逻辑）。`config.example.ini` 同步全部新默认值与说明，`README.md` 功能清单与配置键表同步（含 `rec.graph_opt` 新默认下的实测待复测提示）。
+  - **测试**：`validate_config_test` 新增 case21（17 断言：8 个新默认值 + 旧配置缺键保持新默认 + 显式旧值优先 + round-trip + `resolveIntraThreads` 6 断言）。
+- **推理线程数「自动」模式归一到上限 8（方案 A）**（`config/app_config.{hpp,cpp}`、`engines/onnx/ort_lifecycle.cpp`、`docs/ARCHITECTURE.md` §6.4）：
+  - **根因**：`rec.intra_threads=0`（自动）时 ORT 按**全部逻辑核数**建 intra-op 线程池，且该线程池随 `CreateSession` 创建后**进程生命周期常驻**——idle 也占满调度配额与内存带宽，核多的机器（如 32 核）上表现为「GUI 明显卡顿、其他程序抢不到核」。
+  - **方案**：新增纯函数 `resolveIntraThreads(v)`——`v > 0` 原样返回（尊重用户显式配置，不被上限覆盖）；`v == 0` 归一到 `min(逻辑核数, kAutoIntraThreadsCap=8)`。onnx 引擎 `start()` 用它替换原来的 `cfg.rec_intra_threads` 直接赋值，故传给 ORT 的 `SetIntraOpNumThreads` 恒 > 0。逻辑核数取 `std::thread::hardware_concurrency()`（与 ORT 默认口径一致），取不到时回落 cap。
+  - **取值依据**：4~8 是 ORT 在「小模型 + 中等 batch」OCR 上的甜点区（实测 32 核机器 4 线程比默认 32 线程快约 8 倍）；上限 8 → 高核机器不再无谓铺线程，≤8 核机器行为完全不变。
+  - **语义不变**：`cfg.rec_intra_threads` 与 GUI 输入框仍显示用户原值（0=自动），归一只影响「实际传给 ORT 的值」；`clampIntraThreads`（0=自动，1~256）不变。
+- **设置页「应用」卡新增「退出」按钮 + 托盘「退出」改走应用层收尾通道**（`app/ui/ui_settings_page.cpp`、`app/ui/ui_flow.{hpp,cpp}`、`app/tray.cpp`、`app/main.cpp`、`app/ui/ui_clipboard.cpp`、`docs/ARCHITECTURE.md`、`docs/USAGE_GUIDE.md`）：
+  - **「退出」按钮**（`btn_exit`，图标 `0xF2F5` power-off）：位于「重启」按钮正下方，语义为「保存配置 → 关闭常驻引擎 → 释放单实例互斥体 → `ExitProcess(0)`」，**不启动新进程**（与「重启」的唯一区别）。忙碌保护与 `restartApp` 同款（`g_busy` 为 true 时拒绝并提示「识别进行中，请等待完成后再退出」），保存走 `flushConfigSave` + `saveConfig` 双保险。新增 `exitApp(AppState&)`（`app/ui/ui_flow.cpp`）承载该流程，`restartApp` 保持不变。
+  - **托盘「退出」改走自定义通道**：此前托盘菜单「退出」置位 `g_tray.exitRequested`，由 SDK 主循环消费后走 `glfwSetWindowShouldClose` 的**正常关窗路径**——该路径不会执行「保存配置 + 关引擎 + 释放互斥体」三步收尾，且托盘隐藏态下主循环在 `glfwWaitEventsTimeout` 空转、关窗时机不可控。现新增 `g_exitRequested` atomic 标志与 `eui_tray_consume_exit_requested()` / `eui_tray_peek_exit_requested()` 桥接（shadow 掉 SDK 同名符号）：托盘窗口过程置位 → 刷新线程 peek 驱动 `requestUpdate` → `compose`（UI 线程）consume 并调 `exitApp()`。`g_tray.exitRequested` 字段保留但不再被置位。
+  - **文档**：`docs/ARCHITECTURE.md`（文件职责表 + §3.3 补「应用退出」）、`docs/USAGE_GUIDE.md`（设置页描述 + 交互流程第 10 条改为「应用重启 / 退出」）同步。
+- **HTTP 服务「跟随 UI 同开同关」开关 + 控制台窗口默认隐藏**（`config/app_config.*`、`app/main.cpp`、`app/ui/ui_external_page.cpp/.hpp`、`config.example.ini`、`docs/USAGE_GUIDE.md`）：
+  - **`external.http.follow_ui`**（bool，默认 `0`=不跟随，保持现状）：开启后 HTTP 服务随 GUI 启动而自动启动、随 GUI 关闭而停止。挂点在 `dslAppConfig()` 的 `onStart`（主窗口初始化后、首次 compose 前）与 `onShutdown`（UI 线程退出）两个 SDK 钩子上。由于 `onStart` 早于 compose 里的 `loadConfig`（state 尚未建立），两个钩子都**直接从 config.ini 读键**（新增 `readIniBoolEarlyDefault` / `readIniStringEarly`），不依赖 AppState，保持对称且无生命周期耦合。自动启动走与 GUI「启动服务」按钮相同的三道防线：端口预检（`isPortAvailable`）、`processRunning` 去重（已在运行则跳过）、`startHttpService` 失败静默（`diag::log`，不打扰用户）。受 `external.http.enabled` 授权开关约束——授权关闭时不自动起服务。GUI 关闭时仅停止跟随模式起的服务（手动启动的非跟随服务不停）。
+  - **`external.http.no_window` 默认值 `0` → `1`**（2026-12-10 起默认隐藏控制台窗口）：服务后台运行无需看窗口；旧配置显式写 `0` 时仍显示窗口（尊重用户选择）。GUI 复选框语义相应反转为「**显示** HTTP 服务控制台窗口」（默认不勾选=隐藏，勾选=显示），更符合直觉。
+  - **UI**：「外部入口」页 HTTP 卡片新增「服务跟随 UI 同开同关」复选框（`addCheckboxWithTip`，onChange 写 `live.cfg` + `saveConfig`）；「隐藏窗口」复选框改名为「显示窗口」并反转语义。
+  - **配置层新增两个早期读取函数**：`readIniBoolEarlyDefault(path, key, defaultVal)`（键缺失返回调用方默认值，区别于 `readIniBoolEarly` 的「缺失→true」——用于默认关闭的开关，避免旧配置被误判）与 `readIniStringEarly(path, key, fallback)`（读字符串值，供端口预检）。
+  - **测试**：`validate_config_test` 新增 case19（follow_ui 6 断言）与 case20（早期读取函数 6 断言），case18 更新为 no_window 默认 true；累计 146 断言。验证：全量构建零 error / 零 `/W4` 警告，validate_config_test 0 failure，ctest 全过。
+  - **文档**：`config.example.ini` 与 `docs/USAGE_GUIDE.md`（外部入口页描述 + 配置键列表 + 配置表 + HTTP 章节说明）同步新键与 no_window 默认值变化。
+
+### 修复
+
+- **全项目回调悬垂引用排查 + 清理一处隐患捕获**（`app/ui/ui_external_page.cpp`）：承接上一条 `addInput` 闪退修复，对全部跨帧事件回调（`onClick`/`onChange` 等 27 处）与 `std::thread` 捕获（6 处）逐一核实捕获列表的 `&` 前缀与被捕获对象来源。结论：`&live`/`&st`/`&field` 均为 `ui.state<AppState>` 引用或 `AppState` 成员（跨帧稳定，安全）；`clampFn`/`onToggle`/`avail`/`stPtr`/`doRefresh` 均为**值捕获**（安全）。唯一问题：`ui_external_page.cpp` 的 `btnStart.onClick` 捕获了 `&ext`，而 `ext` 是本页 `detectExternal()` 返回的**栈上局部值**——回调体当前未使用 `ext`（不崩），但捕获栈对象引用属隐患（将来若有人往回调里加 `ext.xxx` 即悬垂，编译器不提醒）。已移除该无用捕获并加注释说明。验证：GUI 全量构建零 error / 零 `/W4` 警告，ctest 19/19，`OCRQF_SELFTEST=1` 自检退出码 0。
+- **设置页所有文本输入框「输入即闪退」**（`app/ui/ui_widgets.cpp` `addInput`）：用户在 AI 识别卡片（或 onnx 模型目录、MyMemory 邮箱等任一文本框）里输入内容立刻闪退，弹出 Windows 错误对话框。根因是 **`ctx` 悬垂引用**——`addInput` 的 `onChange` lambda 按引用捕获了 `const SetCtx& ctx`，而 `ctx` 是 `renderSettingsPage` 栈上的局部对象；EUI-NEO 是 retained-mode，`onChange` 存进 Element 后跨帧存活，用户真正敲键盘时 `ctx` 早已析构，回调读写释放的栈内存（`ctx.refresh` / `ctx.st`）→ 闪退。这与 2026-12-08 修复的数值框闪退（`settings_input.hpp` 记录的悬垂引用）是**同一类根因**，但当时只修了 `addClampedInput`（改用 `ctx.st` 指针），漏掉了 `addInput`。修复：compose 期把回调真正用到的两个值取出按值捕获——`AppState* stPtr = ctx.st`（活在 `Ui::StateStore`，跨帧稳定）与 `bool doRefresh = ctx.refresh`；`field` 本身是 `AppState` 成员（`std::string&`），引用跨帧有效，维持引用捕获。**影响范围**：设置页/识别页共 14 个 `addInput` 输入框全部存在此缺陷（AI URL/Key/模型名、onnx 模型目录/runtime、MyMemory 邮箱、在线/本地 API、llama.cpp 等），一次修复全部治好。验证：GUI 全量构建零 error / 零 `/W4` 警告，ctest 19/19，`OCRQF_SELFTEST=1` 启动自检退出码 0 无崩溃。
+
 ## [v1.0.5] - 2026-12-09
 
 ### 新增

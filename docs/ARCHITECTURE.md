@@ -53,19 +53,19 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 | 分组 | key | 说明 |
 |---|---|---|
-| 引擎 | `engine`、`ai.provider`、`paths.*` | 引擎选择与路径（相对路径按 exe/DLL 目录解析） |
+| 引擎 | `engine`、`paths.*` | 引擎选择与路径（相对路径按 exe/DLL 目录解析）。⚠ `ai.provider` 已于 2026-12-10 删除——5 家服务商全走 OpenAI 兼容接口，该键无消费点，厂商差异由 `ai.api_url` / `ai.api_key` / `ai.model` 表达 |
 | 翻译 | `translate.*` | 后端选择 + 各后端参数（URL/Key/模型） |
-| 界面 | `ui.*` | `auto_copy` / `toast_enabled` / `font_size` / `tray_on_close` / `toast_*` |
-| 检测 | `det.tile_size` | onnx 分块检测块大小（0=关闭，推荐 512，64~4096） |
-| 识别 | `rec.refine`、`rec.refine_threshold`、`rec.enhance` | onnx 低置信度二次识别开关（默认关）与阈值（默认 0.75，0.1~0.99）；二次识别 crop 的灰度化 + CLAHE 增强预处理开关（默认关，需配合 `rec.refine=1`） |
-| 性能 | `rec.intra_threads`、`rec.graph_opt` | onnx 会话选项：推理线程数（0=自动）与图优化等级（0=ORT_ALL，1=ORT_EXTENDED）；改后需重启引擎 |
+| 界面 | `ui.*` | `auto_copy`（默认开）/ `toast_enabled` / `font_size` / `tray_on_close` / `toast_*` |
+| 检测 | `det.tile_size` | onnx 分块检测块大小（默认 512，0=关闭，64~4096） |
+| 识别 | `rec.refine`、`rec.refine_threshold`、`rec.enhance` | onnx 低置信度二次识别开关（默认开）与阈值（默认 0.75，0.1~0.99）；二次识别 crop 的灰度化 + CLAHE 增强预处理开关（默认开，需配合 `rec.refine=1`） |
+| 性能 | `rec.intra_threads`、`rec.graph_opt` | onnx 会话选项：推理线程数（0=自动，归一到 min(逻辑核数, 8)）与图优化等级（默认 1=ORT_EXTENDED）；改后需重启引擎 |
 | 外部入口 | `external.*` | CLI/HTTP/DLL 开关 + HTTP 端口/绑定地址/访问令牌（`external.http.token`，非回环 bind 时必填，fail-closed）+ **抓屏开关与超时**（`external.http.interactive_capture` 默认关、`external.http.capture_timeout_sec` 默认 60 秒，合法域 10~300，2026-12-09 新增，为第二步覆盖层接入预留） |
 | 安全 | `security.allow_invalid_cert` | TLS 证书校验放宽开关（默认 `0`=严格校验；`1` 仅企业代理/自签场景，只影响 HTTPS。P0-SEC1 修复：旧代码无条件忽略证书错误） |
 | 诊断 | `diag.enabled` | 诊断日志开关（默认 `0`=关）。开启后写 `OCR_qf_diagnose.log`，单文件超 2MB 自动轮转（P2-5） |
 
 > **路径不污染原则**（见 `docs/decisions-engine-path.md`）：`cfg` 保留**原始相对值**；仅在真正需要绝对路径处（引擎可用性检测、`doWork` 启动引擎）用 `resolvedEnginePaths()` 临时解析。`saveConfig` 永远写相对值，config.ini 不被绝对路径污染，目录搬迁后仍可用。
 
-> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、`ui.font_size` 10~40、`ui.toast_duration_sec` 0~10、`ui.toast_font_size*` 8~48、`external.http.capture_timeout_sec` 10~300，NaN 回落默认），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（134 断言，2026-12-09 新增抓屏超时钳制 17 例）。
+> **校验集中化**：`validateConfig(AppConfig&)` 统一钳制全部数值范围（`det.tile_size` 0/64~4096、`rec.refine_threshold` 0.1~0.99、`rec.intra_threads` 0/1~256、`rec.graph_opt` 0/1、`ui.font_size` 10~40、`ui.toast_duration_sec` 0~10、`ui.toast_font_size*` 8~48、`external.http.capture_timeout_sec` 10~300，NaN 回落默认），`loadConfig` 末尾与 `saveConfig` 落盘前各调用一次；设置页手动 onChange 也改调同一套 clamp 函数，保证 GUI/CLI/HTTP/DLL 与落盘行为一致，config.ini 永远合法。单元测试 `validate_config_test`（181 断言，2026-12-10 累计新增 no_window / follow_ui / 早期读取 / 默认值调整 / 线程数归一 / `ai.provider` 废弃与 `online_api_model` 各例）。
 >
 > **配置不入库**（2026-12-08，P2-SEC3）：`config.ini` 含 API key 敏感字段，已从 git 跟踪移除（`.gitignore` 忽略 `/config.ini`），仓库只保留 `config.example.ini` 模板；历史提交从未包含非空 key，无泄露记录。
 
@@ -79,12 +79,12 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 | 文件 | 职责 |
 |---|---|
-| `app/main.cpp` | 入口：`dslAppConfig`（托盘开关读取、单实例互斥体 + `releaseInstanceMutex()`）、`compose` 骨架、侧边栏、三个 `renderXxxPage()` 分派、托盘重启请求消费 |
+| `app/main.cpp` | 入口：`dslAppConfig`（托盘开关读取、单实例互斥体 + `releaseInstanceMutex()`）、`compose` 骨架、侧边栏、三个 `renderXxxPage()` 分派、托盘重启/退出请求消费 |
 | `app/launcher.cpp` | 统一入口 `OCR_qf.exe`：默认 GUI，`--cli` / `--http` 用 `CreateProcessW` 转发（透传 stdout/退出码） |
-| `app/tray.cpp` | 自写 Win32 系统托盘（`NIF_MESSAGE` 回调模式，中文菜单「显示/重启/退出」，左键恢复），shadow 掉 SDK 内置托盘；`g_restartRequested` atomic 标志 + `eui_tray_consume/peek_restart_requested()` C 桥接 |
+| `app/tray.cpp` | 自写 Win32 系统托盘（`NIF_MESSAGE` 回调模式，中文菜单「显示/重启/退出」，左键恢复），shadow 掉 SDK 内置托盘；`g_restartRequested` / `g_exitRequested` 两个 atomic 标志 + `eui_tray_consume/peek_restart_requested()` / `eui_tray_consume/peek_exit_requested()` C 桥接 |
 | `app/screen_capture.{hpp,cpp}` | 屏幕截图 + 框选覆盖窗（支持取消）；选区外暗化系数 `kDim = 150` |
 | `app/ui/ui_state.{hpp,cpp}` | `AppState` / `RenderState`、状态锁 `g_stateMtx`、引擎缓存 `g_engine`、配置加载、`engineAvailable` 检测、阈值常量 |
-| `app/ui/ui_flow.{hpp,cpp}` | `runFlow` / `doWork`（OCR 主流程）、`restartApp()`（保存配置/关引擎/释放互斥体/启新进程/退出旧进程）、剪贴板、Toast 弹窗、刷新线程 |
+| `app/ui/ui_flow.{hpp,cpp}` | `runFlow` / `doWork`（OCR 主流程）、`restartApp()`（保存配置/关引擎/释放互斥体/启新进程/退出旧进程）、`exitApp()`（保存配置/关引擎/释放互斥体/退出，2026-12-10 新增）、剪贴板、Toast 弹窗、刷新线程 |
 | `app/ui/ui_theme.{hpp,cpp}` | 语义化主题系统：`UiThemeName`（6 套配色枚举）、`UiTheme`/`UiPalette`/`ThemeColor`/`ToastColors`（应用自有颜色类型，**不依赖 SDK 头**，见 §3.4）、`resolveUiTheme()`、名称↔字符串互转 |
 | `app/ui/ui_names.hpp` | 引擎/后端/输入源名称表（`inline constexpr`） |
 | `app/ui/ui_widgets.{hpp,cpp}` | 通用构件：`addCard` / `addInfo`（ⓘ 提示浮层）/ `addInput` / `addCheckboxWithTip`、`Style`、`SetCtx` |
@@ -106,7 +106,8 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 
 - **单实例**：`dslAppConfig()`（SDK 最早可控注入点）用命名互斥体 `Local\OCR_QF_SingleInstance` 检测；已有实例时按窗口标题前缀 `OCR QF` 找到并激活，新进程 `ExitProcess(0)`。
 - **托盘**：`ui.tray_on_close=1`（默认）时点「X」缩进托盘，托盘右键「退出」才退出；开关在**下次启动**生效（SDK 在窗口/托盘初始化前读取）。右键菜单为「显示 / **重启** / 退出」。
-- **应用重启**（`restartApp()`，`app/ui/ui_flow.cpp`）：设置页「应用」卡按钮与托盘菜单「重启」共用同一入口。时序：保存配置（`saveConfig` 落盘）→ 关闭常驻引擎（`g_engine->stop()` + reset）→ `releaseInstanceMutex()`（`CloseHandle`，命名互斥体最后一个句柄关闭即销毁）→ `CreateProcess` 启动新进程（`--gui`）→ `app::shutdown()` 退出旧进程。**关键时序**：互斥体释放必须先于启动新进程，否则新进程会误判「已有实例」而激活旧窗口后自杀；释放后新进程走「新实例」分支正常启动，不执行窗口枚举。托盘侧：窗口过程置位 `g_restartRequested` → 刷新线程 `eui_tray_peek_restart_requested()` 驱动 `requestUpdate` → `compose`（UI 线程）`eui_tray_consume_restart_requested()` 消费并调 `restartApp()`——绕开 SDK 主循环只认 Show/Exit 的限制，保证重启在 UI 线程执行。
+- **应用重启**（`restartApp()`，`app/ui/ui_flow.cpp`）：设置页「应用」卡按钮与托盘菜单「重启」共用同一入口。时序：保存配置（`saveConfig` 落盘）→ 关闭常驻引擎（`g_engine->stop()` + reset）→ `releaseInstanceMutex()`（`CloseHandle`，命名互斥体最后一个句柄关闭即销毁）→ `CreateProcess` 启动新进程（`--gui`）→ `ExitProcess(0)` 结束旧进程。**关键时序**：互斥体释放必须先于启动新进程，否则新进程会误判「已有实例」而激活旧窗口后自杀；释放后新进程走「新实例」分支正常启动，不执行窗口枚举。托盘侧：窗口过程置位 `g_restartRequested` → 刷新线程 `eui_tray_peek_restart_requested()` 驱动 `requestUpdate` → `compose`（UI 线程）`eui_tray_consume_restart_requested()` 消费并调 `restartApp()`——绕开 SDK 主循环只认 Show/Exit 的限制，保证重启在 UI 线程执行。
+- **应用退出**（`exitApp()`，2026-12-10 新增）：设置页「应用」卡「退出」按钮与托盘菜单「退出」共用同一入口。时序与重启前三步一致：保存配置 → 关闭常驻引擎 → `releaseInstanceMutex()` → `ExitProcess(0)`，**不启动新进程**。托盘侧走独立的 `g_exitRequested` 标志（`eui_tray_consume/peek_exit_requested()`），而非 SDK 主循环的 Exit 通道——SDK 的 Exit 消费后走 `glfwSetWindowShouldClose` 正常关窗路径，会跳过「保存配置 + 关引擎 + 释放互斥体」三步收尾；走应用层通道保证退出前配置已落盘、引擎已释放、互斥体已归还。两者共用忙碌保护（`g_busy` 为 true 时拒绝并提示）。
 
 ### 3.4 语义化主题系统（`app/ui/ui_theme.*`）
 
@@ -212,7 +213,7 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 
 | 常量 | 值 | 说明 |
 |---|---|---|
-| `det.tile_size`（配置） | 0（默认关闭） | 分块边长；推荐 512；范围 64~4096，超范围钳制 |
+| `det.tile_size`（配置） | 512（2026-12-10 起默认开启） | 分块边长；0 = 关闭（整图检测）；范围 64~4096，超范围钳制 |
 | `kTileMin` | 64 | 分块最小边长（小于则不分块） |
 | `kTileMax` | 4096 | 分块最大边长 |
 | `kTileMinDim` | 1200 | 触发门槛：图宽或高 > 1200px 才分块 |
@@ -226,9 +227,9 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 
 | 常量 | 值 | 说明 |
 |---|---|---|
-| `rec.refine`（配置） | false（默认关闭） | 低置信度二次识别总开关 |
+| `rec.refine`（配置） | true（2026-12-10 起默认开启） | 低置信度二次识别总开关 |
 | `rec.refine_threshold`（配置） | 0.75 | 触发阈值；范围 0.1~0.99，超范围钳制 |
-| `rec.enhance`（配置） | false（默认关闭） | 低置信块定向增强预处理开关：二次识别 crop 先灰度化 + CLAHE 再进 rec；需配合 `rec.refine=1`，高置信块不受影响 |
+| `rec.enhance`（配置） | true（2026-12-10 起默认开启） | 低置信块定向增强预处理开关：二次识别 crop 先灰度化 + CLAHE 再进 rec；需配合 `rec.refine=1`，高置信块不受影响 |
 | `kRefineMinCropSide` | 20 | 块外接矩形任一边 < 20px 不放大（放大只会引入插值噪声） |
 | 放大倍数 | 2.0 | 低置信块 crop 中心扩展 2 倍后重新透视识别 |
 | CLAHE 参数 | clipLimit=2.0，tile 8×8 | `enhanceCrop()`：BGR→灰度→CLAHE 对比度增强→GRAY2BGR 回 3 通道（模型输入形状不变） |
@@ -247,11 +248,14 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 
 | 配置 | 值 | 说明 |
 |---|---|---|
-| `rec.intra_threads`（配置） | 0（自动） | ORT intra-op 线程数；0 = 不设置（默认=物理核数）；1~256；**需重启引擎** |
-| `rec.graph_opt`（配置） | 0（ORT_ALL） | 图优化等级；1 = ORT_EXTENDED；**需重启引擎** |
+| `rec.intra_threads`（配置） | 0（自动） | ORT intra-op 线程数；0 = 自动（**2026-12-10 起按 `min(逻辑核数, kAutoIntraThreadsCap=8)` 显式设置**，见 `resolveIntraThreads`）；1~256 显式值原样使用；**需重启引擎** |
+| `rec.graph_opt`（配置） | 1（ORT_EXTENDED，2026-12-10 起默认） | 图优化等级；0 = ORT_ALL；**需重启引擎** |
+| `kAutoIntraThreadsCap` | 8 | 「自动」线程数的硬上限（`config/app_config.hpp`）：ORT 默认按全部逻辑核建**常驻** intra-op 线程池，高核机器上拖垮 GUI 响应；自动模式归一到 min(逻辑核数, 8)，显式配置不受此限 |
 | 内存模式优化 | 始终启用 | `EnableMemPattern`：输入 shape 相同时复用内部内存分配（rec 固定 H=48 受益） |
 
-> 实测（32 核机器，800×640 图）：默认 32 线程 ocr ~381ms；设 4 线程 ~56ms、8 线程 ~49ms（约 8 倍提速，避免超线程/频率争抢）。ORT_EXTENDED 对 PP-OCRv6_tiny 无收益（465→582ms），保持 0。会话选项只在 `CreateSession` 时生效，与 refine 的「即时生效」不同。
+> 实测（32 核机器，800×640 图）：默认 32 线程 ocr ~381ms；设 4 线程 ~56ms、8 线程 ~49ms（约 8 倍提速，避免超线程/频率争抢）——这是 `kAutoIntraThreadsCap=8` 的取值依据。会话选项只在 `CreateSession` 时生效，与 refine 的「即时生效」不同。
+>
+> ⚠ `graph_opt` 默认值 2026-12-10 起改为 1（ORT_EXTENDED，用户要求默认开启）。当时「对 PP-OCRv6_tiny 无收益」的实测（465→582ms）是**开启前的旧结论**，新默认下该收益是否仍成立尚未在新默认配置上复测——若后续基准显示有回退，优先怀疑 `rec.graph_opt`，可临时置 0 对照。
 
 ---
 
@@ -282,7 +286,7 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 | `tile_dedup_test` | EXE | `det_tile.cpp` | 分块规划/IoU/去重（21 断言） |
 | `refine_select_test` | EXE | `core/refine_select.hpp` | 二次识别候选选择/合并（15 断言） |
 | `block_dedup_test` | EXE | `core/block_dedup.hpp` | 文本级重复框去重（28 断言） |
-| `validate_config_test` | EXE | `config/app_config.cpp` | 配置钳制（134 断言，含 C1 UI 字号/时长、C2 端口校验、2026-12-09 抓屏超时钳制 17 例） |
+| `validate_config_test` | EXE | `config/app_config.cpp` | 配置钳制（181 断言，含 C1 UI 字号/时长、C2 端口校验、抓屏超时钳制、no_window/follow_ui 默认值、`resolveIntraThreads` 归一、`ai.provider` 废弃静默忽略与 `online_api_model` round-trip） |
 | `ctc_decode_test` | EXE | `core/ctc_decode.hpp` | CTC 解码（blank/重复合并/置信度均值/连续重复字符，18 断言） |
 | `refine_crop_test` | EXE | `core/refine_crop.hpp` | refine 放大裁剪矩形几何（11 断言） |
 | `enhance_crop_test` | EXE | `engines/onnx/enhance_crop.hpp` | 低置信块增强预处理（8 断言，依赖 OpenCV） |

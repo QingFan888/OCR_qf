@@ -56,4 +56,13 @@ void startRefreshThread();
 // 新进程启动失败时同样拒绝退出（状态栏提示），保持当前实例可用。
 void restartApp(AppState& st);
 
+// ── 应用退出 ──
+// 保存配置 → 关闭常驻引擎 → 释放单实例互斥体 → ExitProcess(0) 结束本进程。
+// 供设置页「退出」按钮与托盘菜单「退出」项调用（托盘路径由 compose 轮询
+// eui_tray_consume_exit_requested 后在 UI 线程调本函数）。
+// 与 restartApp 的唯一区别：不启动新进程（restartApp = exitApp + 启新实例）。
+// 忙碌保护 / 保存失败回退 / 诊断日志与 restartApp 同构。
+// 必须在 UI 线程调用（内部会 ExitProcess）。
+void exitApp(AppState& st);
+
 } // namespace app

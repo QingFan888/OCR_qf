@@ -15,6 +15,7 @@
 // 断言标签用英文，避免 MSVC 源文件编码（GBK/UTF-8）差异干扰。
 #include "config/app_config.hpp"
 #include <cmath>
+#include <iterator>    // std::istreambuf_iterator：readAll 读回整个文件（case22）
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -33,6 +34,15 @@ static void check(bool cond, const char* name) {
 static void writeIni(const std::string& path, const std::string& content) {
     std::ofstream fout(path, std::ios::binary);
     fout << content;
+}
+
+// 读回整个文件内容（case22 需要断言「落盘文本里含/不含某个键」——
+// 例如确认废弃的 ai.provider 不再被写出）。二进制模式读，避免 Windows
+// 文本模式把 \n 转成 \r\n 干扰 find 匹配。
+static std::string readAll(const std::string& path) {
+    std::ifstream fin(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(fin)),
+                        std::istreambuf_iterator<char>());
 }
 
 int main() {
@@ -523,13 +533,13 @@ int main() {
               "case17q: saved oversized timeout clamped on disk");
     }
 
-    // ── case18: HTTP 服务控制台窗口隐藏开关（2026-12-09）──
+    // ── case18: HTTP 服务控制台窗口隐藏开关（2026-12-09，默认值 2026-12-10 起改为 true）──
     // 覆盖默认值 + loadConfig 布尔解析 + 旧配置升级兼容 + round-trip。
     {
-        // 18a: 默认值（新构造的 AppConfig）
+        // 18a: 默认值（新构造的 AppConfig）——2026-12-10 起默认隐藏（true）
         AppConfig dflt;
-        check(dflt.external_http_no_window == false,
-              "case18a: no_window defaults to false");
+        check(dflt.external_http_no_window == true,
+              "case18a: no_window defaults to true (hidden)");
 
         // 18b: 开关解析（yes/1/true 三种写法）
         writeIni(iniPath, "external.http.no_window=yes\n");
@@ -550,21 +560,346 @@ int main() {
         check(ok3 && c3.external_http_no_window == false,
               "case18d: no_window=0 -> false");
 
-        // 18e: 旧配置升级（键缺失）→ 保持默认（显示窗口）
+        // 18e: 旧配置升级（键缺失）→ 保持默认（隐藏窗口，2026-12-10 起）
         writeIni(iniPath, "engine=Onnx\n");
         AppConfig c4;
         bool ok4 = loadConfig(iniPath, c4);
-        check(ok4 && c4.external_http_no_window == false,
-              "case18e: missing key -> keep default false");
+        check(ok4 && c4.external_http_no_window == true,
+              "case18e: missing key -> keep default true (hidden)");
 
-        // 18f: saveConfig round-trip（true 稳定）
+        // 18f: saveConfig round-trip（false 稳定——显式写 0 表示显示窗口）
         AppConfig c5;
-        c5.external_http_no_window = true;
+        c5.external_http_no_window = false;
         bool ok5 = saveConfig(iniPath, c5);
         AppConfig c6;
         bool ok6 = loadConfig(iniPath, c6);
-        check(ok5 && ok6 && c6.external_http_no_window == true,
-              "case18f: round-trip stable (true)");
+        check(ok5 && ok6 && c6.external_http_no_window == false,
+              "case18f: round-trip stable (false)");
+    }
+
+    // ── case19: HTTP 服务跟随 UI 同开同关开关（2026-12-10）──
+    // 覆盖默认值 + loadConfig 布尔解析 + 旧配置升级兼容 + round-trip。
+    // follow_ui 默认 false（不跟随），与 no_window 的「默认开」语义相反。
+    {
+        // 19a: 默认值（新构造的 AppConfig）
+        AppConfig dflt;
+        check(dflt.external_http_follow_ui == false,
+              "case19a: follow_ui defaults to false");
+
+        // 19b: 开关解析（yes/1/true 三种写法）
+        writeIni(iniPath, "external.http.follow_ui=yes\n");
+        AppConfig c1;
+        bool ok1 = loadConfig(iniPath, c1);
+        check(ok1 && c1.external_http_follow_ui == true,
+              "case19b: follow_ui=yes -> true");
+
+        writeIni(iniPath, "external.http.follow_ui=1\n");
+        AppConfig c2;
+        bool ok2 = loadConfig(iniPath, c2);
+        check(ok2 && c2.external_http_follow_ui == true,
+              "case19c: follow_ui=1 -> true");
+
+        writeIni(iniPath, "external.http.follow_ui=0\n");
+        AppConfig c3;
+        bool ok3 = loadConfig(iniPath, c3);
+        check(ok3 && c3.external_http_follow_ui == false,
+              "case19d: follow_ui=0 -> false");
+
+        // 19e: 旧配置升级（键缺失）→ 保持默认（不跟随）
+        writeIni(iniPath, "engine=Onnx\n");
+        AppConfig c4;
+        bool ok4 = loadConfig(iniPath, c4);
+        check(ok4 && c4.external_http_follow_ui == false,
+              "case19e: missing key -> keep default false");
+
+        // 19f: saveConfig round-trip（true 稳定）
+        AppConfig c5;
+        c5.external_http_follow_ui = true;
+        bool ok5 = saveConfig(iniPath, c5);
+        AppConfig c6;
+        bool ok6 = loadConfig(iniPath, c6);
+        check(ok5 && ok6 && c6.external_http_follow_ui == true,
+              "case19f: round-trip stable (true)");
+    }
+
+    // ── case20: 早期读取函数 readIniBoolEarlyDefault / readIniStringEarly（2026-12-10）──
+    // 这两个函数供 onStart/onShutdown 在配置加载前读键；重点验证「键缺失时的
+    // 默认值语义」与 readIniBoolEarly（缺失→true）相反。
+    {
+        // 20a: readIniBoolEarlyDefault 键缺失 → 返回调用方默认值（非一律 true）
+        writeIni(iniPath, "engine=Onnx\n");
+        check(ocr_qf::readIniBoolEarlyDefault(iniPath, "external.http.follow_ui", false) == false,
+              "case20a: readIniBoolEarlyDefault missing key -> defaultVal(false)");
+        check(ocr_qf::readIniBoolEarlyDefault(iniPath, "external.http.follow_ui", true) == true,
+              "case20b: readIniBoolEarlyDefault missing key -> defaultVal(true)");
+
+        // 20c: 键存在时按值解析（与 readIniBoolEarly 同规则）
+        writeIni(iniPath, "external.http.follow_ui=1\n");
+        check(ocr_qf::readIniBoolEarlyDefault(iniPath, "external.http.follow_ui", false) == true,
+              "case20c: readIniBoolEarlyDefault key=1 -> true");
+        writeIni(iniPath, "external.http.follow_ui=0\n");
+        check(ocr_qf::readIniBoolEarlyDefault(iniPath, "external.http.follow_ui", true) == false,
+              "case20d: readIniBoolEarlyDefault key=0 -> false");
+
+        // 20e: readIniStringEarly 键缺失 → 返回 fallback
+        writeIni(iniPath, "engine=Onnx\n");
+        check(ocr_qf::readIniStringEarly(iniPath, "external.http.port", "8080") == "8080",
+              "case20e: readIniStringEarly missing key -> fallback");
+
+        // 20f: 键存在 → 返回 trim 后的值
+        writeIni(iniPath, "external.http.port= 9090 \n");
+        check(ocr_qf::readIniStringEarly(iniPath, "external.http.port", "8080") == "9090",
+              "case20f: readIniStringEarly key present -> trimmed value");
+    }
+
+    // ── case21: 默认值调整（2026-12-10）+ resolveIntraThreads ──
+    // 用户要求的默认值变更：自动复制开、翻译关、分块检测开、二次识别开、
+    // 增强预处理开、扩展图优化开；线程数保持 0（自动）但新增归一函数。
+    {
+        // 21a: defaultConfig() 的新默认值
+        AppConfig d = defaultConfig();
+        check(d.auto_copy == true, "case21a: auto_copy defaults true");
+        check(d.enable_translate == false, "case21b: enable_translate defaults false");
+        check(d.det_tile_size == 512, "case21c: det_tile_size defaults 512");
+        check(d.rec_refine == true, "case21d: rec_refine defaults true");
+        check(d.rec_enhance == true, "case21e: rec_enhance defaults true");
+        check(d.rec_graph_opt == 1, "case21f: rec_graph_opt defaults 1 (extended)");
+        check(d.rec_intra_threads == 0, "case21g: rec_intra_threads stays 0 (auto)");
+        check(d.rec_refine_threshold == 0.75, "case21h: refine threshold unchanged 0.75");
+
+        // 21i: loadConfig 旧配置（无这些键）→ 保持新默认（不被旧文件覆盖）
+        writeIni(iniPath, "engine=Onnx\n");
+        AppConfig c1;
+        bool ok1 = loadConfig(iniPath, c1);
+        check(ok1 && c1.auto_copy == true && c1.enable_translate == false &&
+              c1.det_tile_size == 512 && c1.rec_refine == true &&
+              c1.rec_enhance == true && c1.rec_graph_opt == 1,
+              "case21i: missing keys -> keep new defaults");
+
+        // 21j: 显式写旧值 → 按文件值解析（用户选择优先于默认）
+        writeIni(iniPath,
+            "ui.auto_copy=0\n"
+            "translate.enabled=1\n"
+            "det.tile_size=0\n"
+            "rec.refine=0\n"
+            "rec.enhance=0\n"
+            "rec.graph_opt=0\n"
+        );
+        AppConfig c2;
+        bool ok2 = loadConfig(iniPath, c2);
+        check(ok2 && c2.auto_copy == false && c2.enable_translate == true &&
+              c2.det_tile_size == 0 && c2.rec_refine == false &&
+              c2.rec_enhance == false && c2.rec_graph_opt == 0,
+              "case21j: explicit old values win over defaults");
+
+        // 21k: saveConfig round-trip（新默认值落盘后稳定）
+        AppConfig c3 = defaultConfig();
+        bool ok3 = saveConfig(iniPath, c3);
+        AppConfig c4;
+        bool ok4 = loadConfig(iniPath, c4);
+        check(ok3 && ok4 && c4.auto_copy == true && c4.enable_translate == false &&
+              c4.det_tile_size == 512 && c4.rec_refine == true &&
+              c4.rec_enhance == true && c4.rec_graph_opt == 1,
+              "case21k: new defaults round-trip stable");
+
+        // 21l: resolveIntraThreads——正数原样返回（尊重用户显式配置）
+        check(resolveIntraThreads(4) == 4, "case21l: explicit 4 unchanged");
+        check(resolveIntraThreads(16) == 16, "case21m: explicit 16 unchanged");
+        check(resolveIntraThreads(kClampThreadsMax) == kClampThreadsMax,
+              "case21n: explicit max unchanged");
+
+        // 21o: resolveIntraThreads——0（自动）归一到 ≤ cap，且 ≥1
+        const int autoN = resolveIntraThreads(0);
+        check(autoN >= 1 && autoN <= kAutoIntraThreadsCap,
+              "case21o: auto resolves within [1, cap]");
+        // 21p: 归一幂等（再归一一次结果不变）
+        check(resolveIntraThreads(autoN) == autoN,
+              "case21p: resolveIntraThreads idempotent");
+        // 21q: 负值（非法）按自动处理（clampIntraThreads 已把负值归 0）
+        check(resolveIntraThreads(-1) == autoN,
+              "case21q: negative treated as auto");
+    }
+
+    // ── case22: ai.provider 废弃 + translate.online_api_model 新增（2026-12-10）──
+    // ai.provider 是死配置（5 家服务商全走 OpenAI 兼容接口，无消费点），枚举与
+    // 解析分支已删除；翻译 OnlineApi 后端此前借用 ai_model，现独立成键。
+    {
+        // 22a: defaultConfig() 的 online_api_model 默认为空
+        AppConfig d = defaultConfig();
+        check(d.online_api_model.empty(),
+              "case22a: online_api_model defaults empty");
+
+        // 22b: 旧配置残留 ai.provider=xxx → 静默忽略，整份配置仍加载成功
+        writeIni(iniPath,
+            "engine=Onnx\n"
+            "ai.provider=Doubao\n"
+            "ui.auto_copy=1\n"
+        );
+        AppConfig c;
+        bool ok = loadConfig(iniPath, c);
+        check(ok, "case22b: deprecated ai.provider does not fail loadConfig");
+        check(c.engine == EngineType::Onnx && c.auto_copy == true,
+              "case22c: other keys still parsed after deprecated key");
+
+        // 22d: 五个历史值全部被忽略（不报错），且不影响其余键
+        const char* providers[] = {"OpenAiCompatible", "Doubao", "Kimi", "Zhipu", "Ollama"};
+        bool allOk = true;
+        for (const char* p : providers) {
+            writeIni(iniPath, std::string("ai.provider=") + p + "\ntranslate.backend=MyMemory\n");
+            AppConfig t;
+            if (!loadConfig(iniPath, t) || t.translate_backend != TranslateBackend::MyMemory) {
+                allOk = false;
+                break;
+            }
+        }
+        check(allOk, "case22d: all 5 legacy provider values ignored silently");
+
+        // 22e: translate.online_api_model 正常解析（含 trim）
+        writeIni(iniPath, "translate.online_api_model=  gpt-4o-mini  \n");
+        AppConfig m;
+        bool okm = loadConfig(iniPath, m);
+        check(okm && m.online_api_model == "gpt-4o-mini",
+              "case22e: online_api_model parsed and trimmed");
+
+        // 22f: 旧配置无此键 → 保持空串（翻译层据此回落借 ai_model 的旧行为）
+        writeIni(iniPath, "translate.online_api_url=https://x/v1/chat/completions\n");
+        AppConfig n;
+        bool okn = loadConfig(iniPath, n);
+        check(okn && n.online_api_model.empty(),
+              "case22f: missing online_api_model -> empty (fallback to ai_model)");
+
+        // 22g: saveConfig 落盘 online_api_model 且**不再**落盘 ai.provider
+        writeIni(iniPath, "engine=Onnx\n");
+        AppConfig s = defaultConfig();
+        s.online_api_model = "qwen-plus";
+        s.ai_model = "qwen2.5-vl";
+        check(saveConfig(iniPath, s), "case22g: saveConfig succeeds");
+        std::string txt = readAll(iniPath);
+        check(txt.find("translate.online_api_model=qwen-plus") != std::string::npos,
+              "case22h: online_api_model written to disk");
+        check(txt.find("ai.provider") == std::string::npos,
+              "case22i: deprecated ai.provider no longer written");
+        check(txt.find("ai.model=qwen2.5-vl") != std::string::npos,
+              "case22j: ai.model still written (unrelated key intact)");
+
+        // 22k: round-trip——落盘后重新加载，online_api_model 一致
+        AppConfig r;
+        bool okr = loadConfig(iniPath, r);
+        check(okr && r.online_api_model == "qwen-plus" && r.ai_model == "qwen2.5-vl",
+              "case22k: online_api_model round-trip stable");
+
+        // 22l: 空串也照写照读（回落语义可持久化，不会每次启动都变）
+        AppConfig e = defaultConfig();
+        e.online_api_model = "";
+        check(saveConfig(iniPath, e), "case22l: saveConfig with empty model succeeds");
+        AppConfig e2;
+        bool oke = loadConfig(iniPath, e2);
+        check(oke && e2.online_api_model.empty(),
+              "case22m: empty online_api_model round-trip stable");
+    }
+
+    // ── case23: 低置信块 AI 复核三键（2026-12-10 新增，默认关）──
+    // ai.refine_enabled / ai.refine_threshold / ai.refine_max_blocks：
+    // onnx 识别 + refine 后仍低的块交 AI 视觉模型重读。默认关闭——
+    // 网络往返秒级且可能被幻觉改错，必须用户显式开启。
+    {
+        // 23a: 默认值——开关关、阈值 0.9、上限 5
+        // （2026-12-10 实测后从 0.5 调到 0.9：onnx 对糊图「自信地错」，
+        //  字符级错误的块置信度仍 >0.88，0.5 阈值零触发。）
+        AppConfig d = defaultConfig();
+        check(d.ai_refine_enabled == false, "case23a: ai_refine_enabled defaults false");
+        check(d.ai_refine_threshold == 0.9, "case23b: ai_refine_threshold defaults 0.9");
+        check(d.ai_refine_max_blocks == 5, "case23c: ai_refine_max_blocks defaults 5");
+
+        // 23d: 旧配置无这三键 → 保持默认（升级不炸）
+        writeIni(iniPath, "engine=Onnx\nui.auto_copy=1\n");
+        AppConfig c;
+        bool ok = loadConfig(iniPath, c);
+        check(ok && c.ai_refine_enabled == false && c.ai_refine_threshold == 0.9
+              && c.ai_refine_max_blocks == 5,
+              "case23d: missing ai.refine keys -> keep defaults");
+
+        // 23e: 正常解析——开关开 + 阈值 + 上限
+        writeIni(iniPath,
+            "ai.refine_enabled=1\n"
+            "ai.refine_threshold=0.6\n"
+            "ai.refine_max_blocks=8\n"
+        );
+        AppConfig m;
+        bool okm = loadConfig(iniPath, m);
+        check(okm && m.ai_refine_enabled == true && m.ai_refine_threshold == 0.6
+              && m.ai_refine_max_blocks == 8,
+              "case23e: ai.refine keys parsed correctly");
+
+        // 23f: 阈值越界钳制（1.5 → 0.99；-1 → 0.1，复用 refine 阈值钳制）
+        writeIni(iniPath, "ai.refine_threshold=1.5\n");
+        AppConfig t1;
+        loadConfig(iniPath, t1);
+        check(t1.ai_refine_threshold == 0.99, "case23f: threshold 1.5 clamped to 0.99");
+        writeIni(iniPath, "ai.refine_threshold=-1\n");
+        AppConfig t2;
+        loadConfig(iniPath, t2);
+        check(t2.ai_refine_threshold == 0.1, "case23g: threshold -1 clamped to 0.1");
+
+        // 23h: 阈值非法文本 → 回落默认 0.9
+        writeIni(iniPath, "ai.refine_threshold=abc\n");
+        AppConfig t3;
+        loadConfig(iniPath, t3);
+        check(t3.ai_refine_threshold == 0.9, "case23h: invalid threshold -> default 0.9");
+
+        // 23i: 块数上限钳制（100 → 20；0 → 默认 5；负 → 默认 5）
+        writeIni(iniPath, "ai.refine_max_blocks=100\n");
+        AppConfig b1;
+        loadConfig(iniPath, b1);
+        check(b1.ai_refine_max_blocks == 20, "case23i: max_blocks 100 clamped to 20");
+        writeIni(iniPath, "ai.refine_max_blocks=0\n");
+        AppConfig b2;
+        loadConfig(iniPath, b2);
+        check(b2.ai_refine_max_blocks == 5, "case23j: max_blocks 0 -> default 5");
+        writeIni(iniPath, "ai.refine_max_blocks=-3\n");
+        AppConfig b3;
+        loadConfig(iniPath, b3);
+        check(b3.ai_refine_max_blocks == 5, "case23k: max_blocks -3 -> default 5");
+
+        // 23l: 块数非法文本 → 回落默认 5
+        writeIni(iniPath, "ai.refine_max_blocks=xyz\n");
+        AppConfig b4;
+        loadConfig(iniPath, b4);
+        check(b4.ai_refine_max_blocks == 5, "case23l: invalid max_blocks -> default 5");
+
+        // 23m: clampAiRefineMaxBlocks 纯函数直测（GUI onChange 复用同一实现）
+        check(clampAiRefineMaxBlocks(1) == 1, "case23m: clamp 1 unchanged");
+        check(clampAiRefineMaxBlocks(20) == 20, "case23n: clamp 20 unchanged");
+        check(clampAiRefineMaxBlocks(50) == 20, "case23o: clamp 50 -> 20");
+
+        // 23p: saveConfig 落盘三键 + round-trip
+        writeIni(iniPath, "engine=Onnx\n");
+        AppConfig s = defaultConfig();
+        s.ai_refine_enabled = true;
+        s.ai_refine_threshold = 0.65;
+        s.ai_refine_max_blocks = 7;
+        check(saveConfig(iniPath, s), "case23p: saveConfig succeeds");
+        std::string txt = readAll(iniPath);
+        check(txt.find("ai.refine_enabled=1") != std::string::npos,
+              "case23q: ai.refine_enabled written to disk");
+        check(txt.find("ai.refine_threshold=0.65") != std::string::npos,
+              "case23r: ai.refine_threshold written to disk");
+        check(txt.find("ai.refine_max_blocks=7") != std::string::npos,
+              "case23s: ai.refine_max_blocks written to disk");
+        AppConfig r;
+        bool okr = loadConfig(iniPath, r);
+        check(okr && r.ai_refine_enabled == true && r.ai_refine_threshold == 0.65
+              && r.ai_refine_max_blocks == 7,
+              "case23t: ai.refine keys round-trip stable");
+
+        // 23u: 开关关也落盘（0），round-trip 一致
+        AppConfig off = defaultConfig();
+        off.ai_refine_enabled = false;
+        check(saveConfig(iniPath, off), "case23u: saveConfig with switch off succeeds");
+        AppConfig off2;
+        bool oko = loadConfig(iniPath, off2);
+        check(oko && off2.ai_refine_enabled == false,
+              "case23v: switch-off round-trip stable");
     }
 
     std::remove(iniPath.c_str());

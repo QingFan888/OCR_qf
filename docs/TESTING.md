@@ -18,7 +18,7 @@
 | `tile_dedup_test` | `app/tile_dedup_test.cpp` | 无（纯几何） | 21 断言 | `det_tile::planTiles` / `polyIoU` / `dedupByIou`（分块规划、多边形 IoU、跨块去重） |
 | `refine_select_test` | `app/refine_select_test.cpp` | 无（纯逻辑） | 15 断言 | `selectRefineBlocks` / `applyRefineBlocks`（二次识别候选选择、阈值/尺寸筛选、更可信才替换） |
 | `block_dedup_test` | `app/block_dedup_test.cpp` | 无（纯逻辑） | 28 断言 | `normalizeBlockText` / `blocksGeomNear` / `dedupByText`（分块后文本级重复框去重：空白归一化、几何近似判定、高置信/长文本保留、空文本不参与） |
-| `validate_config_test` | `app/validate_config_test.cpp` | 无（纯逻辑） | 134 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `clampGraphOpt` / `clampFontSize` / `clampToastDuration` / `clampToastFontSize` / `validHttpPort` / `clampCaptureTimeout`（配置钳制：越界收敛、非法文本回落、NaN 防护、loadConfig 越界回落、saveConfig 落盘前兜底与 round-trip 一致性；2026-12-09 新增抓屏超时钳制 17 例） |
+| `validate_config_test` | `app/validate_config_test.cpp` | 无（纯逻辑） | 203 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `resolveIntraThreads` / `clampGraphOpt` / `clampFontSize` / `clampToastDuration` / `clampToastFontSize` / `validHttpPort` / `clampCaptureTimeout` / `readIniBoolEarlyDefault` / `readIniStringEarly` / `clampAiRefineMaxBlocks`（配置钳制：越界收敛、非法文本回落、NaN 防护、loadConfig 越界回落、saveConfig 落盘前兜底与 round-trip 一致性；2026-12-09 抓屏超时钳制 17 例；2026-12-10 新增默认值调整 8 例、`no_window`/`follow_ui` 默认与早期读取 12 例、`resolveIntraThreads` 归一 6 例、`ai.provider` 废弃静默忽略与 `online_api_model` 13 例、低置信块 AI 复核三键 22 例） |
 | `ctc_decode_test` | `app/ctc_decode_test.cpp` | 无（纯逻辑） | 18 断言 | `ctcDecodeProbs`（CTC 解码：空输入、全 blank、相邻重复合并、blank 断开、置信度均值、长序列、连续重复字符 888/777777 场景） |
 | `refine_crop_test` | `app/refine_crop_test.cpp` | 无（纯几何） | 11 断言 | `refineCropRect`（二次识别放大裁剪矩形：中心扩展、越界裁剪、超小块跳过、scale=1 与原外接矩形一致） |
 | `settings_input_test` | `app/settings_input_test.cpp` | 无（纯逻辑） | 24 断言 | `applyClampedInput`（设置页数值输入：解析失败不改动字段、越界钳制、NaN 防护、round-trip 落盘一致性） |
@@ -97,9 +97,13 @@
 验证 `config/app_config.*` 的钳制逻辑（步骤 G）：
 
 1. `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `clampGraphOpt`：合法值原样通过；越界值收敛到边界（如 99999→4096、2.5→0.99、9999→256、2→0）；0 的语义值（关闭/自动）保留；
-2. `validateConfig`：整体校验把全部数值字段收敛到合法域，且幂等；
-3. `loadConfig` 越界回落：写入越界 config.ini 后读取，数值被钳制（tile=4096、thr=0.99、threads=0）；非法文本（`abc`/`xyz`）回落默认值；`1e99` 等超 int 范围值经 `stoi` 抛 `out_of_range` 回落 0；
-4. `saveConfig` 落盘兜底：传入越界 `AppConfig`，落盘文件中的值已被 `validateConfig` 钳制，重新 load 后与钳制后期望一致（round-trip 一致性），保证 config.ini 永远合法。
+2. `resolveIntraThreads`：正数原样返回（显式配置不受上限覆盖）；0（自动）归一到 `[1, min(逻辑核数, kAutoIntraThreadsCap=8)]`；负值按自动处理；多次调用幂等；
+3. `validateConfig`：整体校验把全部数值字段收敛到合法域，且幂等；
+4. `loadConfig` 越界回落：写入越界 config.ini 后读取，数值被钳制（tile=4096、thr=0.99、threads=0）；非法文本（`abc`/`xyz`）回落默认值；`1e99` 等超 int 范围值经 `stoi` 抛 `out_of_range` 回落 0；
+5. `saveConfig` 落盘兜底：传入越界 `AppConfig`，落盘文件中的值已被 `validateConfig` 钳制，重新 load 后与钳制后期望一致（round-trip 一致性），保证 config.ini 永远合法；
+6. 默认值与早期读取（2026-12-09/10 累计）：8 个调整过的默认值（`translate.enabled` / `ui.auto_copy` / `det.tile_size` / `rec.refine` / `rec.enhance` / `rec.graph_opt` / `external.http.no_window` / `external.http.follow_ui`）在旧配置缺键时保持新默认、显式写旧值时用户选择优先；`readIniBoolEarlyDefault` / `readIniStringEarly` 键缺失返回调用方默认值；
+7. **废弃键与新增键（2026-12-10，case22，13 例）**：`ai.provider` 已删除（`AiProvider` 枚举移除，5 家服务商全走 OpenAI 兼容接口、该键无消费点）——旧配置残留行**静默忽略且不让整份配置加载失败**，5 个历史值（`OpenAiCompatible`/`Doubao`/`Kimi`/`Zhipu`/`Ollama`）逐一验证被忽略、其余键照常解析；`saveConfig` **不再落盘** `ai.provider`（用新增的 `readAll()` 读回整个文件做「含/不含某键」断言），且 `ai.model` 等无关键未受牵连；新增 `translate.online_api_model`（翻译 OnlineApi 后端此前借用 `ai.model`，现独立成键）验证解析含 trim、缺键保持空串（翻译层据此回落旧行为）、落盘与 round-trip 一致、空串也可持久化。
+8. **低置信块 AI 复核三键（2026-12-10，case23，22 例）**：`ai.refine_enabled` / `ai.refine_threshold` / `ai.refine_max_blocks` 默认值（关 / 0.9 / 5——阈值 2026-12-10 实测后从 0.5 调到 0.9：onnx 对糊图「自信地错」，字符级错误的块置信度仍 >0.88，0.5 零触发）、旧配置缺键保持默认、正常解析、阈值越界钳制（1.5→0.99、-1→0.1，复用 `clampRefineThreshold`）、阈值非法文本回落 0.9、块数上限钳制（100→20、0/-3→默认 5）、块数非法文本回落 5、`clampAiRefineMaxBlocks` 纯函数直测、saveConfig 落盘三键与 round-trip、开关关也落盘。
 
 ### 2.3f screen_grab_test（无头抓屏，2026-12-09 新增）
 

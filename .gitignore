@@ -25,6 +25,12 @@ __pycache__/
 # 但 opencv_world455.lib 是构建链接必需，需入库，故仅忽略 *.dll）
 engines/onnx/runtime/*.dll
 
+# 杂项工具的独立编译产物（make_*_test / test_ai_refine 等手工 cl 编译，
+# 正式目标走 CMake 在 build/ 下；此处只忽略二进制，.cpp 源文件入库）
+tools/*.exe
+tools/*.obj
+tools/*.dll
+
 # 用户运行时配置（2026-12-08，P2-SEC3）：含 translate.online_api_key /
 # ai.api_key 等敏感字段，绝不入库；首次运行由程序从 config.example.ini
 # 复制生成。仓库内只保留模板 config.example.ini。

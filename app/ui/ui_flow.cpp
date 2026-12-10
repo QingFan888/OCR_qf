@@ -150,4 +150,71 @@ void restartApp(AppState& st) {
     ExitProcess(0);
 }
 
+// ── 应用退出 ──
+// 时序（与 restartApp 前三步完全一致，只去掉「启动新进程」）：
+//   1. 保存配置（flushConfigSave 兜底防抖队列 + saveConfig 落盘）；
+//   2. 关闭常驻引擎（释放 onnx 模型内存，避免残留句柄）；
+//   3. 释放单实例互斥体（命名互斥体最后一个句柄关闭即销毁，
+//      下次启动不会被「残影互斥体」误判——instance_control 的 ③ 分支兜底）；
+//   4. ExitProcess(0) 强制结束本进程。
+//
+// ── 为什么第 4 步是 ExitProcess 而不是 app::shutdown() ──
+// 与 restartApp 同一结论（见上方函数头注释）：SDK 的 shutdown() 只释放服务
+// 资源，不会结束 GLFW 主循环；托盘「退出」标志由 SDK 主循环消费后走
+// glfwSetWindowShouldClose 正常关窗路径，而本函数服务于**设置页按钮**——
+// 按钮回调跑在 UI 线程，直接 ExitProcess 最干脆，且前三步已无待收尾状态。
+//
+// ── 与 restartApp 的差异 ──
+// · 不置位重启交信号事件、不 CreateProcess（退出后没有后继进程）；
+// · 互斥体释放是「收尾」而非「让位」，顺序上仍必须在 ExitProcess 之前。
+void exitApp(AppState& st) {
+    // ── 忙碌保护（与 restartApp 同款）──
+    // 步骤 2 会 g_engine.reset()，与 doWork 的 recognize() 并发会崩溃。
+    // 设置页「退出」按钮与托盘「退出」都不经过 g_busy 去重，忙时点击
+    // 会直接进入退出流程。这里显式拒绝并提示，等待当前识别完成后再试。
+    if (g_busy.load(std::memory_order_relaxed)) {
+        {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            st.status = "识别进行中，请等待完成后再退出";
+        }
+        app::requestUpdate();
+        diag::log("exitApp: rejected (busy)");
+        return;
+    }
+
+    diag::log("exitApp: begin");
+
+    // 1. 保存配置（与 restartApp 相同路径：exeDir()/config.ini）。
+    //    锁内取 cfg 副本，锁外落盘（saveConfig 是文件 IO，不持锁跨 IO）。
+    ocr_qf::AppConfig cfgSnapshot;
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        cfgSnapshot = st.cfg;
+    }
+    // 防抖队列兜底（P1-I4）：滑块/输入框拖动后 300ms 内点退出，防抖 worker
+    // 可能尚未落盘；flushConfigSave 先强制写盘，再走本处 saveConfig。
+    ocr_qf::flushConfigSave();
+    ocr_qf::saveConfig(exeDir() + "config.ini", cfgSnapshot);
+    diag::log("exitApp: config saved");
+
+    // 2. 关闭常驻引擎（若存在）。函数开头已检查 g_busy 为 false（识别完成），
+    //    worker 此刻不在 recognize()/引擎重建路径上，此处 reset 安全。
+    if (g_engine) {
+        g_engine->stop();
+        g_engine.reset();
+        g_engineIdx = -1;
+        g_engineModel.clear();
+        g_engineTileSize = 0;
+        diag::log("exitApp: engine stopped");
+    }
+
+    // 3. 释放单实例互斥体（幂等；未持有时为空操作）。
+    releaseInstanceMutex();
+
+    // 4. 强制结束本进程（见函数头注释：app::shutdown() 不会结束主循环）。
+    //    引擎已在步骤 2 关闭，剩下的资源交给系统回收。
+    diag::log("exitApp: ExitProcess 结束当前进程");
+    ExitProcess(0);
+}
+
 } // namespace app

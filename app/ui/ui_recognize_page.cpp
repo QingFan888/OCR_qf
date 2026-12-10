@@ -32,6 +32,7 @@ struct OrigWarnInfo {
     bool needReview = false;    // 是否显示顶部「需审核」横幅
     bool hasSegs = false;       // 分段信息可用（segs 与 blocks 一一对应）
     bool anySuspicious = false; // 存在需标黄的段（块级低置信 或 l/1 嫌疑）
+    bool anyAiReviewed = false; // 存在 AI 复核块（需单独提示，幻觉风险下用户要能看出）
 };
 
 // 单块是否可疑（与顶部横幅同源判定）：块级低置信度 或 l/1 混淆嫌疑。
@@ -53,6 +54,11 @@ OrigWarnInfo computeOrigWarn(const RenderState& rs) {
                 blockIsSuspicious(rs.blocks[bi])) { info.anySuspicious = true; break; }
         }
     }
+    // AI 复核块检测：任一复核块所在段存在即标记（与块级低置信独立——
+    // 复核块 confidence=0 本就触发 blockIsSuspicious，这里单独收集是
+    // 为了横幅文案能区分「低置信标黄」与「AI 复核提示」两种语义）。
+    for (const auto& b : rs.blocks)
+        if (b.reviewedByAI) { info.anyAiReviewed = true; break; }
     return info;
 }
 
@@ -78,7 +84,20 @@ std::string buildWarnText(const RenderState& rs, const OrigWarnInfo& info) {
     return std::string(buf);
 }
 
+// AI 复核横幅文案（2026-12-10 新增）：复核块已由 AI 重读替换，但 AI 无
+// 置信度且可能被幻觉改错，必须明确提示用户核对——这是「无条件替换」
+// 策略的安全网。文案与复核块数联动，让用户知道改动规模。
+std::string buildAiReviewText(int count) {
+    char buf[112];
+    std::snprintf(buf, sizeof(buf),
+                  "✦ 已用 AI 复核 %d 个低置信块并替换结果，AI 可能出错，建议人工核对",
+                  count);
+    return std::string(buf);
+}
+
 // 区块 1：需审核警示横幅（置顶黄色提示）。底色 rect 垫底 + 文字叠放居中。
+// aiReviewedCount > 0 时额外渲染一条「AI 复核」横幅（蓝色系，与黄色
+// 警示区分：复核是「已处理但需核对」，警示是「结果可疑」）。
 void renderWarnBanner(eui::Ui& ui, float inW, const RenderState& rs,
                       const OrigWarnInfo& info, const core::Color& thWarn,
                       const widgets::Style& style) {
@@ -97,6 +116,26 @@ void renderWarnBanner(eui::Ui& ui, float inW, const RenderState& rs,
            .horizontalAlign(core::HorizontalAlign::Center)
            .verticalAlign(core::VerticalAlign::Center).build();
     }).build();
+    // AI 复核横幅：仅当本次有复核块时渲染。用主题主色（primary）而非
+    // 警示黄——复核块已被替换，语义是「已处理、请核对」，不是「可疑」。
+    if (rs.aiReviewedCount > 0) {
+        const std::string aiBuf = buildAiReviewText(rs.aiReviewedCount);
+        const core::Color thPrimary = style.th.primary;
+        ui.stack("warn_ai_row").width(inW).height(34.0f)
+           .content([&] {
+            ui.rect("warn_ai_bg")
+               .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+               .color(components::theme::withAlpha(thPrimary, 0.14f))
+               .radius(8.0f).build();
+            ui.text("warn_ai_txt")
+               .text(aiBuf).fontSize(widgets::scaledFont(style.fs, 13.0f)).fontWeight(700)
+               .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+               .wrap(true)
+               .color(thPrimary)
+               .horizontalAlign(core::HorizontalAlign::Center)
+               .verticalAlign(core::VerticalAlign::Center).build();
+        }).build();
+    }
 }
 
 // 区块 2：复制/清空三按钮行。放在卡片最上方，避免结果很长时按钮被推到底部。
@@ -161,6 +200,7 @@ void renderResultActions(eui::Ui& ui, float inW, AppState& live,
             live.hasConfidence = false;
             live.lowConfidence = false;
             live.lOneSuspect = false;
+            live.aiReviewedCount = 0;
             live.translationOk = false;
             live.engineStartMs = 0.0;
             live.ocrMs = 0.0;
@@ -375,6 +415,9 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
     widgets::addCard(ui, "card_result", "识别结果", style, inW, [&]() {
         const OrigWarnInfo wi = computeOrigWarn(rs);
         if (wi.needReview) renderWarnBanner(ui, inW, rs, wi, thWarn, style);
+        // AI 复核横幅：复核块存在但无「需审核」条件时（如复核后均值回升），
+        // 警示横幅不出现，复核提示仍须单独渲染。
+        else if (rs.aiReviewedCount > 0) renderWarnBanner(ui, inW, rs, wi, thWarn, style);
         renderResultActions(ui, inW, live, style);
         // 原文区块：折叠状态存 AppState（collapseOrig），标签行保留、只隐藏内容区。
         renderCollapsibleBlock<&AppState::collapseOrig>(

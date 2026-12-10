@@ -41,6 +41,7 @@ RenderState snapshotState(const AppState& st) {
     rs.hasConfidence = st.hasConfidence;
     rs.lowConfidence = st.lowConfidence;
     rs.lOneSuspect = st.lOneSuspect;
+    rs.aiReviewedCount = st.aiReviewedCount;
     rs.segs = st.segs;
     rs.translationOk = st.translationOk;
     rs.collapseOrig = st.collapseOrig;

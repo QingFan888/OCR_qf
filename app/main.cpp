@@ -39,10 +39,12 @@
 
 namespace app {
 
-// ── 托盘重启请求消费（C 桥接，定义在 app/tray.cpp）──
-// 托盘菜单点「重启」置位标志；compose（UI 线程）轮询，命中则调 restartApp()。
-// SDK 主循环只认 Show/Exit，重启走此自定义通道。
+// ── 托盘重启/退出请求消费（C 桥接，定义在 app/tray.cpp）──
+// 托盘菜单点「重启」/「退出」置位标志；compose（UI 线程）轮询，命中则分别调
+// restartApp() / exitApp()。SDK 主循环只认 Show/Exit（Exit 走正常关窗路径，
+// 跳过保存配置/关引擎/释放互斥体三步收尾），重启与退出都走此自定义通道。
 extern "C" int eui_tray_consume_restart_requested(void);
+extern "C" int eui_tray_consume_exit_requested(void);
 
 // ── 色板转换：应用自有 app::ThemeColor → SDK core::Color ──
 // 两者同为 0..1 浮点 RGBA、内存布局一致，但属不同类型，需逐分量转换
@@ -69,6 +71,9 @@ tokensFromPalette(const app::UiPalette& p) {
     return tok;
 }
 
+// 注：wideToUtf8（UTF-16 → UTF-8）复用 app/ui/ui_external_page.hpp 的声明
+//（定义在 ui_external_page.cpp），避免与既有 app::wideToUtf8 重复定义（LNK2005）。
+
 // ── 托盘开关：dslAppConfig() 在窗口/托盘初始化前被 SDK 读取（早于 compose 里的 loadConfig），
 //    因此这里直接从 config.ini 读取 ui.tray_on_close，决定启动时是否启用系统托盘。
 //    解析逻辑与 launcher 的 externalEnabled 共用 config/app_config.cpp 的
@@ -76,6 +81,72 @@ tokensFromPalette(const app::UiPalette& p) {
 //    缺省/键缺失 → 默认开启（点「X」缩进托盘，托盘右键「退出」才退出）。
 bool readTrayOnClose() {
     return ocr_qf::readIniBoolEarly(exeDir() + "config.ini", "ui.tray_on_close");
+}
+
+// ── HTTP 服务跟随 UI 同开同关（2026-12-10）──
+// 两个钩子都挂在 dslAppConfig() 的 onStart / onShutdown 上。由于 onStart 早于
+// compose 里的 loadConfig（state 尚未建立），两个钩子都**直接从 config.ini 读键**
+//（readIniBoolEarly），不依赖 AppState，保持对称且无生命周期耦合。
+//
+// onStart：follow_ui 且 external_http（授权开关）都开 → 自动拉起服务。
+// 走与 GUI「启动服务」按钮相同的三道防线：端口预检（isPortAvailable）、
+// processRunning 去重（已在运行则跳过）、startHttpService 失败静默（diag::log，
+// 不打扰用户——自动启动失败不该弹框）。no_window 决定是否隐藏控制台窗口。
+//
+// 可观测性：onStart 早于 compose 首帧的 loadConfig，此时 diag 开关尚未由
+// loadConfig 启用（diag::setEnabled 在 ui_state.cpp 的 loadConfig 里调用）。
+// 故本函数开头**主动按 diag.enabled 提前启用 diag**，否则跟随模式的诊断日志
+// 全被 isDiagEnabled()=false 吞掉，用户开启 follow_ui 后启动失败将无从排查。
+void autoStartHttpServiceIfFollowUi() {
+    const std::string ini = exeDir() + "config.ini";
+    // 提前启用 diag（readIniBoolEarly 缺失→true 的语义不适用于 diag，diag 默认关；
+    // 这里用 readIniBoolEarlyDefault 精确按配置值启用，避免误开）。
+    diag::setEnabled(ocr_qf::readIniBoolEarlyDefault(ini, "diag.enabled", false));
+    // follow_ui 默认关闭：旧配置无此键，必须用 readIniBoolEarlyDefault（缺失→false），
+    // 不能用 readIniBoolEarly（缺失→true，会把旧配置误判为开启跟随）。
+    if (!ocr_qf::readIniBoolEarlyDefault(ini, "external.http.follow_ui", false)) return;
+    // external.http.enabled 默认开启：用 readIniBoolEarly（缺失→true，兼容旧配置）。
+    if (!ocr_qf::readIniBoolEarly(ini, "external.http.enabled")) return;     // 授权关闭
+    // 端口/绑定地址：跟随模式下服务自己读 config.ini，这里只做预检。
+    const bool noWin = ocr_qf::readIniBoolEarly(ini, "external.http.no_window");
+    // 去重：服务已在运行则跳过（避免重复拉起 / 用户已手动启动）。
+    if (processRunning(L"ocr_qf_http.exe")) {
+        diag::log("follow_ui: ocr_qf_http.exe already running, skip auto-start");
+        return;
+    }
+    std::wstring startErr;
+    DWORD pid = 0;
+    // 端口预检：读 external.http.port / bind 做占用探测，冲突则静默放弃。
+    const std::string portStr = ocr_qf::readIniStringEarly(ini, "external.http.port", "8080");
+    const std::string bindStr = ocr_qf::readIniStringEarly(ini, "external.http.bind", "127.0.0.1");
+    const int port = atoi(portStr.c_str());
+    if (!ocr_qf::validHttpPort(portStr) || !isPortAvailable(bindStr, port)) {
+        diag::log("follow_ui: port " + portStr + " unavailable, skip auto-start");
+        return;
+    }
+    if (startHttpService(exeDir(), noWin, startErr, pid)) {
+        diag::log("follow_ui: auto-started ocr_qf_http.exe pid=" + std::to_string(pid));
+    } else {
+        diag::log("follow_ui: auto-start failed: " + wideToUtf8(startErr));
+    }
+}
+
+// onShutdown：follow_ui 开 → 停止服务进程。手动启动的服务（非跟随）不停——
+// 只有跟随模式才承诺「UI 关闭即服务关闭」。findProcessIdByName 未找到则跳过。
+void autoStopHttpServiceIfFollowUi() {
+    const std::string ini = exeDir() + "config.ini";
+    // follow_ui 默认关闭，用 readIniBoolEarlyDefault（缺失→false）。
+    if (!ocr_qf::readIniBoolEarlyDefault(ini, "external.http.follow_ui", false)) return;
+    const DWORD pid = findProcessIdByName(L"ocr_qf_http.exe");
+    if (pid == 0) {
+        diag::log("follow_ui: no ocr_qf_http.exe running on shutdown");
+        return;
+    }
+    if (stopHttpService(pid)) {
+        diag::log("follow_ui: stopped ocr_qf_http.exe pid=" + std::to_string(pid));
+    } else {
+        diag::log("follow_ui: failed to stop ocr_qf_http.exe pid=" + std::to_string(pid));
+    }
 }
 
 // ── 单实例：已迁移到 app/instance_control.hpp/.cpp（2026-12-09）──
@@ -176,6 +247,13 @@ const DslAppConfig& dslAppConfig() {
     if (readTrayOnClose()) {
         cfg.tray(true).trayTitle("OCR QF");
     }
+    // ── HTTP 服务跟随 UI 同开同关（2026-12-10）──
+    // onStart：主窗口初始化后、首次 compose 前调用一次（UI 线程）。此时 state
+    // 尚未建立，autoStartHttpServiceIfFollowUi 直接从 config.ini 读键。
+    // onShutdown：UI/渲染线程退出回调（主窗口 GPU 设备销毁前）。同样直接读键。
+    // 两个钩子都只在 follow_ui 开启时才实际拉起/停止服务，否则为空操作。
+    cfg.onStart([] { autoStartHttpServiceIfFollowUi(); });
+    cfg.onShutdown([] { autoStopHttpServiceIfFollowUi(); });
     return cfg;
 }
 
@@ -195,13 +273,18 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
         if (hasSelfTest) runSelfTest();  // 自测：复现真实 App 环境下的截图路径
     }
 
-    // ── 托盘「重启」请求消费（UI 线程）──
-    // 托盘菜单点「重启」→ tray.cpp 置位 atomic 标志 → 本处消费并调 restartApp()。
-    // restartApp 内部会保存配置、关引擎、启新进程、ExitProcess 结束本进程，
-    // 故此处调用后不再继续渲染（进程即将退出）。消费即复位，只触发一次。
+    // ── 托盘「重启 / 退出」请求消费（UI 线程）──
+    // 托盘菜单点「重启」/「退出」→ tray.cpp 置位 atomic 标志 → 本处消费。
+    // restartApp：保存配置、关引擎、启新进程、ExitProcess 结束本进程；
+    // exitApp（2026-12-10 新增）：保存配置、关引擎、释放互斥体、ExitProcess。
+    // 两者调用后本进程都即将退出，故此处不再继续渲染。消费即复位，只触发一次。
     if (eui_tray_consume_restart_requested()) {
         restartApp(st);
         return;   // restartApp 已 ExitProcess，本帧不再渲染
+    }
+    if (eui_tray_consume_exit_requested()) {
+        exitApp(st);
+        return;   // exitApp 已 ExitProcess，本帧不再渲染
     }
 
     // ── 渲染快照：worker 会并发写 status/文本/块/耗时/可信度等，这里一次性锁内读入局部，

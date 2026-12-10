@@ -118,11 +118,21 @@ void addInput(eui::Ui& ui, const char* id, const char* label, std::string& field
         auto in = components::input(ui, id);
         in.size(inW, 34.0f).fontSize(scaledFont(style.fs, 13.0f))
           .value(field).placeholder(label).theme(th);
-        in.onChange([&field, &ctx](const std::string& v) {
+        // ⚠ 跨帧回调严禁引用捕获 ctx（2026-12-10 闪退修复）。
+        // EUI-NEO 是 retained-mode，onChange 存进 Element 后跨帧存活；ctx 是
+        // renderSettingsPage 栈上的局部对象，用户真正敲键盘时它早已析构，
+        // 引用捕获会导致读写释放的栈内存 → 闪退（与 2026-12-08 数值框同款根因）。
+        // 修法：compose 期把 ctx 里回调真正用到的两个值取出，按值捕获。
+        //   · ctx.st      → AppState*，活在 Ui::StateStore 中，跨帧稳定，可安全捕获；
+        //   · ctx.refresh → bool，按值拷贝，与 ctx 生命周期解耦。
+        // field 本身是 AppState 成员（std::string&），引用跨帧有效，可继续引用捕获。
+        AppState* stPtr = ctx.st;
+        const bool doRefresh = ctx.refresh;
+        in.onChange([&field, stPtr, doRefresh](const std::string& v) {
             std::lock_guard<std::mutex> lock(g_stateMtx);
             field = v;
-            ocr_qf::saveConfig(exeDir() + "config.ini", ctx.st->cfg);
-            if (ctx.refresh) app::requestUpdate();
+            ocr_qf::saveConfig(exeDir() + "config.ini", stPtr->cfg);
+            if (doRefresh) app::requestUpdate();
         });
         in.build();
     };

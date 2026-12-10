@@ -18,14 +18,15 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 ## 功能特性
 
 - **多形态部署**：GUI（EUI-NEO）、CLI 命令行工具、HTTP RESTful 服务、DLL 动态链接库（纯 C ABI，支持 C/C++/Python ctypes/C# P/Invoke 调用）
-- **双引擎 OCR**：AI（大模型，支持 OpenAI 兼容 / Doubao / Kimi / Zhipu / Ollama）、Onnx（原生 C++ ONNX Runtime，无 Python 子进程、GPU 可选、常驻低延迟）
+- **双引擎 OCR**：AI（大模型，OpenAI 兼容 vision 接口——OpenAI / Doubao / Kimi / Zhipu / Ollama 等均用同一格式，只需配 URL + Key + 模型名）、Onnx（原生 C++ ONNX Runtime，无 Python 子进程、GPU 可选、常驻低延迟）
 - **四翻译后端**：MyMemory（免 API Key）、OnlineApi、LocalHttp、LlamaCpp（本地大模型）
 - **多输入源**：图像文件、剪贴板图像、纯文本、剪贴板文本
 - **识别排版纠错**：按阅读顺序排序识别块、段落聚合拼接、低置信度与 l/1 混淆按块黄色高亮提示（GUI）
-- **大图分块检测**（onnx 引擎）：大图按块滑窗检测 + 跨块去重，绕开 det 960px 缩放上限，提升小字检出率（`det.tile_size`）
-- **低置信度二次识别**（onnx 引擎）：置信度低于阈值的块放大后重识别，更可信才替换；高置信块直通零开销（`rec.refine` / `rec.refine_threshold`）
-- **低置信块定向增强预处理**（onnx 引擎）：二次识别的低置信块 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度/光照不均场景的识别准确率；高置信块不受影响（`rec.enhance`，默认关）
-- **推理性能调优**（onnx 引擎）：可配置 ORT 推理线程数与图优化等级；物理核多的机器显式设 4~8 线程，实测比默认快约 8 倍（`rec.intra_threads` / `rec.graph_opt`）
+- **大图分块检测**（onnx 引擎）：大图按块滑窗检测 + 跨块去重，绕开 det 960px 缩放上限，提升小字检出率（`det.tile_size`，默认 512）
+- **低置信度二次识别**（onnx 引擎）：置信度低于阈值的块放大后重识别，更可信才替换；高置信块直通零开销（`rec.refine`，默认开 / `rec.refine_threshold`）
+- **低置信块定向增强预处理**（onnx 引擎）：二次识别的低置信块 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度/光照不均场景的识别准确率；高置信块不受影响（`rec.enhance`，默认开）
+- **低置信块 AI 复核**（onnx 引擎 + AI 视觉模型，**2026-12-10 新增**）：主识别 + 二次识别之后置信度仍低于阈值的块裁成小图，一次性交给 AI 视觉模型重读并替换结果；复核块带标记、状态栏与结果卡横幅提示复核块数（`ai.refine_enabled`，默认关 / `ai.refine_threshold` / `ai.refine_max_blocks`）
+- **推理性能调优**（onnx 引擎）：ORT 推理线程数默认「自动」，按 min(逻辑核数, 8) 显式设置——高核机器上不再铺满常驻线程拖垮 GUI（`rec.intra_threads`）；图优化等级默认扩展档（`rec.graph_opt`）
 - **配置校验集中化**：`validateConfig()` 统一钳制全部数值范围（GUI onChange / CLI / HTTP / DLL 读配置共用同一套规则），load/save 两侧兜底，config.ini 永远合法
 - **结果区一键清空 / 分块折叠**：「清空」按钮清除原文、译文、识别块、分段、可信度与性能磁贴；原文与译文各带独立折叠/展开按钮，互不影响
 - **截图取景更亮**：框选覆盖窗的选区外暗化系数由 100 调整为 150（约 0.59 亮度），保留「选区明亮、选区外变暗」对比的同时不遮挡取景
@@ -139,13 +140,13 @@ CLI/HTTP 仍是独立 exe（console 子系统，保证 stdout 可用）；入口
 
 侧边栏含「外部入口」设置页：可分别开启/关闭 CLI / HTTP / DLL 三种外部集成（自动检测产物是否就绪、HTTP 服务是否在运行），并可修改 HTTP 服务的监听端口与绑定地址（`external.http.port` / `external.http.bind`），避免端口冲突。开关与地址写入 `config.ini`。
 
-**应用重启**：设置页「应用」卡提供「重启」按钮，系统托盘右键菜单为「显示 / 重启 / 退出」。重启会安全地保存当前配置、关闭常驻 OCR 引擎、释放单实例互斥体后启动新进程并退出旧进程——用于让仅重启生效的会话级设置（`rec.intra_threads` 推理线程数、`rec.graph_opt` 图优化等级、`det.tile_size` 分块块大小）重新加载。
+**应用重启 / 退出**：设置页「应用」卡提供「重启」「退出」两个按钮，系统托盘右键菜单为「显示 / 重启 / 退出」。两者都会安全地保存当前配置、关闭常驻 OCR 引擎、释放单实例互斥体；重启随后启动新进程并退出旧进程——用于让仅重启生效的会话级设置（`rec.intra_threads` 推理线程数、`rec.graph_opt` 图优化等级、`det.tile_size` 分块块大小）重新加载；退出则不启新实例，直接结束本进程。识别进行中时两者均被拒绝并提示。
 
 **界面主题**：设置页「界面」卡提供 6 套主流配色主题（`Blue` 蓝 / `Green` 绿 / `Purple` 紫 / `Orange` 橙 / `Red` 红 / `Dark` 深色），切换即时生效并写入 `config.ini`（`ui.theme`）。主题只改颜色、不改布局与交互；「复制成功」提示弹窗配色随主题自动适配。各主题文字与背景对比度均满足 WCAG AA（≥4.5:1）。全局默认字体为微软雅黑（正常无衬线字体），强调色只用于分段选中/主按钮等交互态，卡片标题与指标数值为中性色，视觉层级清晰不拥挤。
 
-**识别结果卡片**：识别文本按阅读顺序排序、段落聚合拼接；存在低置信度块（< 0.75）或疑似 l/1 混淆块时，结果卡顶部显示黄色警示横幅，原文中仅对问题块按段渲染警示黄，其余保持正常色。结果卡顶部为「复制OCR内容 / 复制翻译 / 清空」三按钮（清空后原文、译文、识别块、分段、可信度与性能磁贴一并归零，状态栏提示「已清空识别结果」）。原文与译文各带独立的「折叠 / 展开」按钮，可单独收起某一区块。设置页「引擎路径」卡可开关「大图分块检测（onnx）」（`det.tile_size`，推荐 512）、「低置信度二次识别（onnx）」（`rec.refine`，阈值 `rec.refine_threshold`，默认 0.75）、「低置信块增强预处理（onnx）」（`rec.enhance`，默认关，需配合 `rec.refine=1`）与「扩展图优化」（`rec.graph_opt`），并可设置「推理线程数」（`rec.intra_threads`，0=自动）。
+**识别结果卡片**：识别文本按阅读顺序排序、段落聚合拼接；存在低置信度块（< 0.75）或疑似 l/1 混淆块时，结果卡顶部显示黄色警示横幅，原文中仅对问题块按段渲染警示黄，其余保持正常色。结果卡顶部为「复制OCR内容 / 复制翻译 / 清空」三按钮（清空后原文、译文、识别块、分段、可信度与性能磁贴一并归零，状态栏提示「已清空识别结果」）。原文与译文各带独立的「折叠 / 展开」按钮，可单独收起某一区块。设置页「引擎路径」卡可开关「大图分块检测（onnx）」（`det.tile_size`，默认 512）、「低置信度二次识别（onnx）」（`rec.refine`，默认开，阈值 `rec.refine_threshold`，默认 0.75）、「低置信块增强预处理（onnx）」（`rec.enhance`，默认开，需配合 `rec.refine=1`）与「扩展图优化」（`rec.graph_opt`，默认开），并可设置「推理线程数」（`rec.intra_threads`，0=自动，按 min(逻辑核数, 8) 生效）。
 
-**识别后行为**：设置页「识别后行为」卡集中识别完成后的联动选项——「识别后自动复制」（`ui.auto_copy`）、「复制成功提示弹窗」开关（`ui.toast_enabled`，关闭后不再弹出提示框）与提示弹窗的持续时长、两行字号。弹窗仅在自动复制开启且输入源为截图/剪贴板图时弹出。
+**识别后行为**：设置页「识别后行为」卡集中识别完成后的联动选项——「识别后自动复制」（`ui.auto_copy`，默认开）、「复制成功提示弹窗」开关（`ui.toast_enabled`，关闭后不再弹出提示框）与提示弹窗的持续时长、两行字号。弹窗仅在自动复制开启且输入源为截图/剪贴板图时弹出。
 
 ### CLI 命令行工具
 
@@ -322,12 +323,16 @@ OCR_qf/
 | 配置项 | 说明 |
 |---|---|
 | `engine` | OCR 引擎：`AI` / `Onnx`（2026-12-09 起 Tiny / Paddle 已移除，旧配置残留值静默回落 `Onnx`） |
-| `ai.provider` | AI 服务商：`OpenAiCompatible` / `Doubao` / `Kimi` / `Zhipu` / `Ollama` |
+| ~~`ai.provider`~~ | **2026-12-10 已废弃删除**。原值 `OpenAiCompatible` / `Doubao` / `Kimi` / `Zhipu` / `Ollama`——这 5 家全部提供 OpenAI 兼容接口，AI 引擎构造的就是标准 chat completions 请求体，该键无任何消费点，厂商差异由 `ai.api_url` / `ai.api_key` / `ai.model` 表达。旧配置残留行被静默忽略，下次保存时自然抹掉 |
 | `translate.backend` | 翻译后端：`MyMemory` / `OnlineApi` / `LocalHttp` / `LlamaCpp` |
-| `translate.enabled` | 是否执行翻译（`1` = 开，`0` = 只识别） |
+| `translate.online_api_model` | 翻译「OnlineApi」后端的模型名（**2026-12-10 新增**）。此前该后端借用 `ai.model`（AI OCR 的视觉模型名），但翻译卡没有模型名输入框——拿 `qwen2.5-vl` 之类视觉模型翻译文本会失败/乱码且无处可改。现独立成键，与 `translate.local_http_model` / `translate.llamacpp_model` 对称；**留空则沿用 `ai.model`**（兼容旧配置） |
+| `ai.refine_enabled` | 低置信块 AI 复核开关（`1` = 开；`0` = 关，**默认**；**2026-12-10 新增**）。开启后 onnx 主识别 + 二次识别之后置信度仍低于 `ai.refine_threshold` 的块裁成小图，一次性交给 AI 视觉模型重读并替换结果（状态栏提示复核块数）。AI 是网络往返（秒级）且可能被幻觉改错，默认关闭；需 `ai.api_url` 已配置，仅 onnx 引擎生效 |
+| `ai.refine_threshold` | AI 复核触发阈值：低于该值的块才送 AI（范围 0.1~0.99，默认 `0.9`；**2026-12-10 新增**）。刻意高于 `rec.refine_threshold`（0.75）——实测 onnx 对糊图「自信地错」，字符级错误（O→0、Q→0）的块置信度仍 >0.88，0.5 阈值零触发；0.9 才能覆盖「高置信但错」的硬块。复核块会标记「AI 已复核」+ 横幅提示，可人工核对 |
+| `ai.refine_max_blocks` | 单次最多复核块数（范围 1~20，默认 `5`；**2026-12-10 新增**）。防止糊图一次送几十块，请求体与延迟失控；超出时按置信度取最低的 N 块 |
+| `translate.enabled` | 是否执行翻译（`1` = 开；`0` = 只识别，**默认**） |
 | `translate.source_lang` | 源语言（`auto` = 自动检测） |
 | `translate.target_lang` | 目标语言（如 `zh-CN`） |
-| `ui.auto_copy` | 识别后自动复制结果到剪贴板（`1` = 开） |
+| `ui.auto_copy` | 识别后自动复制结果到剪贴板（`1` = 开，**默认**） |
 | `ui.theme` | 界面主题：`Blue` / `Green` / `Purple` / `Orange` / `Red` / `Dark`（设置页「界面」卡可切换，即时生效；旧配置无此键时默认 `Blue`） |
 | `ui.toast_enabled` | 识别成功提示弹窗总开关（`1` = 开，默认；`0` = 关闭后不再弹出。仅在 `ui.auto_copy=1` 且为 OCR 源时生效；旧配置无此键时默认开启） |
 | `ui.font_size` | 结果文本字号（范围 10~40，超范围自动钳制） |
@@ -335,12 +340,12 @@ OCR_qf/
 | `ui.toast_duration_sec` | 识别成功提示弹窗持续秒数（`0` = 不弹；范围 0~10，超范围自动钳制） |
 | `ui.toast_font_size` | 提示弹窗识别文本字号（范围 8~48，超范围自动钳制） |
 | `ui.toast_font_size_line1` | 提示弹窗第一行（"已复制到剪贴板"）字号（范围 8~48，超范围自动钳制） |
-| `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 推荐；范围 64~4096，仅 onnx 引擎生效 |
-| `rec.refine` | onnx 低置信度二次识别开关（`1` = 开；默认 `0`），仅 onnx 引擎生效 |
+| `det.tile_size` | onnx 大图分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = **默认**（推荐）；范围 64~4096，仅 onnx 引擎生效 |
+| `rec.refine` | onnx 低置信度二次识别开关（`1` = 开，**默认**；`0` = 关），仅 onnx 引擎生效 |
 | `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别（范围 0.1~0.99，默认 `0.75`） |
-| `rec.enhance` | onnx 低置信块定向增强预处理开关（`1` = 开；默认 `0`）：二次识别的 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度场景准确率；需配合 `rec.refine=1`，仅 onnx 引擎生效 |
-| `rec.intra_threads` | ORT 推理线程数（`0` = 自动/物理核数）；物理核多时设 `4~8` 可避免超线程争抢（实测 32 核机器 8 倍提速）；范围 1~256，需重启引擎 |
-| `rec.graph_opt` | ORT 图优化等级（`0` = 默认 ORT_ALL；`1` = 扩展 ORT_EXTENDED）；需重启引擎 |
+| `rec.enhance` | onnx 低置信块定向增强预处理开关（`1` = 开，**默认**；`0` = 关）：二次识别的 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度场景准确率；需配合 `rec.refine=1`，仅 onnx 引擎生效 |
+| `rec.intra_threads` | ORT 推理线程数（`0` = 自动，**默认**：按 min(逻辑核数, 8) 显式设置，高核机器不再铺满常驻线程）；显式值范围 1~256 原样使用；需重启引擎 |
+| `rec.graph_opt` | ORT 图优化等级（`0` = ORT_ALL；`1` = 扩展 ORT_EXTENDED，**默认**）；需重启引擎 |
 | `paths.onnx_model_dir` | Onnx 引擎模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
 | `paths.onnx_runtime` | Onnx 引擎 `onnxruntime.dll` 路径（空时自动探测） |
 | `external.cli.enabled` | CLI 外部入口开关（`1` = 开；统一入口 `--cli` 检查此开关） |

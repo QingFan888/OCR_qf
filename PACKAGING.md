@@ -85,8 +85,39 @@ OCR_qf-vX.Y.Z-win64/
      不会导致启动失败；但打包前仍建议回读确认。
 3. 其余键保持 example 默认值（`paths.tiny_*` / `paths.paddle_*` / `paths.venv_python`
    键已随路线移除，example 中不再存在）。
+4. **确认 AI / 翻译卡的三件套是 example 占位值**（`ai.api_url`、`ai.api_key`、`ai.model`，
+   以及 `translate.online_api_*` / `translate.local_http_*`）：本地调试时 GUI「保存设置」会
+   **整份重写 `config.ini`**，把调试用的 URL / Key / 模型名写进去；从 `build/` 直接拷 `config.ini`
+   就会连这些一起带进包里。占位值应为 `http://localhost:11434/v1/chat/completions` + 空 key +
+   `qwen2.5:7b`（见 `config.example.ini`）。
 
-校验：`grep -E "E:/|C:/|D:/" config.ini` 应**零命中**，且 `grep -n "^engine"` 显示 `engine=Onnx`。
+校验一（机器路径）：`grep -E "E:/|C:/|D:/" config.ini` 应**零命中**，且 `grep -n "^engine"` 显示 `engine=Onnx`。
+
+校验二（**本机 AI 配置**，防调试配置随包发布）：
+
+```bash
+# ① 本机端口特征：文档/配置里不应出现「指向本机端口的 chat/completions 地址」。
+#    合法占位值是 localhost:11434（Ollama 默认口），命中即为本机调试配置泄漏。
+grep -rnE ":(808[0-9]|8081|8082)/v1/chat/completions" --include="*.ini" --include="*.md" . | grep -v "^./build/"
+#    期望零输出。QuickStart.md 里的 localhost:8080/v1/chat/completions 是**用户自测示例**，
+#    若将来改了那处示例，这条会跟着报，属正常，按实际情况判断即可。
+
+# ② 模型名特征：example 占位模型是 qwen2.5:7b，任何**其他** qwen* 型号都应视为本机配置残留。
+grep -rniE "qwen" --include="*.ini" --include="*.md" . | grep -viE "qwen2\.5|qwen-vl"
+#    期望零输出。
+```
+
+> **不要**把 `127\.0\.0\.1|localhost:[0-9]{4,5}` 并进上面这些——`127.0.0.1` 是 `external.http.bind`
+> 的**默认绑定地址**，在 `config.example.ini`、`docs/API_REFERENCE.md`、`docs/USAGE_GUIDE.md`、
+> `CHANGELOG.md` 里有几十处**合法**命中（2026-12-10 实测裸跑 59 处命中，全是噪音），
+> 并进同一条命令会让这条校验永远红着、失去信号价值。所以端口特征只匹配**具体值 + `/v1/` 路径**，
+> 而不是任意回环地址。
+
+> **教训（2026-12-10）**：`CHANGELOG.md` 与 `engines/ai/ai_engine.cpp` 的注释里曾写明本地
+> 推理模型的具体名称与服务端标识，而 CHANGELOG **在发布清单 §1 里随包发**，源码也会公开仓库——
+> 等于把本机调试环境信息带进了公开产物。两处已改为「本地部署的推理型视觉模型」这类描述。
+> **规则：文档与注释里不写具体模型名 / 服务商标识 / 本机端口**，需要举例时用 example 占位值。
+> 另注意：本文件自身的校验命令含特征串，跑 ① ② 时会命中本文件——**看结果时忽略 `./PACKAGING.md` 行**。
 
 `paths.onnx_model_dir=assets/models/PP-OCRv6_tiny` 保持 example 里的相对值即可——
 `session.cpp:77` / `ui_state.cpp:79` 会在真正使用时经 `cli::resolvePath(baseDir, ...)` 相对 exe 目录解析，
@@ -174,6 +205,15 @@ MSYS2_ARG_CONV_EXCL="*" cmake --build . --target OCR_qf ocr_qf_cli ocr_qf_http o
       find . \( -name "*.log" -o -name "*_test.exe" -o -name "inference.*" -o -name "*.ttf" \) \
         -o -type d \( -name engines -o -name runtime \)
       ```
+- [ ] **本机 AI 配置零泄漏**（在**包目录**跑，扫的是最终产物；命令与判读口径见 §2 校验二）：
+      ```bash
+      grep -rnE ":(808[0-9]|8081|8082)/v1/chat/completions" --include="*.ini" --include="*.md" .
+      grep -rniE "qwen" --include="*.ini" --include="*.md" . | grep -viE "qwen2\.5|qwen-vl"
+      grep -nE "^ai\.(api_url|api_key|model)|^translate\.(online_api|local_http)_(url|key|model)" config.ini
+      ```
+      前两条应**零输出**（若命中 `./PACKAGING.md` 行，那是本文件里的校验命令自身，忽略）；
+      第三条应只剩 example 占位值（`localhost:11434` + 空 key + `qwen2.5:7b`），
+      **不应出现** `127.0.0.1` 或本机调试端口。
 - [ ] **exe 内嵌图标已生效**：解析 PE 的 `.rsrc` 段虚拟大小，嵌了图标应为几百 KB
       （与 `assets/icon.ico` 同量级），没嵌只剩几 KB 空壳。**不要**用「exe 里能搜到
       `ICON` 字样」当证据——那是误判来源。

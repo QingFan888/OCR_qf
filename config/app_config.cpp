@@ -38,24 +38,10 @@ static std::string engineToStr(EngineType e) {
     return "Onnx";
 }
 
-static bool strToAiProvider(const std::string& s, AiProvider& out) {
-    if (s == "OpenAiCompatible") { out = AiProvider::OpenAiCompatible; return true; }
-    if (s == "Doubao")           { out = AiProvider::Doubao;           return true; }
-    if (s == "Kimi")             { out = AiProvider::Kimi;             return true; }
-    if (s == "Zhipu")            { out = AiProvider::Zhipu;            return true; }
-    if (s == "Ollama")           { out = AiProvider::Ollama;           return true; }
-    return false;
-}
-static std::string aiProviderToStr(AiProvider p) {
-    switch (p) {
-        case AiProvider::OpenAiCompatible: return "OpenAiCompatible";
-        case AiProvider::Doubao:           return "Doubao";
-        case AiProvider::Kimi:             return "Kimi";
-        case AiProvider::Zhipu:            return "Zhipu";
-        case AiProvider::Ollama:           return "Ollama";
-    }
-    return "Ollama";
-}
+// ⚠ 2026-12-10：strToAiProvider / aiProviderToStr 已删除（AiProvider 枚举移除）。
+// 5 家服务商全走 OpenAI 兼容接口，ai.provider 无任何消费点，属死配置。
+// 旧 config.ini 里残留的 ai.provider=xxx 行会落到 loadConfig 的「无匹配键」
+// 路径（逐键 if-else 链尾无 else，不匹配即跳过），静默忽略、不报错。
 
 static bool strToTranslateBackend(const std::string& s, TranslateBackend& out) {
     if (s == "MyMemory")  { out = TranslateBackend::MyMemory;  return true; }
@@ -103,9 +89,33 @@ double clampRefineThreshold(double v) {
 }
 
 int clampIntraThreads(int v) {
-    // 0 = 自动（不设置，ORT 默认=物理核数）；负值回落 0；正数钳 1~256。
+    // 0 = 自动（不设置，ORT 默认=逻辑核数）；负值回落 0；正数钳 1~256。
     if (v <= 0) return 0;
     return std::max(kClampThreadsMin, std::min(kClampThreadsMax, v));
+}
+
+int clampAiRefineMaxBlocks(int v) {
+    // 低置信块 AI 复核的块数上限（2026-12-10）：钳 1~20。
+    // 0/负值无意义（关闭复核用开关 ai.refine_enabled，不是块数），回落默认 5。
+    if (v <= 0) return 5;
+    return std::max(kClampAiRefineMaxMin, std::min(kClampAiRefineMaxMax, v));
+}
+
+// 「自动」线程数归一（2026-12-10，方案 A）。
+// 背景：rec.intra_threads=0 时 ORT 按**逻辑核数**建 intra-op 线程池，且该
+// 线程池随 CreateSession 创建后**进程生命周期常驻**（idle 也占调度配额与
+// 内存带宽）。核多的机器上表现为「GUI 卡顿、其他程序抢不到核」。
+// 归一规则：
+//   · v > 0  → 原样返回（用户显式配置的值一律尊重，不被上限覆盖）；
+//   · v == 0 → min(逻辑核数, kAutoIntraThreadsCap)。
+// 逻辑核数用 std::thread::hardware_concurrency()（C++11 标准接口，Windows 上
+// 即 GetLogicalProcessorInformation 的口径，与 ORT 默认线程数一致）；取不到
+// （返回 0，极端情况）时回落 cap 本身——cap 是保守值，宁可少铺线程也不铺满。
+int resolveIntraThreads(int v) {
+    if (v > 0) return v;
+    int logical = static_cast<int>(std::thread::hardware_concurrency());
+    if (logical <= 0) logical = kAutoIntraThreadsCap;   // 取不到 → 直接用 cap
+    return std::min(logical, kAutoIntraThreadsCap);
 }
 
 int clampGraphOpt(int v) {
@@ -160,6 +170,11 @@ void validateConfig(AppConfig& cfg) {
     cfg.rec_refine_threshold = clampRefineThreshold(cfg.rec_refine_threshold);
     cfg.rec_intra_threads    = clampIntraThreads(cfg.rec_intra_threads);
     cfg.rec_graph_opt        = clampGraphOpt(cfg.rec_graph_opt);
+    // 低置信块 AI 复核（2026-12-10）：阈值复用 refine 的 0.1~0.99 钳制；
+    // NaN 防护同 font_size 的处理（std::min/max 对 NaN 行为不确定）。
+    if (std::isfinite(cfg.ai_refine_threshold)) cfg.ai_refine_threshold = clampRefineThreshold(cfg.ai_refine_threshold);
+    else                                         cfg.ai_refine_threshold = 0.9;
+    cfg.ai_refine_max_blocks = clampAiRefineMaxBlocks(cfg.ai_refine_max_blocks);
     // UI 字号/时长（2026-12-08，C1）：手改 config.ini 的越界值在此被钳制。
     // NaN 防护：std::min/max 对 NaN 的行为不确定（比较均为 false），
     // 先做一次区间判断，非有限值一律回落默认（13/3/11/12），与
@@ -209,8 +224,13 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
                     return false;
                 }
             }
-        } else if (key == "ai.provider") {
-            if (!strToAiProvider(val, cfg.ai_provider)) return false;
+        // ⚠ 2026-12-10：原 "ai.provider" 分支已删除（AiProvider 枚举移除，
+        // 5 家服务商全走 OpenAI 兼容接口，该键无任何消费点）。旧 config.ini 里
+        // 残留的 ai.provider=xxx 行现在落到链尾的「无匹配」路径——与任何其他
+        // 废弃键（如历史上的 tiny/paddle 路径键）行为一致：静默忽略、不报错、
+        // 不影响其余键解析。**不要**为它单加一个空分支：那会传递「此键仍受支持」
+        // 的错误信号，且 config/ 是底层库（CLI/HTTP/DLL 都链接），打不了
+        // app/ 层的 diag::log（反向依赖破坏分层，且 diag 开关此时尚未启用）。
         } else if (key == "translate.backend") {
             if (!strToTranslateBackend(val, cfg.translate_backend)) return false;
         } else if (key == "translate.enabled") {
@@ -273,7 +293,8 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             // 低置信块定向增强预处理开关（灰度化 + CLAHE）。
             cfg.rec_enhance = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "rec.intra_threads") {
-            // ORT intra-op 线程数。非法/负值回落 0（ORT 默认=物理核数）。
+            // ORT intra-op 线程数。非法/负值回落 0（自动：引擎 start 时经
+            // resolveIntraThreads 归一到 min(逻辑核数, kAutoIntraThreadsCap=8)）。
             // 钳制规则集中于 clampIntraThreads（1~256，0=自动）。
             try { cfg.rec_intra_threads = clampIntraThreads(std::stoi(val)); }
             catch (...) { cfg.rec_intra_threads = 0; }
@@ -288,6 +309,12 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.online_api_url = val;
         } else if (key == "translate.online_api_key") {
             cfg.online_api_key = val;
+        } else if (key == "translate.online_api_model") {
+            // 翻译「在线 API」后端的模型名（2026-12-10 新增）。此前
+            // OnlineApiTranslator 借用 cfg_.ai_model，但翻译卡没有模型名输入框，
+            // 用户拿 AI 卡的视觉模型名（qwen2.5-vl 等）去翻译文本会失败/乱码。
+            // 旧配置无此键时保持空串，翻译层回落到「借 ai_model」的旧行为。
+            cfg.online_api_model = val;
         } else if (key == "translate.local_http_url") {
             cfg.local_http_url = val;
         } else if (key == "translate.local_http_model") {
@@ -302,6 +329,18 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             cfg.ai_api_key = val;
         } else if (key == "ai.model") {
             cfg.ai_model = val;
+        } else if (key == "ai.refine_enabled") {
+            // 低置信块 AI 复核开关（2026-12-10 新增，默认关）：
+            // onnx 识别 + refine 后仍低的块裁小图交 AI 视觉模型重读。
+            cfg.ai_refine_enabled = (val == "1" || val == "true" || val == "True" || val == "yes");
+        } else if (key == "ai.refine_threshold") {
+            // 触发阈值：钳 0.1~0.99（复用 clampRefineThreshold）；非法回落默认 0.9。
+            try { cfg.ai_refine_threshold = clampRefineThreshold(std::stod(val)); }
+            catch (...) { cfg.ai_refine_threshold = 0.9; }
+        } else if (key == "ai.refine_max_blocks") {
+            // 单次最多复核块数：钳 1~20；非法/0 回落默认 5。
+            try { cfg.ai_refine_max_blocks = clampAiRefineMaxBlocks(std::stoi(val)); }
+            catch (...) { cfg.ai_refine_max_blocks = 5; }
         } else if (key == "security.allow_invalid_cert") {
             // TLS 证书校验放宽开关（P0-SEC1）。默认 false=严格校验；
             // 仅企业代理/自签场景显式写 1 才放宽（只影响 HTTPS 请求）。
@@ -331,9 +370,13 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             // 钳制路径，语义恰好都对（0 视为无意义输入），不必引入额外校验函数。
             cfg.external_http_capture_timeout_sec = atoi(val.c_str());
         } else if (key == "external.http.no_window") {
-            // HTTP 服务控制台窗口隐藏（2026-12-09）。默认 false=显示窗口；
-            // 旧配置无此键保持默认（显示），行为与旧版一致。
+            // HTTP 服务控制台窗口隐藏（2026-12-09）。**默认 true=隐藏**
+            //（2026-12-10 起）；旧配置显式写 0 时仍显示窗口（尊重用户选择）。
             cfg.external_http_no_window = (val == "1" || val == "true" || val == "True" || val == "yes");
+        } else if (key == "external.http.follow_ui") {
+            // HTTP 服务跟随 UI 同开同关（2026-12-10）。默认 false=不跟随；
+            // 旧配置无此键保持默认（不跟随），行为与旧版一致。
+            cfg.external_http_follow_ui = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "diag.enabled") {
             // 诊断日志开关（P2-5）。默认 false；旧配置无此键保持默认。
             cfg.diag_enabled = (val == "1" || val == "true" || val == "True" || val == "yes");
@@ -345,7 +388,7 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
     return true;
 }
 
-// 将配置写入 key=value 文本文件（全部 45 个 key，含 security.allow_invalid_cert、
+// 将配置写入 key=value 文本文件（全部 43 个 key，含 security.allow_invalid_cert、
 // external.http.token 与 diag.enabled）
 bool saveConfig(const std::string& path, const AppConfig& cfg) {
     std::ofstream fout(path);
@@ -358,7 +401,9 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     validateConfig(safe);
 
     fout << "engine=" << engineToStr(safe.engine) << "\n";
-    fout << "ai.provider=" << aiProviderToStr(safe.ai_provider) << "\n";
+    // ⚠ 2026-12-10：不再落盘 ai.provider（AiProvider 枚举已删除，该键无消费点）。
+    // 旧 config.ini 里的残留行在下次 saveConfig 时被自然抹掉（整份重写），
+    // 无需迁移代码。
     fout << "translate.backend=" << translateBackendToStr(safe.translate_backend) << "\n";
     fout << "translate.enabled=" << (safe.enable_translate ? "1" : "0") << "\n";
     fout << "translate.source_lang=" << safe.source_lang << "\n";
@@ -382,6 +427,10 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "translate.mymemory_email=" << safe.mymemory_email << "\n";
     fout << "translate.online_api_url=" << safe.online_api_url << "\n";
     fout << "translate.online_api_key=" << safe.online_api_key << "\n";
+    // 翻译「在线 API」后端的模型名（2026-12-10 新增，与 local_http_model /
+    // llamacpp_model 对称）。空串也照写——loadConfig 读到空串即保持空，
+    // 翻译层据此回落「借 ai_model」的旧行为，round-trip 一致。
+    fout << "translate.online_api_model=" << safe.online_api_model << "\n";
     fout << "translate.local_http_url=" << safe.local_http_url << "\n";
     fout << "translate.local_http_model=" << safe.local_http_model << "\n";
     fout << "translate.llamacpp_exe=" << safe.llamacpp_exe << "\n";
@@ -389,6 +438,10 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "ai.api_url=" << safe.ai_api_url << "\n";
     fout << "ai.api_key=" << safe.ai_api_key << "\n";
     fout << "ai.model=" << safe.ai_model << "\n";
+    // 低置信块 AI 复核（2026-12-10 新增）：开关 + 阈值 + 块数上限。
+    fout << "ai.refine_enabled=" << (safe.ai_refine_enabled ? "1" : "0") << "\n";
+    fout << "ai.refine_threshold=" << safe.ai_refine_threshold << "\n";
+    fout << "ai.refine_max_blocks=" << safe.ai_refine_max_blocks << "\n";
     fout << "security.allow_invalid_cert=" << (safe.allow_invalid_cert ? "1" : "0") << "\n";
     fout << "external.cli.enabled=" << (safe.external_cli ? "1" : "0") << "\n";
     fout << "external.http.enabled=" << (safe.external_http ? "1" : "0") << "\n";
@@ -402,9 +455,12 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
          << (safe.external_http_interactive_capture ? "1" : "0") << "\n";
     fout << "external.http.capture_timeout_sec="
          << safe.external_http_capture_timeout_sec << "\n";
-    // HTTP 服务控制台窗口隐藏（2026-12-09）：默认 false=显示窗口。
+    // HTTP 服务控制台窗口隐藏（2026-12-09）：默认 true=隐藏（2026-12-10 起）。
     fout << "external.http.no_window="
          << (safe.external_http_no_window ? "1" : "0") << "\n";
+    // HTTP 服务跟随 UI 同开同关（2026-12-10）：默认 false=不跟随。
+    fout << "external.http.follow_ui="
+         << (safe.external_http_follow_ui ? "1" : "0") << "\n";
     fout << "diag.enabled=" << (safe.diag_enabled ? "1" : "0") << "\n";
 
     return true;
@@ -567,6 +623,40 @@ bool readIniBoolEarly(const std::string& path, const std::string& key) {
         return !(v == "0" || v == "false" || v == "False" || v == "no");
     }
     return true;  // 未找到该键或文件不存在 → 默认开启（兼容旧配置）
+}
+
+// ── 早期布尔开关读取（带显式默认值，2026-12-10）──
+// 值解析规则与 readIniBoolEarly 完全一致；唯一区别是键缺失/文件不存在时
+// 返回 defaultVal 而非一律 true。用于默认关闭的开关（external.http.follow_ui）。
+bool readIniBoolEarlyDefault(const std::string& path, const std::string& key, bool defaultVal) {
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        const auto p = line.find('=');
+        if (p == std::string::npos) continue;
+        std::string k = trim(line.substr(0, p));
+        if (k != key) continue;
+        const std::string v = trim(line.substr(p + 1));
+        return !(v == "0" || v == "false" || v == "False" || v == "no");
+    }
+    return defaultVal;  // 未找到该键或文件不存在 → 返回调用方默认值
+}
+
+// ── 早期字符串读取（2026-12-10）──
+// 读 config.ini 中某个键的原始字符串值（trim 后）；键缺失/文件不存在时返回
+// fallback。用于 onStart/onShutdown 这类「配置加载前」需要读非布尔值的场景。
+std::string readIniStringEarly(const std::string& path, const std::string& key,
+                               const std::string& fallback) {
+    std::ifstream f(path);
+    std::string line;
+    while (std::getline(f, line)) {
+        const auto p = line.find('=');
+        if (p == std::string::npos) continue;
+        std::string k = trim(line.substr(0, p));
+        if (k != key) continue;
+        return trim(line.substr(p + 1));
+    }
+    return fallback;  // 未找到该键或文件不存在 → 返回 fallback
 }
 
 } // namespace ocr_qf

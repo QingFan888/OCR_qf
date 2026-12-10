@@ -213,8 +213,19 @@ void OnlineApiTranslator::stop() {}
 TranslateResult OnlineApiTranslator::translate(const std::string& text,
                                                const std::string&,
                                                const std::string& tgt) {
-    // P0-SEC1：在线 API 携带 Bearer key，默认严格校验证书
-    return openAiChat(cfg_.online_api_url, cfg_.online_api_key, cfg_.ai_model,
+    // P0-SEC1：在线 API 携带 Bearer key，默认严格校验证书。
+    //
+    // ⚠ 2026-12-10 模型名来源修正：此前这里传的是 cfg_.ai_model（AI OCR 引擎的
+    // 视觉模型名），但翻译卡的 OnlineApi 分支并没有模型名输入框——用户在 AI 卡
+    // 填的 qwen2.5-vl 之类视觉模型会被悄悄拿去翻译文本，要么失败要么输出乱码，
+    // 且用户无处可改。现改用独立键 translate.online_api_model，与 LocalHttp
+    // （local_http_model）、LlamaCpp（llamacpp_model）对称。
+    //
+    // 回落规则：online_api_model 为空（旧 config.ini 无此键）时仍借 ai_model，
+    // 保证升级后行为不变、不炸；一旦用户在翻译卡填了模型名就以它为准。
+    const std::string& model = cfg_.online_api_model.empty() ? cfg_.ai_model
+                                                             : cfg_.online_api_model;
+    return openAiChat(cfg_.online_api_url, cfg_.online_api_key, model,
                       text, tgt, cfg_.allow_invalid_cert);
 }
 

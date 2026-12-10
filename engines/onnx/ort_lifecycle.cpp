@@ -68,8 +68,13 @@ bool OnnxEngine::start(const AppConfig& cfg) {
     // 低置信块定向增强预处理开关（同 refine 策略，即时生效）。
     recEnhance_ = cfg.rec_enhance;
     // 会话选项快照：仅 CreateSession 时生效，运行中改配置需重启引擎。
-    // intraThreads_ 0 = 不设置（ORT 默认=物理核数）；graphOpt_ 0=ORT_ALL / 1=ORT_EXTENDED。
-    intraThreads_ = cfg.rec_intra_threads;
+    // intraThreads_ 0 = 不设置（ORT 默认=逻辑核数）；graphOpt_ 0=ORT_ALL / 1=ORT_EXTENDED。
+    // ⚠ 2026-12-10（方案 A）：0（自动）在核多的机器上是卡顿源——ORT 的 intra-op
+    //   线程池随 CreateSession 创建后进程生命周期常驻，idle 也占满调度配额。
+    //   这里把 0 归一到 min(逻辑核数, kAutoIntraThreadsCap)；用户显式配置的值
+    //（>0）原样透传，不被上限覆盖。归一只影响「实际传给 ORT 的值」，
+    //   cfg.rec_intra_threads 与 GUI 输入框仍显示用户原值（0=自动），语义不变。
+    intraThreads_ = ocr_qf::resolveIntraThreads(cfg.rec_intra_threads);
     graphOpt_ = cfg.rec_graph_opt;
 
     OrtStatus* st = ort_->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "ocr_qf", &env_);
@@ -80,8 +85,10 @@ bool OnnxEngine::start(const AppConfig& cfg) {
     if (st) { ort_->ReleaseStatus(st); return false; }
 
     // ── 会话选项（仅 onnx 引擎生效；改配置需重启引擎）──
-    // 1) intra-op 线程数：CPU EP 单次推理的算子内并行度。0 = 不设置（保持 ORT 默认）。
-    //    物理核多（如 16 核以上）时默认线程易因超线程/频率争抢变慢，可显式设 4~8。
+    // 1) intra-op 线程数：CPU EP 单次推理的算子内并行度。
+    //    intraThreads_ 已由 resolveIntraThreads 归一（0=自动 → min(逻辑核数, cap=8)），
+    //    故此处恒 > 0，总是显式设置——避免 ORT 按逻辑核数铺满常驻线程池拖垮 GUI。
+    //    实测（32 核机器，800×640 图）：默认 32 线程 ~381ms，4 线程 ~56ms（约 8 倍）。
     if (intraThreads_ > 0) {
         OrtStatus* stT = ort_->SetIntraOpNumThreads(options, intraThreads_);
         // 设置失败不致命：回落 ORT 默认线程数，仅影响性能。

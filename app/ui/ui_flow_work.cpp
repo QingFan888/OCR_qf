@@ -12,7 +12,15 @@
 #include "core/text_fix.hpp"  // looksLikeOneForEll（l/1 混淆检测）
 #include "core/ocr_engine.hpp" // createOcrEngine / OcrBlock / SegmentedText
 #include "core/translator.hpp"
+#include "engines/ai/ai_engine.hpp" // AIEngine::recognizeRegions（低置信块 AI 复核）
 #include "app/diag_log.hpp"
+// 低置信块 AI 复核：裁块用 OpenCV（imdecode/imencode/Rect）。
+// OCR_qf 目标已把 engines/onnx/deps/include 加进 include 路径
+// （CMakeLists.txt:157），直接 #include "opencv2/..." 即可；
+// opencv_world455.lib 本就链接，不新增依赖。
+#include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include <chrono>
 #include <string>
@@ -48,6 +56,7 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
     bool hasConfidence = false;
     bool lowConfidence = false;
     bool lOneSuspect = false;
+    int aiReviewedCount = 0;
     std::vector<ocr_qf::SegmentedText::Seg> segs;
     bool translationOk = false;
 
@@ -69,6 +78,7 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             st.hasConfidence = hasConfidence;
             st.lowConfidence = lowConfidence;
             st.lOneSuspect = lOneSuspect;
+            st.aiReviewedCount = aiReviewedCount;
             st.segs = std::move(segs);
             st.translationOk = translationOk;
         }
@@ -202,6 +212,91 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 finish();
                 return;
             }
+
+            // ── 低置信块 AI 复核（2026-12-10 新增，默认关）──
+            // 触发条件：开关开 + AI URL 已配 + 当前是 onnx 引擎 + 存在
+            // 置信度低于 ai_refine_threshold 的块（refine 已在 recognize
+            // 内部救过一轮，这里只处理「仍低」的硬块）。
+            // 流程：筛块（按置信度升序取最低 N 块）→ 裁块小图 →
+            // AIEngine::recognizeRegions 一次请求复核 → 替换文本。
+            // 替换策略：无条件替换（AI 无置信度，「更可信才换」规则失效），
+            // 但块标记 reviewedByAI + confidence 置 0（无置信度语义），
+            // 状态栏追加「AI 复核 N 块」，让用户能看出哪些块是 AI 改的。
+            if (cfg.ai_refine_enabled && !cfg.ai_api_url.empty()
+                && cfg.engine == ocr_qf::EngineType::Onnx) {
+                const auto tAi = std::chrono::steady_clock::now();
+                // ① 筛选候选块：confidence < 阈值 且 未复核过
+                std::vector<size_t> cand;
+                for (size_t i = 0; i < r.blocks.size(); ++i) {
+                    if (r.blocks[i].confidence < cfg.ai_refine_threshold
+                        && !r.blocks[i].reviewedByAI)
+                        cand.push_back(i);
+                }
+                // ② 超过上限时按置信度升序取最低的 N 块（最可疑的先复核）
+                if (cand.size() > static_cast<size_t>(cfg.ai_refine_max_blocks)) {
+                    std::sort(cand.begin(), cand.end(), [&](size_t a, size_t b) {
+                        return r.blocks[a].confidence < r.blocks[b].confidence;
+                    });
+                    cand.resize(static_cast<size_t>(cfg.ai_refine_max_blocks));
+                    // 恢复阅读顺序（升序裁完再按原下标排，避免裁块顺序乱）
+                    std::sort(cand.begin(), cand.end());
+                }
+                if (!cand.empty()) {
+                    // ③ 解码原图 + 裁块（外扩 4px 边距，防 det 框贴边切字）
+                    cv::Mat src = cv::imdecode(cv::Mat(img), cv::IMREAD_COLOR);
+                    std::vector<std::vector<unsigned char>> crops;
+                    std::vector<size_t> validIdx;   // crops 与 r.blocks 的对应下标
+                    if (!src.empty()) {
+                        const int pad = 4;
+                        for (size_t i : cand) {
+                            const ocr_qf::OcrBlock& b = r.blocks[i];
+                            int x0 = std::max(0, b.x - pad);
+                            int y0 = std::max(0, b.y - pad);
+                            int x1 = std::min(src.cols, b.x + b.w + pad);
+                            int y1 = std::min(src.rows, b.y + b.h + pad);
+                            if (x1 <= x0 || y1 <= y0) continue;
+                            cv::Mat crop = src(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+                            std::vector<unsigned char> buf;
+                            if (cv::imencode(".png", crop, buf)) {
+                                crops.push_back(std::move(buf));
+                                validIdx.push_back(i);
+                            }
+                        }
+                    } else {
+                        diag::log("doWork: AI refine skipped — imdecode failed");
+                    }
+                    // ④ 一次请求复核全部候选块
+                    if (!crops.empty()) {
+                        ocr_qf::AIEngine ai;
+                        ai.start(cfg);
+                        std::vector<std::string> texts;
+                        std::string aiErr;
+                        const bool aiOk = ai.recognizeRegions(crops, texts, aiErr);
+                        ai.stop();
+                        if (aiOk) {
+                            int replaced = 0;
+                            for (size_t k = 0; k < validIdx.size(); ++k) {
+                                ocr_qf::OcrBlock& b = r.blocks[validIdx[k]];
+                                if (k < texts.size() && !texts[k].empty()) {
+                                    b.text = texts[k];
+                                    b.confidence = 0.0;      // AI 无置信度
+                                    b.reviewedByAI = true;   // 标记供 UI 高亮
+                                    ++replaced;
+                                }
+                            }
+                            aiReviewedCount = replaced;
+                            diag::log("doWork: AI refine done, candidates=" + std::to_string(cand.size())
+                                      + " crops=" + std::to_string(crops.size())
+                                      + " replaced=" + std::to_string(replaced));
+                        } else {
+                            // 复核失败不阻断主流程：保留 onnx 结果，状态栏提示
+                            diag::log("doWork: AI refine failed: " + aiErr);
+                            status += std::string(" | AI 复核失败: ") + aiErr;
+                        }
+                    }
+                }
+            }
+
             // 分段拼接：segs 与 originalText 文本完全一致（buildSegmented 是
             // fullText 的内部实现）。UI 据此仅对「问题块」段渲染警示黄。
             auto segmented = r.buildSegmented();
@@ -232,6 +327,7 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             hasConfidence = false;
             lowConfidence = false;
             lOneSuspect = false;
+            aiReviewedCount = 0;
         }
 
         if (!originalText.empty() && !cfg.target_lang.empty() && cfg.enable_translate) {
@@ -262,6 +358,19 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
         status = std::string("完成 | 引擎:") + kEngineNames[static_cast<int>(cfg.engine)]
                   + " | 后端:" + kBackendNames[static_cast<int>(cfg.translate_backend)]
                   + " | 源:" + kSourceNames[inputSource];
+        // ⚠ 2026-12-10（方案 A）：OCR 源识别成功但文本为空 → 明确告知「未识别到文字」。
+        // 动机：AI 引擎现在对无文字图返回 ok=true + 空文本（哨兵 NULL 方案），
+        // 若状态栏只显示「完成」，用户会以为识别出了空内容或程序出错。
+        // 仅 OCR 源（0=截图 / 1=剪贴板图，见 ui_names.hpp 的 kSourceNames）才追加
+        // 此提示：剪贴板文字（2）本身就可能为空串，那是用户给的内容，不是识别结果。
+        if (originalText.empty() && (inputSource == 0 || inputSource == 1)) {
+            status += " | 未识别到文字";
+        }
+        // AI 复核提示：有块被 AI 重读替换时告知用户（复核块同时带
+        // reviewedByAI 标记，状态栏是全局提示、块标记是逐块定位）。
+        if (aiReviewedCount > 0) {
+            status += " | AI 复核 " + std::to_string(aiReviewedCount) + " 块";
+        }
 
         // ── 识别后自动复制 ──
         // 开启时：翻译有效则复制译文，否则复制原始识别文本；关闭时不复制。

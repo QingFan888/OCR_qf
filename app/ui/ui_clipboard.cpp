@@ -17,10 +17,11 @@
 
 namespace app {
 
-// ── 托盘重启请求桥接（C，定义在 app/tray.cpp）──
+// ── 托盘重启/退出请求桥接（C，定义在 app/tray.cpp）──
 // peek：刷新线程只读窥探，决定是否 requestUpdate 驱动一帧；
 // consume：compose（UI 线程）消费并复位（在 main.cpp 调用，此处仅声明 peek）。
 extern "C" int eui_tray_peek_restart_requested(void);
+extern "C" int eui_tray_peek_exit_requested(void);
 
 std::vector<unsigned char> clipBmp() {
     if (!IsClipboardFormatAvailable(CF_DIB)) return {};
@@ -314,11 +315,12 @@ void startRefreshThread() {
     std::thread([] {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            // 忙碌时持续驱动界面刷新；同时轮询托盘「重启」请求——
+            // 忙碌时持续驱动界面刷新；同时轮询托盘「重启 / 退出」请求——
             // 托盘点击不伴随 busy，若不主动 requestUpdate，compose 不会重跑，
-            // 重启标志将无人消费。命中即驱动一帧，由 compose（UI 线程）消费。
+            // 标志将无人消费。命中即驱动一帧，由 compose（UI 线程）消费。
             if (g_busy.load(std::memory_order_relaxed) ||
-                eui_tray_peek_restart_requested()) {
+                eui_tray_peek_restart_requested() ||
+                eui_tray_peek_exit_requested()) {
                 app::requestUpdate();
             }
         }

@@ -121,7 +121,7 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
     // 从原「翻译参数」卡（自动复制）与「界面」卡（弹窗滑块）归并到同一卡，
     // 使设置层级与功能归类一致：识别 → 复制 → 提示，一条链路一处配置。
     widgets::addCard(ui, "card_after_recognize", "识别后行为", style, inW, [&]() {
-        // 1) 识别后自动复制（从「翻译参数」卡移入）
+        // 1) 识别后自动复制（从「翻译参数」卡移入）。2026-12-10 起默认开启。
         widgets::addCheckboxWithTip(ui, "chk_auto_copy", "识别后自动复制", rs.cfg.auto_copy,
             [&live](bool on) {
                 std::lock_guard<std::mutex> lock(g_stateMtx);
@@ -217,29 +217,66 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
     // 旧逻辑用 engineAvailable(AI)（即 ai_api_url 非空）做门槛，会形成死循环：
     // URL 为空 → 卡片隐藏 → 没地方填 URL → AI 永远不可用。
     // 改为常显，默认空值，用户可主动配置；配好 URL 后 AI 引擎才进入识别页引擎列表。
+    //
+    // ⚠ 2026-12-10：原「AI 服务商」5 段分段选择（OpenAI/Doubao/Kimi/Zhipu/
+    // Ollama，键 ai.provider）已删除。这 5 家全部提供 OpenAI 兼容接口，而
+    // ai_engine.cpp 构造的请求体就是标准 OpenAI chat completions 格式，全项目
+    // 没有任何消费点读 ai_provider——选哪家运行时行为完全一致，厂商差异早已被
+    // 下面三件套（URL + Key + 模型名）吸收。留着只会给用户「要为不同厂商做适配」
+    // 的错误暗示。将来若真要做厂商专属适配（私有参数/响应格式差异），按当时
+    // 的实际需求重新设计，不要复活这个枚举。
     widgets::addCard(ui, "card_ai", "AI 识别", style, inW, [&]() {
-        auto segAi = components::segmented(ui, "seg_ai_provider");
-        // 5 个分段，长标签（OpenAiCompatible）在大字号下会互相重叠：
-        // 用简短名 "OpenAI" 并把字号基数降到 11，保证大字号下不溢出。
-        segAi.items({"OpenAI", "Doubao", "Kimi", "Zhipu", "Ollama"})
-              .selected(static_cast<int>(rs.cfg.ai_provider))
-              .size(inW, 38.0f).fontSize(widgets::scaledFont(style.fs, 11.0f)).theme(th);
-        segAi.onChange([&live](int idx) {
-            std::lock_guard<std::mutex> lock(g_stateMtx);
-            live.cfg.ai_provider = static_cast<ocr_qf::AiProvider>(idx);
-            ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-            app::requestUpdate();
-        });
-        segAi.build();
         widgets::addInput(ui, "set_ai_url", "AI API URL", live.cfg.ai_api_url,
                           style, inW, ctx,
-                          "OpenAI 兼容 vision 接口地址（如 http://127.0.0.1:11434/v1/chat/completions）。填写后 AI 引擎才会出现在识别页引擎列表。");
+                          "OpenAI 兼容 vision 接口地址（如 http://127.0.0.1:11434/v1/chat/completions）。填写后 AI 引擎才会出现在识别页引擎列表。OpenAI / Doubao / Kimi / Zhipu / Ollama 等均用此格式，无需区分服务商。");
         widgets::addInput(ui, "set_ai_key", "AI API Key", live.cfg.ai_api_key,
                           style, inW, ctx,
                           "可选。本地服务（如 Ollama）通常留空；云端 API 填对应的密钥。");
         widgets::addInput(ui, "set_ai_model", "AI 模型名", live.cfg.ai_model,
                           style, inW, ctx,
                           "视觉模型名称（如 qwen2.5-vl、gpt-4o、glm-4v 等）。");
+
+        // ── 低置信块 AI 复核（2026-12-10 新增，默认关）──
+        // onnx 主识别 + 二次识别后仍低的块裁小图交 AI 重读。
+        // 依赖 AI URL 已配置（未配置时编排层自动跳过，开关本身不报错）。
+        widgets::addCheckboxWithTip(ui, "chk_ai_refine", "低置信块 AI 复核",
+            rs.cfg.ai_refine_enabled,
+            [&live](bool on) {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                live.cfg.ai_refine_enabled = on;
+                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                app::requestUpdate();
+            },
+            "开启后，onnx 识别 + 二次识别之后置信度仍低于阈值的文字块，"
+            "会裁成小图一次性交给 AI 视觉模型重读并替换结果（状态栏提示复核块数）。"
+            "AI 是网络往返（秒级）且可能被幻觉改错，默认关闭；需先配置上方 AI API URL。"
+            "仅 onnx 引擎生效。",
+            style, inW, tipZ);
+
+        // 复核触发阈值：float 语义，经 addClampedInput 统一构造。
+        // 钳制复用 clampRefineThreshold（0.1~0.99），非法回落默认 0.9。
+        widgets::addClampedInput<double>(ui, "set_ai_refine_threshold",
+            "AI 复核触发阈值",
+            [](const AppState& s) { return s.cfg.ai_refine_threshold; },
+            [](AppState& s, double v) { s.cfg.ai_refine_threshold = v; },
+            [](const std::string& v) { return std::stod(v); },
+            [](double v) { return ocr_qf::clampRefineThreshold(v); },
+            style, inW, ctx, "0.9",
+            "置信度低于该值的块才送 AI 复核。范围 0.1~0.99，默认 0.9；"
+            "刻意高于二次识别阈值（0.75）——实测 onnx 对糊图「自信地错」，"
+            "字符级错误的块置信度仍 >0.88，0.5 阈值零触发。复核块会标记"
+            "「AI 已复核」+ 横幅提示，可人工核对。改动后下次识别生效。");
+
+        // 单次最多复核块数：int 语义，钳 1~20，非法/0 回落默认 5。
+        widgets::addClampedInput<int>(ui, "set_ai_refine_max",
+            "AI 复核块数上限",
+            [](const AppState& s) { return s.cfg.ai_refine_max_blocks; },
+            [](AppState& s, int v) { s.cfg.ai_refine_max_blocks = v; },
+            [](const std::string& v) { return std::stoi(v); },
+            [](int v) { return ocr_qf::clampAiRefineMaxBlocks(v); },
+            style, inW, ctx, "5",
+            "单次最多复核的块数（1~20，默认 5）。防止糊图一次送几十块，"
+            "请求体与延迟失控；超出时按置信度取最低的 N 块。改动后下次识别生效。");
     });
 
     // 引擎路径卡：只列出「已安装引擎」的路径项。
@@ -257,12 +294,12 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
 
                 // ── 分块检测（det tiling）──
                 // 大图按块分别过 det 再跨块去重，绕开 960px 缩放上限，
-                // 提升整屏/大图场景的小字检出率。默认关闭（0）。
+                // 提升整屏/大图场景的小字检出率。2026-12-10 起默认开启（512）。
                 widgets::addCheckboxWithTip(ui, "chk_det_tile", "大图分块检测（onnx）",
                     rs.cfg.det_tile_size > 0,
                     [&live](bool on) {
                         std::lock_guard<std::mutex> lock(g_stateMtx);
-                        // 开 → 恢复推荐默认 512；关 → 0（整图检测）
+                        // 开 → 恢复默认块大小 512；关 → 0（整图检测）
                         live.cfg.det_tile_size = on ? 512 : 0;
                         ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
                         app::requestUpdate();
@@ -284,11 +321,11 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     [](const std::string& v) { return std::stoi(v); },
                     [](int v) { return ocr_qf::clampTileSize(v); },
                     style, inW, ctx, "512",
-                    "推荐 512。范围 64~4096，超范围自动钳制；0 = 关闭分块。改动后下次识别生效。");
+                    "默认 512。范围 64~4096，超范围自动钳制；0 = 关闭分块。改动后下次识别生效。");
 
                 // ── 二次识别（rec refine）──
                 // 低置信度块放大后重识别一次，取更可信结果替换；高置信块直通。
-                // 默认关闭；仅 onnx 引擎生效（引擎层实现，其他引擎忽略）。
+                // 2026-12-10 起默认开启；仅 onnx 引擎生效（引擎层实现，其他引擎忽略）。
                 widgets::addCheckboxWithTip(ui, "chk_rec_refine", "低置信度二次识别（onnx）",
                     rs.cfg.rec_refine,
                     [&live](bool on) {
@@ -304,7 +341,8 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 // ── 低置信块定向增强预处理（rec.enhance，步骤 F）──
                 // 二次识别的低置信块 crop 先做「灰度化 + CLAHE 对比度增强」
                 // 再进 rec，提升模糊/低对比度/光照不均场景准确率。
-                // 仅在「低置信度二次识别」开启时才有意义（依赖其路径）。
+                // 2026-12-10 起默认开启；仅在「低置信度二次识别」开启时才有意义
+                // （依赖其路径）。
                 widgets::addCheckboxWithTip(ui, "chk_rec_enhance", "低置信块增强预处理（onnx）",
                     rs.cfg.rec_enhance,
                     [&live](bool on) {
@@ -335,7 +373,8 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 // 改配置需重启引擎（会话选项只在 CreateSession 时生效），
                 // 与 refine 的「即时生效」不同，保存后下次启动才应用。
 
-                // 1) 图优化等级复选框：开 = ORT_EXTENDED（高级图分割），关 = ORT_ALL
+                // 1) 图优化等级复选框：开 = ORT_EXTENDED（高级图分割），关 = ORT_ALL。
+                //    2026-12-10 起默认开启（rec_graph_opt=1）。
                 widgets::addCheckboxWithTip(ui, "chk_ort_extended", "扩展图优化（onnx）",
                     rs.cfg.rec_graph_opt == 1,
                     [&live](bool on) {
@@ -349,7 +388,8 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     style, inW, tipZ);
 
                 // 2) intra-op 线程数输入：int 语义，经 addClampedInput 统一构造
-                //    （P1-C1）。0 = 不设置（ORT 默认=物理核数）；onChange 经
+                //    （P1-C1）。0 = 自动（2026-12-10 起引擎按 min(逻辑核数, 8)
+                //    显式设置，见 resolveIntraThreads）；onChange 经
                 //    ocr_qf::clampIntraThreads 钳制（1~256），非法输入不写入。
                 //    钳制规则与 loadConfig/saveConfig 共用同一实现（步骤 G）。
                 widgets::addClampedInput<int>(ui, "set_intra_threads",
@@ -359,8 +399,8 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     [](const std::string& v) { return std::stoi(v); },
                     [](int v) { return ocr_qf::clampIntraThreads(v); },
                     style, inW, ctx, "0",
-                    "ORT 单次推理的并行线程数。0 = 自动（物理核数）；"
-                    "物理核多时可设 4~8 避免超线程争抢。范围 1~256，"
+                    "ORT 单次推理的并行线程数。0 = 自动（按 min(逻辑核数, 8) 设置，"
+                    "高核机器不再铺满常驻线程拖垮界面）；显式值 1~256 原样使用。"
                     "需重启引擎生效（会话选项只在启动时应用）。");
             }
         });
@@ -369,6 +409,8 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
     widgets::addCard(ui, "card_translate", "翻译参数", style, inW, [&]() {
         // 「识别后自动复制」已移至「识别后行为」卡（与复制成功提示弹窗同属
         // 识别完成后的联动行为，归类更清晰）；本卡只保留翻译相关选项。
+        // 「执行翻译」2026-12-10 起默认关闭（translate.enabled=0）：翻译走
+        // MyMemory 免费接口（每日配额 + 依赖外网），默认关避免被动吃网络往返。
         widgets::addCheckboxWithTip(ui, "chk_translate", "执行翻译", rs.cfg.enable_translate,
             [&live](bool on) {
                 std::lock_guard<std::mutex> lock(g_stateMtx);
@@ -390,6 +432,13 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                                   style, inW, ctx);
                 widgets::addInput(ui, "set_online_key", "在线 API Key", live.cfg.online_api_key,
                                   style, inW, ctx);
+                // 翻译模型名（2026-12-10 新增）：此前 OnlineApiTranslator 借用
+                // AI 卡的 ai_model 当模型名，但本分支没有输入框——用户拿视觉模型名
+                // （qwen2.5-vl 等）去翻译文本会失败/乱码且无处可改。现独立成键
+                // translate.online_api_model，与下方 LocalHttp/LlamaCpp 对称。
+                widgets::addInput(ui, "set_online_model", "翻译模型名", live.cfg.online_api_model,
+                                  style, inW, ctx,
+                                  "OpenAI 兼容接口的翻译模型名（如 gpt-4o-mini、qwen-plus）。留空则沿用「AI 识别」卡的模型名（旧行为）。");
                 break;
             case ocr_qf::TranslateBackend::LocalHttp:
                 widgets::addInput(ui, "set_local_url", "本地 HTTP URL", live.cfg.local_http_url,
@@ -406,15 +455,17 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
         }
     });
 
-    // ── 卡片：应用（重启）──
+    // ── 卡片：应用（重启 / 退出）──
     // 「重启」用于让需要重启后生效的设置重新加载（如 rec.intra_threads /
     // rec.graph_opt / det.tile_size 等会话级选项，只在引擎 CreateSession 时读取）。
     // 重启流程：保存配置 → 关引擎 → 释放单实例互斥体 → 启新进程 → 退本进程
     // （见 ui_flow.cpp restartApp）。与托盘菜单「重启」同一入口。
+    // 「退出」（2026-12-10 新增）：保存配置 → 关引擎 → 释放互斥体 → 退本进程，
+    // 不启新实例（见 ui_flow.cpp exitApp）。
     widgets::addCard(ui, "card_app", "应用", style, inW, [&]() {
         widgets::hint(ui, "hint_restart",
                       "部分设置（如推理线程数、图优化等级、分块块大小）需重启后生效。"
-                      "点击「重启」将保存当前配置并重新启动应用。",
+                      "点击「重启」将保存当前配置并重新启动应用；点击「退出」保存配置后直接关闭应用。",
                       style);
         auto btnRestart = components::button(ui, "btn_restart");
         btnRestart.icon(0xF021).text("重启")          // 0xF021 = refresh/重启图标
@@ -423,11 +474,27 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                // 识别进行中不允许重启，避免引擎 reset 与 recognize 并发。
                .disabled(rs.busy);
         btnRestart.onClick([&live]() {
-            // restartApp 内部完成保存配置/关引擎/释放互斥体/启新进程/shutdown，
+            // restartApp 内部完成保存配置/关引擎/释放互斥体/启新进程/ExitProcess，
             // 调用后本进程即将退出，无需再 requestUpdate。
             restartApp(live);
         });
         btnRestart.build();
+
+        // ── 退出按钮（2026-12-10 新增，用户要求「重启下面加退出」）──
+        // 与「重启」并列：重启 = 保存配置 + 关引擎 + 启新实例 + 退本进程；
+        // 退出 = 保存配置 + 关引擎 + 退本进程（不启新实例）。
+        // 忙碌时同样禁用（与 exitApp 内部的 g_busy 拒绝双保险）：
+        // 识别进行中不允许退出，避免引擎 reset 与 recognize 并发。
+        auto btnExit = components::button(ui, "btn_exit");
+        btnExit.icon(0xF2F5).text("退出")          // 0xF2F5 = power-off/退出图标
+               .size(inW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th)
+               .disabled(rs.busy);
+        btnExit.onClick([&live]() {
+            // exitApp 内部完成保存配置/关引擎/释放互斥体/ExitProcess，
+            // 调用后本进程即将退出，无需再 requestUpdate。
+            exitApp(live);
+        });
+        btnExit.build();
     });
 }
 

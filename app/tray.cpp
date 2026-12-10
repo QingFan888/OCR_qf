@@ -57,6 +57,16 @@ TrayState g_tray;
 // 并调用 restartApp()。atomic 保证跨线程（托盘消息窗口线程 → UI 线程）安全。
 std::atomic<bool> g_restartRequested{false};
 
+// ── 退出请求标志（2026-12-10 新增）──
+// 与 g_restartRequested 同款机制：托盘菜单「退出」置位本标志，compose（UI 线程）
+// 通过 eui_tray_consume_exit_requested() 消费并调用 exitApp()。
+// 为什么不用 SDK 主循环的 Exit 通道：SDK 主循环消费 Exit 后走
+// glfwSetWindowShouldClose 的**正常关窗路径**（销毁窗口 → 退出 eui_app_run →
+// 进程自然结束），该路径**不会**执行 exitApp 的「保存配置 + 关引擎 + 释放互斥体」
+// 三步收尾；且托盘隐藏态下主循环在 glfwWaitEventsTimeout 里空转，关窗时机不可控。
+// 走应用层通道则保证：退出前配置已落盘、引擎已释放、互斥体已归还。
+std::atomic<bool> g_exitRequested{false};
+
 // ── 工具：UTF-8 → UTF-16。
 // SDK 以 WIN32_LEAN_AND_MEAN 模式引入 windows.h，MultiByteToWideCharW 在此环境下
 // 不可直接引用。iconPath 与 tooltip 均为 ASCII，逐字节提升为宽字符即可（ASCII 安全）。
@@ -278,7 +288,11 @@ LRESULT TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             switch (item) {
             case IDC_TRAY_SHOW: g_tray.showRequested = true; break;
             case IDC_TRAY_RESTART: g_restartRequested.store(true); break;
-            case IDC_TRAY_EXIT: g_tray.exitRequested = true; break;
+            // 退出：置位应用层标志，由 compose（UI 线程）消费并调 exitApp()
+            //（保存配置 + 关引擎 + 释放互斥体 + ExitProcess）。
+            // 不置位 g_tray.exitRequested（SDK 主循环的 Exit 通道走正常关窗路径，
+            // 跳过收尾三步，见 g_exitRequested 注释）。
+            case IDC_TRAY_EXIT: g_exitRequested.store(true); break;
             default: break;
             }
             return 0;
@@ -376,14 +390,6 @@ int eui_tray_consume_show_requested(void) {
     return 0;
 }
 
-int eui_tray_consume_exit_requested(void) {
-    if (g_tray.exitRequested) {
-        g_tray.exitRequested = false;
-        return 1;
-    }
-    return 0;
-}
-
 // ── 重启请求消费（自定义扩展，非 SDK 桥接）──
 // 托盘菜单点「重启」时置位 g_restartRequested；应用层在 compose（UI 线程）
 // 轮询本函数，命中则调 restartApp()。消费即复位，保证只触发一次。
@@ -393,6 +399,25 @@ int eui_tray_consume_restart_requested(void) {
         return 1;
     }
     return 0;
+}
+
+// 退出请求消费：shadow SDK 的 eui_tray_consume_exit_requested（原实现读
+// g_tray.exitRequested，该标志已不再被置位——托盘「退出」改走 g_exitRequested，
+// 见文件头说明）。保留同名以覆盖 SDK 主循环可能存在的调用点，语义不变：
+// 消费即复位，保证只触发一次。
+int eui_tray_consume_exit_requested(void) {
+    bool expected = true;
+    if (g_exitRequested.compare_exchange_strong(expected, false)) {
+        return 1;
+    }
+    return 0;
+}
+
+// 只读窥探（不复位）：供刷新线程判断是否需要 requestUpdate 驱动一帧，
+// 让 compose（UI 线程）去消费真正的退出请求。窥探与消费分离，避免
+// 刷新线程误吞标志导致 compose 永远看不到。
+int eui_tray_peek_exit_requested(void) {
+    return g_exitRequested.load() ? 1 : 0;
 }
 
 // 只读窥探（不复位）：供刷新线程判断是否需要 requestUpdate 驱动一帧，

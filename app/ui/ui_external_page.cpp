@@ -293,22 +293,43 @@ void renderExternalPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                           live.cfg.external_http_bind,
                           "默认 127.0.0.1（仅本机）；修改后需重启 HTTP 服务生效");
 
-                // ── 控制台窗口隐藏（2026-12-09）──
-                // 默认显示黑色控制台窗口（便于看启动日志/错误输出）；开启后
-                // 启动服务不显示窗口（服务仍正常运行）。仅影响下一次启动的进程。
+                // ── 服务跟随 UI 同开同关（2026-12-10）──
+                // 开启后：GUI 启动时自动拉起 ocr_qf_http.exe（走端口预检 + 去重，
+                // 失败静默），GUI 关闭时自动停止该服务。受上方「允许外部调用」
+                // 授权开关约束——授权关闭时不自动起服务。不跟随时服务需手动点
+                // 「启动服务」，GUI 退出后存活。修改后对**下一次** GUI 启动生效。
                 widgets::addCheckboxWithTip(
-                    ui, "ext_http_no_window", "隐藏 HTTP 服务控制台窗口",
-                    live.cfg.external_http_no_window,
+                    ui, "ext_http_follow_ui", "服务跟随 UI 同开同关",
+                    live.cfg.external_http_follow_ui,
                     [&live](bool on) {
                         std::lock_guard<std::mutex> lock(g_stateMtx);
-                        live.cfg.external_http_no_window = on;
+                        live.cfg.external_http_follow_ui = on;
                         ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
                         app::requestUpdate();
                     },
-                    "开启后，启动 HTTP 服务不再显示黑色控制台窗口（服务仍在后台"
-                    "正常运行）。仅影响下一次启动的服务进程，已运行的服务不受影响。"
-                    "排查问题时如需看窗口日志，请临时关闭本开关；也可开 diag.enabled=1 "
-                    "写日志文件。",
+                    "开启后，HTTP 服务随本窗口启动而自动启动、随本窗口关闭而停止"
+                    "（自动启动走端口预检与去重，失败不会打扰你）。受上方「允许外部"
+                    "调用」授权开关约束。不跟随时服务需手动点「启动服务」，且 GUI "
+                    "退出后服务继续运行。修改后对下一次 GUI 启动生效。",
+                    style, inW, tipZ);
+
+                // ── 控制台窗口隐藏（2026-12-09）──
+                // 默认隐藏黑色控制台窗口（2026-12-10 起 no_window 默认 true）；
+                // 关闭后启动服务显示窗口（便于看启动日志/错误输出）。仅影响下一次
+                // 启动的进程。
+                widgets::addCheckboxWithTip(
+                    ui, "ext_http_no_window", "显示 HTTP 服务控制台窗口",
+                    !live.cfg.external_http_no_window,
+                    [&live](bool on) {
+                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                        live.cfg.external_http_no_window = !on;
+                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
+                        app::requestUpdate();
+                    },
+                    "勾选后，启动 HTTP 服务时显示黑色控制台窗口（便于看启动日志/"
+                    "错误输出）；不勾选则窗口隐藏（服务仍在后台正常运行）。默认隐藏。"
+                    "仅影响下一次启动的服务进程，已运行的服务不受影响。排查问题时"
+                    "如需看窗口日志，请勾选本开关；也可开 diag.enabled=1 写日志文件。",
                     style, inW, tipZ);
 
                 // ── HTTP 抓屏设置（2026-12-09，无头抓屏第一步的配套开关）──
@@ -360,7 +381,10 @@ void renderExternalPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                            .size((inW - 8.0f) / 2.0f, 38.0f)
                            .fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(style.th, true)
                            .disabled(ext.httpRunning || rs.httpSvcStarting || !portOk);
-                    btnStart.onClick([&live, &ext, portOk, portNum]() {
+                    // 捕获说明：ext 是本页栈上局部值（detectExternal() 返回值），
+                    // 不可被跨帧回调引用捕获；此回调体只用 live/portOk/portNum，
+                    // 故不捕获 ext（2026-12-10 清理无用捕获，消除隐患）。
+                    btnStart.onClick([&live, portOk, portNum]() {
                         // 坑3：端口预检——冲突直接提示，不盲启
                         if (!portOk) {
                             std::lock_guard<std::mutex> lock(g_stateMtx);

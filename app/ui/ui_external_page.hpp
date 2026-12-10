@@ -24,6 +24,11 @@ struct ExternalStatus {
 // 检测指定进程是否在运行（用于判断 HTTP 服务是否已开启）。
 bool processRunning(const wchar_t* exeName);
 
+// UTF-16 → UTF-8（Win32 API 返回的宽字符消息转成窄字符）。定义在
+// ui_external_page.cpp；main.cpp 的 follow_ui 诊断日志也复用此函数
+//（避免重复定义 app::wideToUtf8 导致 LNK2005）。
+std::string wideToUtf8(const std::wstring& w);
+
 // 按进程名查找 PID（用于 TerminateProcess）。找到返回 PID，未找到返回 0。
 // 与 processRunning 同源（CreateToolhelp32Snapshot 枚举），但返回 PID 而非 bool。
 DWORD findProcessIdByName(const wchar_t* exeName);

@@ -278,6 +278,23 @@ target_compile_options(ocr_qf_api PRIVATE /utf-8)
 target_compile_definitions(ocr_qf_api PRIVATE NOMINMAX)
 target_link_libraries(ocr_qf_api PRIVATE winhttp ocr_qf_screen_grab ${OCRQF_OPENCV_LIB})
 
+# 低置信块 AI 复核管线复现（2026-12-10）：复刻 ui_flow_work.cpp 的编排逻辑
+# （onnx 识别 → 筛低置信块 → 裁块 → AIEngine::recognizeRegions → 替换对比），
+# 用于无人值守实测 AI 复核效果——GUI 流程无法脚本化触发，此工具补上验证缺口。
+add_executable(test_ai_refine
+    tools/test_ai_refine.cpp
+    core/ocr_engine.cpp
+    core/pipe_utils.cpp
+    core/json_extract.cpp
+    core/text_fix.cpp
+    config/app_config.cpp
+    ${OCRQF_ENGINE_SOURCES}
+)
+target_include_directories(test_ai_refine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
+target_compile_options(test_ai_refine PRIVATE /utf-8)
+target_compile_definitions(test_ai_refine PRIVATE NOMINMAX)
+target_link_libraries(test_ai_refine PRIVATE winhttp ${OCRQF_OPENCV_LIB})
+
 # DLL 集成验证宿主（动态 LoadLibrary + GetProcAddress）
 add_executable(ocr_qf_dll_test
     dll/test_dll.cpp

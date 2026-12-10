@@ -91,7 +91,8 @@ private:
     bool recEnhance_ = false;
 
     // ── ORT 会话选项（start 时快照 cfg.rec_intra_threads / cfg.rec_graph_opt）──
-    // intraThreads_ = 0 表示不设置（ORT 默认=物理核数）；graphOpt_ 0=ORT_ALL / 1=ORT_EXTENDED。
+    // intraThreads_ 已由 resolveIntraThreads 归一（0=自动 → min(逻辑核数, cap=8)），
+    // 故恒 > 0、总是显式设置；graphOpt_ 0=ORT_ALL / 1=ORT_EXTENDED（默认 1）。
     // 会话选项只在 CreateSession 时生效，改配置需重启引擎（与 refine 的"即时生效"不同）。
     int intraThreads_ = 0;
     int graphOpt_ = 0;
