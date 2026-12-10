@@ -67,6 +67,29 @@ struct AppState {
     // 与 aiReviewedCount「实际替换数」分开：候选数决定请求规模）。
     double aiRefineMs = 0.0;
     int aiCandidateCount = 0;
+    // ── L2 指标：二次识别耗时 + 内存峰值（2026-12-10 L2）──
+    // refineMs：onnx 二次识别（rec.refine）耗时，从 ocrMs 里拆出——引擎在
+    // recognize 内部完成 refine 后写入 lastRefineMs()，doWork 读回存这里。
+    // 未启用 refine 或非 onnx 引擎时为 0，折叠区磁贴据此显示「—」。
+    double refineMs = 0.0;
+    // memPeakMb：识别阶段内存峰值（MB）。doWork 开头采样私有字节，识别后
+    // 再采样取 max(峰值工作集, 开头私有字节 + (识别后私有字节 - 开头私有字节))
+    // ——识别后采样只能看到「当前」峰值，若识别途中峰值出现又回落，需加上
+    // 开头之前的存量才不漏。文本输入路径无识别阶段，恒 0（磁贴隐藏）。
+    double memPeakMb = 0.0;
+    // ── L3 指标：AI 复核明细（2026-12-10 L3）──
+    // aiCropMs / aiHttpMs / aiParseMs：复核段三段计时（裁块编码 / HTTP 请求
+    // 往返 / 响应解析替换），三者之和 ≤ aiRefineMs（筛块在计时起点前）。
+    // aiReqCount：实际编码进请求的裁块数（≤ aiCandidateCount，裁块失败会少）。
+    // aiCropsBytes：裁块 PNG 总字节（≈请求体大小，直接关联上传耗时与成本）。
+    // aiChangedCount：替换块中 AI 文本与 onnx 原文不一致的块数——复核真实
+    // 产出（若 AI 只是抄写原文，复核就是纯开销；替换但没改不算）。
+    double aiCropMs = 0.0;
+    double aiHttpMs = 0.0;
+    double aiParseMs = 0.0;
+    int aiReqCount = 0;
+    double aiCropsBytes = 0.0;
+    int aiChangedCount = 0;
     // 原文分段渲染：每段文本 + 对应块索引。UI 仅对「问题块」段（块级低置信度
     // 或 l/1 嫌疑）渲染警示黄，其余段保持正常色，便于快速定位问题位置。
     // 与 originalText 的文本拼接完全一致（buildSegmented 是 fullText 的内部实现）。
@@ -75,6 +98,11 @@ struct AppState {
     // 原文/译文区块折叠状态（UI 交互字段，worker 不写；清空结果时重置为展开）。
     bool collapseOrig = false;   // 原文区块是否折叠
     bool collapseTrans = false; // 译文区块是否折叠
+    // 性能卡「详细指标」折叠区状态（2026-12-10 L2/L3）：默认折叠（false），
+    // 用户点「展开」后显示 L2 引擎层 + L3 AI 明细。清空结果不重置它——
+    // 折叠状态是用户的阅读偏好，与结果内容无关（区别于 collapseOrig/Trans
+    // 的「结果清空即复位」语义）。
+    bool collapseMetrics = true;
 
     // ── HTTP 服务进程控制（2026-12-09，外部入口页「启动/停止服务」按钮）──
     // 与 external.http.enabled（授权开关，只管 OCR_qf.exe --http 转发路径）语义
@@ -136,10 +164,23 @@ struct RenderState {
     // aiRefineMs>0 表示本次复核实际执行过（性能卡据此条件显隐磁贴）。
     double aiRefineMs = 0.0;
     int aiCandidateCount = 0;
+    // L2 指标（快照自 AppState，2026-12-10 L2）：二次识别耗时 + 内存峰值。
+    // memPeakMb 为识别阶段内存峰值（MB），0 表示无识别阶段（文本输入）。
+    double refineMs = 0.0;
+    double memPeakMb = 0.0;
+    // L3 指标（快照自 AppState，2026-12-10 L3）：AI 复核三段计时与明细。
+    // aiCropsBytes 为裁块 PNG 总字节；aiChangedCount 为文本被改的块数。
+    double aiCropMs = 0.0;
+    double aiHttpMs = 0.0;
+    double aiParseMs = 0.0;
+    int aiReqCount = 0;
+    double aiCropsBytes = 0.0;
+    int aiChangedCount = 0;
     std::vector<ocr_qf::SegmentedText::Seg> segs;
     bool translationOk = false;
     bool collapseOrig = false;   // 原文区块是否折叠（快照自 AppState）
     bool collapseTrans = false; // 译文区块是否折叠（快照自 AppState）
+    bool collapseMetrics = true; // 详细指标折叠区是否折叠（快照自 AppState）
     // HTTP 服务进程控制状态（快照自 AppState，供外部入口页渲染启停按钮与提示）
     bool httpSvcStarting = false;
     std::string httpSvcMsg;

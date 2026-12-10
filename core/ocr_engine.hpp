@@ -46,6 +46,12 @@ public:
     virtual OcrResult recognize(const std::vector<unsigned char>& image_data) = 0;
     // 引擎名（与 kEngineNames 中对应项一致，小写）
     virtual std::string name() const = 0;
+    // 上一次 recognize 内部「二次识别（rec refine）」的耗时（毫秒）。
+    // 2026-12-10 L2：性能卡「详细指标」要展示二次识别耗时，但它发生在
+    // recognize 内部，外部无法直接计时——由引擎在 recognize 里计时并写入，
+    // 调用方（doWork）识别后读回。默认 0.0：无二次识别概念/未启用的引擎
+    // 无需实现；有该概念的引擎（onnx）在 recognize 末尾覆盖写。
+    virtual double lastRefineMs() const { return 0.0; }
 };
 
 // ── 引擎工厂函数类型 ──

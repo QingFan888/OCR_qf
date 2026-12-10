@@ -205,7 +205,8 @@ endif()
 # WinHTTP（翻译后端）、shell32（CommandLineToArgvW）、GDI+（截图剪贴板 + 托盘图标）、OpenCV world（OnnxEngine）
 # ocr_qf_screen_grab：无头抓屏静态库（2026-12-09，为第二步覆盖层接入预链接；
 # 当前 GUI 仍用 app/screen_capture.cpp 的交互框选，尚未切换到本库）
-target_link_libraries(OCR_qf PRIVATE winhttp shell32 gdiplus ocr_qf_screen_grab ${OCRQF_OPENCV_LIB})
+# psapi：性能卡「内存峰值」采样（GetProcessMemoryInfo，2026-12-10 L2）
+target_link_libraries(OCR_qf PRIVATE winhttp shell32 gdiplus psapi ocr_qf_screen_grab ${OCRQF_OPENCV_LIB})
 
 # 右键菜单无需管理员权限（uac manifest 由 SDK 处理）
 

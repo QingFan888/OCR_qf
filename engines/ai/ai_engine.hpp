@@ -24,9 +24,17 @@ public:
     // 每图一行「编号. 文本」；解析按行首编号匹配，缺行视为空串。
     // 与 recognize 的区别：recognize 是整图单文本（带 NULL 哨兵），
     // 本接口是多图批量编号输出（无哨兵——每张图独立判定）。
+    // stats（可选，2026-12-10 L3）：回填请求侧统计——httpMs（HTTP 往返
+    // 耗时）、bodyBytes（请求体字节，含 base64 图片）。失败路径同样回填
+    // 已发生的量（bodyBytes 始终有值；httpMs 在失败时为已耗时段）。
+    struct RegionStats {
+        double httpMs = 0.0;      // HTTP 往返耗时（组体后到响应读完）
+        double bodyBytes = 0.0;   // 请求体字节（base64 后体积，≈上传量）
+    };
     bool recognizeRegions(const std::vector<std::vector<unsigned char>>& pngList,
                           std::vector<std::string>& outTexts,
-                          std::string& error);
+                          std::string& error,
+                          RegionStats* stats = nullptr);
 
 private:
     AppConfig cfg_;

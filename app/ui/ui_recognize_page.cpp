@@ -203,6 +203,14 @@ void renderResultActions(eui::Ui& ui, float inW, AppState& live,
             live.aiReviewedCount = 0;
             live.aiRefineMs = 0.0;
             live.aiCandidateCount = 0;
+            live.refineMs = 0.0;
+            live.memPeakMb = 0.0;
+            live.aiCropMs = 0.0;
+            live.aiHttpMs = 0.0;
+            live.aiParseMs = 0.0;
+            live.aiReqCount = 0;
+            live.aiCropsBytes = 0.0;
+            live.aiChangedCount = 0;
             live.translationOk = false;
             live.engineStartMs = 0.0;
             live.ocrMs = 0.0;
@@ -211,6 +219,8 @@ void renderResultActions(eui::Ui& ui, float inW, AppState& live,
             live.totalMs = 0.0;
             live.collapseOrig = false;
             live.collapseTrans = false;
+            // collapseMetrics 不重置：折叠状态是用户的阅读偏好，与结果
+            // 内容无关（区别于 collapseOrig/Trans 的「结果清空即复位」）。
             live.status = "已清空识别结果";
             app::requestUpdate();
         });
@@ -286,6 +296,28 @@ void renderCollapsibleBlock(eui::Ui& ui, float inW, AppState& live,
     }).build();
     // 折叠时只隐藏内容区，标签行保留（用户能看到区块仍在）。
     if (!collapsed) renderContent();
+}
+
+// ── 详细指标辅助格式化（2026-12-10 L2/L3）──
+// fmtMb：内存峰值（MB）格式化。>=1GB 显示 x.xx GB，否则 x.0 MB；
+// 0 值由调用方判（无识别阶段不显示，而不是显示 0.0 MB 误导）。
+static std::string fmtMb(double mb) {
+    char buf[32];
+    if (mb >= 1024.0)
+        std::snprintf(buf, sizeof(buf), "%.2f GB", mb / 1024.0);
+    else
+        std::snprintf(buf, sizeof(buf), "%.0f MB", mb);
+    return buf;
+}
+
+// fmtBytes：字节量格式化。>=1MB 显示 x.x MB，否则 x.x KB。
+static std::string fmtBytes(double bytes) {
+    char buf[32];
+    if (bytes >= 1024.0 * 1024.0)
+        std::snprintf(buf, sizeof(buf), "%.1f MB", bytes / (1024.0 * 1024.0));
+    else
+        std::snprintf(buf, sizeof(buf), "%.1f KB", bytes / 1024.0);
+    return buf;
 }
 
 } // namespace
@@ -445,30 +477,26 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
     // 用 flow() 流式布局替代原三列 row：磁贴按可用宽度自动换行，
     // 宽屏排 3 列、窄屏（移动端）排 2 列，避免固定三列在窄屏挤瘪。
     //
-    // ── AI 耗时与条件显隐（2026-12-10 L1）──
-    // AI 在 OCR_qf 里有两种角色，磁贴按角色切换：
-    //   ① 主引擎（engine=AI）：整图识别就是 AI 网络请求，ocrMs 即 AI 耗时，
-    //      磁贴标签显示「AI 识别」（不再叫「OCR 耗时」——语义错位）；
-    //   ② 复核增强（engine=onnx + ai_refine_enabled）：主识别是本地 onnx，
-    //      AI 耗时单独计在 aiRefineMs，另起「AI 复核」磁贴；此时低置信
-    //      候选块数（aiCandidateCount）一并显示在数值里（候选/替换）。
-    // 条件显隐：复核磁贴只在复核段实际执行过（aiRefineMs>0）时出现；
-    // 翻译磁贴只在 enable_translate 时出现。未触发的指标不占磁贴位，
-    // 避免「0 ms」误导（0ms 看起来像执行了但瞬间完成，实际根本没执行）。
+    // ── 指标体系：L1 主层 + L2 引擎层 + L3 AI 明细层（2026-12-10 重构）──
+    // L1 主层（默认显示，5 磁贴）：总耗时 / OCR 或 AI 识别 / AI 复核 /
+    //   翻译 / 可信度。只保留「高频、决策相关」的指标。
+    // L2 引擎层（折叠区，有值才显示）：引擎启动 / 二次识别 / 引擎关闭 /
+    //   内存峰值。低频但排错时有用（冷启动卡顿、内存问题）。
+    // L3 AI 明细层（折叠区，仅复核触发时显示）：候选/裁块/替换/变更块数、
+    //   裁块/HTTP/解析三段耗时、图片字节量、复核状态。
+    // 条件显隐原则：未触发的指标不占磁贴位，避免「0 ms」误导。
     widgets::addCard(ui, "card_metrics", "性能指标", style, inW, [&]() {
         const bool engineIsAi = (rs.cfg.engine == ocr_qf::EngineType::AI);
-        // 复核磁贴：AI 主引擎时不显示（复核语义仅针对 onnx 主识别的
-        // 低置信块，AI 引擎下 ai_refine 整段不参与）；onnx 引擎下
-        // 复核段实际执行过（aiRefineMs>0）才出现。
+        // L1 复核磁贴：AI 主引擎时不显示（复核语义仅针对 onnx 主识别的
+        // 低置信块）；onnx 引擎下复核段实际执行过（aiRefineMs>0）才出现。
         const bool showAiRefine = !engineIsAi && (rs.aiRefineMs > 0.0);
-        // 翻译磁贴：未启用翻译时隐藏（与 doWork 的翻译分支条件一致）。
+        // L1 翻译磁贴：未启用翻译时隐藏（与 doWork 的翻译分支条件一致）。
         const bool showTranslate = rs.cfg.enable_translate;
         const float gap = 10.0f;
         const float third = (inW - 2.0f * gap) / 3.0f;
         // 指标数值统一中性文字色（700 加粗已足够醒目）：强调色只保留给
         // 分段选中/主按钮等交互态（Umi-OCR 原则）。emphasize 仅决定磁贴
-        // 底色（total 用 primary 蓝底突出）。（2026-12-08 P2：移除从未传值的
-        // valueColorOverride 参数与恒等三元残留，视觉收敛后的清理。）
+        // 底色（total 用 primary 蓝底突出）。
         auto tile = [&](const std::string& id, const char* label,
                         const std::string& value, bool emphasize) {
             auto t = ui.stack(id)
@@ -496,20 +524,16 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
             });
             t.build();
         };
+        // L1 主层磁贴：总耗时 / 主识别 / AI 复核 / 翻译 / 可信度。
         ui.flow("mgrid").width(inW).gap(gap).lineGap(gap)
            .content([&] {
-                tile("m_start", "引擎启动", widgets::fmtMs(rs.engineStartMs), false);
-                // 可信度磁贴保持正常样式（不再整体变色）：
-                // 问题定位靠原文中按块着色的警示黄段，磁贴只作数值展示。
-                tile("m_conf", "可信度", widgets::fmtConfidence(rs), false);
+                tile("m_total", "总耗时", widgets::fmtMs(rs.totalMs), true);
                 // 主引擎磁贴：engine=AI 时整图识别即 AI 网络请求，标签
                 // 显示「AI 识别」；onnx 引擎下保持「OCR 耗时」。
                 tile("m_ocr", engineIsAi ? "AI 识别" : "OCR 耗时",
                      widgets::fmtMs(rs.ocrMs), false);
                 // AI 复核磁贴（仅 onnx 引擎 + 复核段实际执行过时出现）：
-                // 数值 = 复核耗时；标签带候选块数（候选/替换），让用户
-                // 知道这次复核的规模与产出（候选是请求规模、替换是实际
-                // 改写的块数；无低置信块时候选为 0，磁贴本就不会出现）。
+                // 数值 = 复核耗时；标签带候选/替换块数。
                 if (showAiRefine) {
                     std::string aiLabel = "AI 复核";
                     if (rs.aiCandidateCount > 0) {
@@ -519,13 +543,72 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     tile("m_ai_refine", aiLabel.c_str(),
                          widgets::fmtMs(rs.aiRefineMs), false);
                 }
-                // 翻译磁贴：未启用翻译时隐藏（doWork 不会执行翻译分支，
-                // translateMs 恒 0，显示出来是误导）。
+                // 翻译磁贴：未启用翻译时隐藏。
                 if (showTranslate)
                     tile("m_trans", "翻译耗时", widgets::fmtMs(rs.translateMs), false);
-                tile("m_stop", "引擎关闭", widgets::fmtMs(rs.engineStopMs), false);
-                tile("m_total", "总耗时", widgets::fmtMs(rs.totalMs), true);
+                // 可信度磁贴保持正常样式（不再整体变色）：
+                // 问题定位靠原文中按块着色的警示黄段，磁贴只作数值展示。
+                tile("m_conf", "可信度", widgets::fmtConfidence(rs), false);
         });
+
+        // ── L2/L3 详细指标折叠区 ──
+        // 标签行「── 详细指标 ──」+ 折叠按钮，复用 renderCollapsibleBlock。
+        // 折叠状态存 AppState::collapseMetrics（默认折叠）。
+        renderCollapsibleBlock<&AppState::collapseMetrics>(
+            ui, inW, live, "lbl_metrics_detail", "── 详细指标 ──", "btn_fold_metrics",
+            rs.collapseMetrics,
+            [&] {
+                // ── L2 引擎层磁贴（有值才显示，避免 0ms 误导）──
+                // 引擎启动：常驻复用后≈0，但有值时说明冷启动/改配置重建。
+                // 二次识别：从 ocrMs 拆出，onnx 引擎 + refine 启用时有值。
+                // 引擎关闭：切换引擎时出现，常驻后通常 0。
+                // 内存峰值：识别阶段增量峰值（MB），文本输入路径无识别段。
+                ui.flow("mgrid_l2").width(inW).gap(gap).lineGap(gap)
+                   .content([&] {
+                        if (rs.engineStartMs > 0.0)
+                            tile("m_start", "引擎启动", widgets::fmtMs(rs.engineStartMs), false);
+                        if (rs.refineMs > 0.0)
+                            tile("m_refine", "二次识别", widgets::fmtMs(rs.refineMs), false);
+                        if (rs.engineStopMs > 0.0)
+                            tile("m_stop", "引擎关闭", widgets::fmtMs(rs.engineStopMs), false);
+                        if (rs.memPeakMb > 0.0)
+                            tile("m_mem", "内存峰值", fmtMb(rs.memPeakMb), false);
+                });
+
+                // ── L3 AI 复核明细（仅复核触发时显示）──
+                // 文本块形式：候选/裁块/替换/变更块数、三段耗时、图片字节量。
+                // 与状态栏的「AI 复核 N 块」同源，但更细：候选是筛选结果、
+                // 裁块是实际编码进请求的、替换是模型认为有文字的、变更是
+                // 与 onnx 原文不同的（复核真实产出）。
+                if (showAiRefine) {
+                    const float fs12 = widgets::scaledFont(style.fs, 12.0f);
+                    const auto dim = components::theme::withOpacity(th.text, 0.72f);
+                    ui.column("ai_detail").width(core::SizeValue::fill()).gap(4.0f)
+                       .content([&] {
+                        // 块数统计行
+                        ui.text("ai_detail_counts")
+                           .text("候选 " + std::to_string(rs.aiCandidateCount)
+                                 + " · 裁块 " + std::to_string(rs.aiReqCount)
+                                 + " · 替换 " + std::to_string(rs.aiReviewedCount)
+                                 + " · 变更 " + std::to_string(rs.aiChangedCount))
+                           .fontSize(fs12).width(core::SizeValue::fill())
+                           .color(dim).build();
+                        // 三段耗时行
+                        ui.text("ai_detail_time")
+                           .text("裁块 " + widgets::fmtMs(rs.aiCropMs)
+                                 + " · HTTP " + widgets::fmtMs(rs.aiHttpMs)
+                                 + " · 解析 " + widgets::fmtMs(rs.aiParseMs))
+                           .fontSize(fs12).width(core::SizeValue::fill())
+                           .color(dim).build();
+                        // 图片字节量行
+                        ui.text("ai_detail_bytes")
+                           .text("裁块图片 " + fmtBytes(rs.aiCropsBytes))
+                           .fontSize(fs12).width(core::SizeValue::fill())
+                           .color(dim).build();
+                    }).build();
+                }
+            },
+            style);
     });
 }
 

@@ -44,6 +44,9 @@ public:
     void stop() override;
     OcrResult recognize(const std::vector<unsigned char>& image_data) override;
     std::string name() const override { return "onnx"; }
+    // 上一次 recognize 内部二次识别（rec refine）的耗时（毫秒，2026-12-10 L2）。
+    // recognize 末尾（mtx_ 持有期间）写入；refineEnabled_ 为 false 时写 0.0。
+    double lastRefineMs() const override { return lastRefineMs_; }
 
     // det resize 结果（paddlex limit_side_len=960, limit_type=max, round-to-32）
     struct DetResize { int nh; int nw; double ratio_h; double ratio_w; };
@@ -85,6 +88,10 @@ private:
     //    快照；recognize 每次再快照一次，运行中改设置即时生效）──
     bool refineEnabled_ = false;
     double refineThreshold_ = 0.75;
+    // 上一次 recognize 内部 refineBlocks 的耗时（毫秒，2026-12-10 L2）。
+    // 供 doWork 读回（IOcrEngine::lastRefineMs），recognize 每次开头归零、
+    // refine 段结束时写入；mtx_ 保护（与 recognize 并发互斥）。
+    double lastRefineMs_ = 0.0;
     // 低置信块定向增强预处理（rec.enhance）：二次识别的 crop 先做
     // 「灰度化 + CLAHE」对比度增强再进 rec（提升模糊/低对比度场景准确率）。
     // 与 refine 同策略：recognize 每次快照，运行中改设置即时生效。

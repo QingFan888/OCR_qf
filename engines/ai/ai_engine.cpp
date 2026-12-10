@@ -6,6 +6,7 @@
 #include "../../core/url_utils.hpp"
 #include <windows.h>
 #include <winhttp.h>
+#include <chrono>
 #include <sstream>
 #include <cstdlib>
 #include <cctype>   // std::isspace / std::toupper（哨兵判定用，2026-12-10 方案 A）
@@ -192,8 +193,10 @@ OcrResult AIEngine::recognize(const std::vector<unsigned char>& pngBytes) {
 // 整图单文本场景的约定，多图的「无文字」直接用空行表达更自然。
 bool AIEngine::recognizeRegions(const std::vector<std::vector<unsigned char>>& pngList,
                                 std::vector<std::string>& outTexts,
-                                std::string& error) {
+                                std::string& error,
+                                RegionStats* stats) {
     outTexts.clear();
+    if (stats) *stats = RegionStats{};   // 回填归零（失败路径也有确定语义）
     if (cfg_.ai_api_url.empty()) { error = "AI API 地址未配置"; return false; }
     if (pngList.empty()) { error = "无待复核图片"; return false; }
 
@@ -241,15 +244,26 @@ bool AIEngine::recognizeRegions(const std::vector<std::vector<unsigned char>>& p
     if (!cfg_.ai_api_key.empty()) headers += "Authorization: Bearer " + cfg_.ai_api_key + "\r\n";
     std::wstring wh = utf8ToWide(headers);
     DWORD bodyLen = static_cast<DWORD>(body.size());
+    // ── HTTP 往返计时（2026-12-10 L3）──
+    // 起点：请求体就绪、发送前；终点：响应读完。覆盖 连接+发送+服务端
+    // 推理+接收 全段——性能卡「详细指标」据此区分「网络慢」与「模型推理慢」
+    //（与裁块/解析两段分开）。失败路径同样回填：bodyBytes 始终有值（请求体
+    // 已组好），httpMs 为失败前已耗时段。
+    if (stats) stats->bodyBytes = static_cast<double>(body.size());
+    const auto tHttp = std::chrono::steady_clock::now();
     BOOL sent = WinHttpSendRequest(hReq, wh.c_str(), static_cast<DWORD>(wh.size()),
                     const_cast<char*>(body.data()), bodyLen, bodyLen, 0);
     if (!sent || !WinHttpReceiveResponse(hReq, nullptr)) {
+        if (stats) stats->httpMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tHttp).count();
         WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hOpen);
         error = winHttpErr("HTTP 请求失败"); return false;
     }
     std::string resp;
     char buf[8192]; DWORD n = 0;
     while (WinHttpReadData(hReq, buf, sizeof(buf), &n) && n > 0) resp.append(buf, n);
+    if (stats) stats->httpMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tHttp).count();
     WinHttpCloseHandle(hReq); WinHttpCloseHandle(hConn); WinHttpCloseHandle(hOpen);
 
     std::string text = jsonExtractString(resp, "content");

@@ -6,6 +6,12 @@
 
 ### 新增
 
+- **性能指标卡：详细指标折叠区（L2 引擎层 + L3 AI 明细层）**（`app/ui/ui_flow_work.cpp`、`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_recognize_page.cpp`、`core/ocr_engine.hpp`、`engines/onnx/ort_engine.{hpp,cpp}`、`engines/ai/ai_engine.{hpp,cpp}`、`CMakeLists.txt`）：
+  - **L1 主层收敛**：性能卡默认只显示 5 个高频磁贴（总耗时 / OCR 或 AI 识别 / AI 复核 / 翻译 / 可信度），低频指标移入折叠区。
+  - **L2 引擎层（折叠区，有值才显示）**：新增「**二次识别**」磁贴（`rec.refine` 耗时从 `ocrMs` 拆出——`IOcrEngine::lastRefineMs()` 虚接口，onnx 引擎在 recognize 内部计时写入，doWork 读回；其他引擎默认 0）、「**内存峰值**」磁贴（识别阶段增量峰值 MB，`GetProcessMemoryInfo` 私有字节采样，与 bench `--mem` 同口径；文本输入路径无识别段不显示）；引擎启动/引擎关闭磁贴改为**有值才显示**（常驻复用后 ≈0，不再恒占磁贴位）。
+  - **L3 AI 明细层（折叠区，仅复核触发时显示）**：新增三行文本——块数统计（候选/裁块/替换/变更）、三段耗时（裁块/HTTP/解析）、裁块图片字节量。「**变更**」是复核真实产出：替换块中 AI 文本与 onnx 原文不一致的块数（AI 只是抄写原文则复核是纯开销）；「**裁块**」是实际编码进请求的块数（≤候选数，裁块失败会少）。HTTP 段耗时由 `AIEngine::recognizeRegions` 新增的可选 `RegionStats` 参数回填（连接+发送+服务端推理+接收全段，失败路径同样回填已发生的量）。
+  - **折叠交互**：复用原文/译文折叠的既有模式（标签行「── 详细指标 ──」+ 展开/折叠按钮），折叠状态存 `AppState::collapseMetrics`（默认折叠）；清空结果**不重置**该折叠状态（折叠是用户阅读偏好，与结果内容无关，区别于 collapseOrig/Trans）。
+  - **影响面**：仅 GUI 性能卡渲染与 `doWork` 计时；复核逻辑本身、CLI/HTTP/DLL 未触及。`IOcrEngine` 新增 `lastRefineMs()` 默认实现，既有引擎零感知。ctest 19/19 通过。
 - **性能指标卡：AI 耗时磁贴与条件显隐（L1）**（`app/ui/ui_flow_work.cpp`、`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_recognize_page.cpp`、`docs/USAGE_GUIDE.md`）：
   - **主引擎标签自适应**：`engine=AI` 时整图识别即 AI 网络请求，主识别磁贴标签由「OCR 耗时」自动变「**AI 识别**」（消除语义错位）；onnx 引擎下保持「OCR 耗时」。
   - **AI 复核磁贴（新增）**：onnx 引擎下低置信块 AI 复核**实际执行过**（`aiRefineMs>0`，覆盖筛块→裁块编码→HTTP 请求→解析全段，含失败路径）时新增磁贴，标签带「候选/替换」块数（如「AI 复核 3/2 块」），数值为复核段耗时。复核未触发（开关关 / 无低置信块 / 跳过）时磁贴不出现——避免「0 ms」误导。`AppState`/`RenderState` 新增 `aiRefineMs` / `aiCandidateCount` 字段，清空按钮一并归零。

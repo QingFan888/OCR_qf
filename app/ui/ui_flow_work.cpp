@@ -25,6 +25,9 @@
 #include <chrono>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <windows.h>
+#include <psapi.h>   // GetProcessMemoryInfo（内存峰值采样，2026-12-10 L2）
 
 namespace app {
 
@@ -63,6 +66,25 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
     // 条件显隐「AI 复核」磁贴。aiCandidateCount 是裁块前筛出的候选块数。
     double aiRefineMs = 0.0;
     int aiCandidateCount = 0;
+    // ── L2 指标：二次识别耗时 + 内存峰值（2026-12-10 L2）──
+    // refineMs：onnx 二次识别耗时，从 ocrMs 拆出——引擎在 recognize 内部
+    // 计时，doWork 经 g_engine->lastRefineMs() 读回（非 onnx / 未启用为 0）。
+    double refineMs = 0.0;
+    // memPeakMb：识别阶段内存峰值（MB，2026-12-10 L2）。doWork 开头采样
+    // 私有字节，识别后再采样，峰值 = 开头私有字节 + max(0, 识别后 - 开头)。
+    // 只覆盖「识别阶段」的增量——引擎常驻的基线内存不计入（那是既有开销，
+    // 不是本次识别造成的）；文本输入路径不进入识别段，恒 0（磁贴隐藏）。
+    double memPeakMb = 0.0;
+    // ── L3 指标：AI 复核明细（2026-12-10 L3）──
+    // 三段计时：裁块编码 / HTTP 往返（引擎 stats 回填）/ 解析替换。
+    // aiReqCount：实际编码进请求的裁块数；aiCropsBytes：裁块 PNG 总字节；
+    // aiChangedCount：替换块中文本与 onnx 原文不一致的块数（复核真实产出）。
+    double aiCropMs = 0.0;
+    double aiHttpMs = 0.0;
+    double aiParseMs = 0.0;
+    int aiReqCount = 0;
+    double aiCropsBytes = 0.0;
+    int aiChangedCount = 0;
     // ── AI 复核提示（2026-12-10 提示补全）──
     // status 在下方会被「完成 | ...」整体重新赋值，复核相关的提示若在中途
     // 直接 status += 会被丢弃。故两类提示都存独立字符串，等最终状态行
@@ -97,6 +119,14 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             st.aiReviewedCount = aiReviewedCount;
             st.aiRefineMs = aiRefineMs;
             st.aiCandidateCount = aiCandidateCount;
+            st.refineMs = refineMs;
+            st.memPeakMb = memPeakMb;
+            st.aiCropMs = aiCropMs;
+            st.aiHttpMs = aiHttpMs;
+            st.aiParseMs = aiParseMs;
+            st.aiReqCount = aiReqCount;
+            st.aiCropsBytes = aiCropsBytes;
+            st.aiChangedCount = aiChangedCount;
             st.segs = std::move(segs);
             st.translationOk = translationOk;
         }
@@ -114,6 +144,24 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
     try {
         std::vector<unsigned char> img;
         std::string txt;
+
+        // ── 内存峰值采样（2026-12-10 L2）──
+        // 识别前记录本进程私有字节作为基线；识别后再采样，峰值 = 基线 +
+        // max(0, 识别后 - 基线)（识别阶段的增量峰值）。PrivateUsage 与
+        // bench --mem 模式同口径（psapi GetProcessMemoryInfo）。采样失败
+        // 时 memPeakMb 保持 0，磁贴隐藏（不误导）。
+        unsigned long long memPrivateBaseKb = 0;
+        bool memSampled = false;
+        {
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            if (GetProcessMemoryInfo(GetCurrentProcess(),
+                                     reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                                     sizeof(pmc))) {
+                memPrivateBaseKb = pmc.PrivateUsage / 1024;
+                memSampled = true;
+            }
+        }
 
         diag::log("doWork start, inputSource=" + std::to_string(inputSource) + ", shot size=" + std::to_string(shot.size()));
         switch (inputSource) {
@@ -235,6 +283,24 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                                 inW, inH, img.size(), rcfg.det_tile_size);
             }
             ocr_qf::OcrResult r = g_engine->recognize(img);
+            // ── 识别后：二次识别耗时读回 + 内存峰值（2026-12-10 L2）──
+            // refineMs：onnx 引擎在 recognize 内部计时（lastRefineMs()），
+            // 其他引擎恒 0（接口默认实现）。
+            refineMs = g_engine->lastRefineMs();
+            // memPeakMb：识别阶段增量峰值 = max(0, 识别后私有字节 - 基线)。
+            // 采样失败时保持 0（磁贴隐藏，不显示误导性的 0MB）。
+            if (memSampled) {
+                PROCESS_MEMORY_COUNTERS_EX pmc2{};
+                pmc2.cb = sizeof(pmc2);
+                if (GetProcessMemoryInfo(GetCurrentProcess(),
+                                         reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc2),
+                                         sizeof(pmc2))) {
+                    const long long deltaKb =
+                        static_cast<long long>(pmc2.PrivateUsage / 1024)
+                        - static_cast<long long>(memPrivateBaseKb);
+                    memPeakMb = std::max(0.0, static_cast<double>(deltaKb) / 1024.0);
+                }
+            }
             diag::log("doWork: recognize done, ok=" + std::to_string(r.ok ? 1 : 0) + " error=\"" + r.error + "\" blocks=" + std::to_string(r.blocks.size()));
             const auto tOcrEnd = std::chrono::steady_clock::now();
             ocrMs = std::chrono::duration<double, std::milli>(tOcrEnd - tOcr).count();
@@ -297,9 +363,14 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 // aiRefineMs 保持 0，性能卡据此隐藏磁贴。
                 if (!cand.empty()) {
                     // ③ 解码原图 + 裁块（外扩 4px 边距，防 det 框贴边切字）
+                    //    裁块段计时（2026-12-10 L3）：解码 + 裁块 + PNG 编码。
+                    //    裁块前存一份 onnx 原文快照，供替换时对比算「文本变更」
+                    //   （复核真实产出：AI 只是抄写原文则复核是纯开销）。
+                    const auto tCrop = std::chrono::steady_clock::now();
                     cv::Mat src = cv::imdecode(cv::Mat(img), cv::IMREAD_COLOR);
                     std::vector<std::vector<unsigned char>> crops;
                     std::vector<size_t> validIdx;   // crops 与 r.blocks 的对应下标
+                    std::vector<std::string> origTexts;  // 裁块对应的 onnx 原文快照
                     if (!src.empty()) {
                         const int pad = 4;
                         for (size_t i : cand) {
@@ -314,19 +385,32 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                             if (cv::imencode(".png", crop, buf)) {
                                 crops.push_back(std::move(buf));
                                 validIdx.push_back(i);
+                                origTexts.push_back(b.text);
                             }
                         }
                     } else {
                         diag::log("doWork: AI refine skipped — imdecode failed");
                     }
+                    aiCropMs = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tCrop).count();
+                    // 裁块成功数与实际请求字节（2026-12-10 L3）
+                    aiReqCount = static_cast<int>(crops.size());
+                    for (const auto& c : crops) aiCropsBytes += static_cast<double>(c.size());
                     // ④ 一次请求复核全部候选块
                     if (!crops.empty()) {
                         ocr_qf::AIEngine ai;
                         ai.start(cfg);
                         std::vector<std::string> texts;
                         std::string aiErr;
-                        const bool aiOk = ai.recognizeRegions(crops, texts, aiErr);
+                        // HTTP 往返统计回填（2026-12-10 L3）：引擎侧计时
+                        //（连接+发送+服务端推理+接收），失败路径同样回填。
+                        ocr_qf::AIEngine::RegionStats aiStats;
+                        const bool aiOk = ai.recognizeRegions(crops, texts, aiErr, &aiStats);
+                        aiHttpMs = aiStats.httpMs;
                         ai.stop();
+                        // 解析替换段计时（2026-12-10 L3）：HTTP 响应之后
+                        // 的逐块替换 + 文本变更对比。失败路径无替换，恒 0。
+                        const auto tParse = std::chrono::steady_clock::now();
                         if (aiOk) {
                             int replaced = 0;
                             for (size_t k = 0; k < validIdx.size(); ++k) {
@@ -336,12 +420,17 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                                     b.confidence = 0.0;      // AI 无置信度
                                     b.reviewedByAI = true;   // 标记供 UI 高亮
                                     ++replaced;
+                                    // 文本变更对比（2026-12-10 L3）：替换但
+                                    // 内容与 onnx 原文一致 → 不计入变更。
+                                    if (k < origTexts.size() && texts[k] != origTexts[k])
+                                        ++aiChangedCount;
                                 }
                             }
                             aiReviewedCount = replaced;
                             diag::log("doWork: AI refine done, candidates=" + std::to_string(cand.size())
                                       + " crops=" + std::to_string(crops.size())
-                                      + " replaced=" + std::to_string(replaced));
+                                      + " replaced=" + std::to_string(replaced)
+                                      + " changed=" + std::to_string(aiChangedCount));
                         } else {
                             // 复核失败不阻断主流程：保留 onnx 结果，状态栏提示。
                             // ⚠ 2026-12-10（提示补全）：不能直接 status += ——
@@ -351,6 +440,8 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                             diag::log("doWork: AI refine failed: " + aiErr);
                             aiFailMsg = std::string("AI 复核失败: ") + aiErr;
                         }
+                        aiParseMs = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - tParse).count();
                     }
                 }
                 // 复核段计时终点：放在 if (!cand.empty()) 块之外，

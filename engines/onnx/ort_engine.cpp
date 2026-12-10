@@ -31,6 +31,7 @@
 #include "../../config/app_config.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <vector>
@@ -65,6 +66,10 @@ OcrResult OnnxEngine::recognize(const std::vector<unsigned char>& image_data) {
         return result;
     }
     std::lock_guard<std::mutex> lk(mtx_);
+    // 上一次 recognize 的二次识别耗时归零（2026-12-10 L2）：refine 段
+    // 结束时写入；本次未启用 refine / 提前失败时保持 0，doWork 读回后
+    // 性能卡「详细指标」显示「—」，不会残留上次运行的数值。
+    lastRefineMs_ = 0.0;
 
     // 1. 解码
     std::vector<unsigned char> buf(image_data.begin(), image_data.end());
@@ -244,7 +249,13 @@ OcrResult OnnxEngine::recognize(const std::vector<unsigned char>& image_data) {
     // 按序 push），refineBlocks 按块下标取 poly 放大重识别，仅替换文本与置信度。
     // 关闭（默认）或无低置信块时零开销（selectRefineBlocks 返回空直接返回）。
     if (refineEnabled_) {
+        // 二次识别计时（2026-12-10 L2）：覆盖 refineBlocks 全段（选块 +
+        // crop 放大 + rec 批处理 + 替换判断）。doWork 经 lastRefineMs() 读回，
+        // 在性能卡「详细指标」里展示「二次识别」耗时，从 ocrMs 中拆出。
+        const auto tRef = std::chrono::steady_clock::now();
         refineBlocks(img, polys, result);
+        lastRefineMs_ = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tRef).count();
     }
     // ── 文本级重复框去重（仅分块路径）──
     // dedupByIou 只消解「框重叠」的重复；分块边界把同一行文字切开时，
