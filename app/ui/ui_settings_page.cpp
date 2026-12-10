@@ -253,6 +253,21 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
             "仅 onnx 引擎生效。",
             style, inW, tipZ);
 
+        // ── 复核未生效提醒（2026-12-10 提示补全 c）──
+        // 开关开但 AI URL 未配置时，编排层会静默跳过复核（识别时状态栏有
+        // 提示，但用户配置时就该发现）。此处用警示色黄字就地提醒，
+        // 与识别页警示横幅同款语义色（style.warn，主题导出，明暗主题自适应）。
+        // 读 live.cfg（实时值）而非 rs.cfg（帧快照）：addInput 的 URL 写回
+        // refresh=false（不打断输入），提示最多延迟到下一次 requestUpdate
+        //（刷新线程 500ms 周期或任意交互），不会停留在过期状态。
+        if (live.cfg.ai_refine_enabled && live.cfg.ai_api_url.empty()) {
+            ui.text("ai_refine_warn").text("⚠ 已开启 AI 复核，但未配置上方 AI API URL，复核不会生效")
+               .fontSize(widgets::scaledFont(style.fs, 12.0f)).fontWeight(700)
+               .width(core::SizeValue::fill()).wrap(true)
+               .color(style.warn)
+               .horizontalAlign(core::HorizontalAlign::Left).build();
+        }
+
         // 复核触发阈值：float 语义，经 addClampedInput 统一构造。
         // 钳制复用 clampRefineThreshold（0.1~0.99），非法回落默认 0.9。
         widgets::addClampedInput<double>(ui, "set_ai_refine_threshold",

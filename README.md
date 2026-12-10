@@ -25,7 +25,7 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 - **大图分块检测**（onnx 引擎）：大图按块滑窗检测 + 跨块去重，绕开 det 960px 缩放上限，提升小字检出率（`det.tile_size`，默认 384）
 - **低置信度二次识别**（onnx 引擎）：置信度低于阈值的块放大后重识别，更可信才替换；高置信块直通零开销（`rec.refine`，默认开 / `rec.refine_threshold`）
 - **低置信块定向增强预处理**（onnx 引擎）：二次识别的低置信块 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度/光照不均场景的识别准确率；高置信块不受影响（`rec.enhance`，默认开）
-- **低置信块 AI 复核**（onnx 引擎 + AI 视觉模型，**2026-12-10 新增**）：主识别 + 二次识别之后置信度仍低于阈值的块裁成小图，一次性交给 AI 视觉模型重读并替换结果；复核块带标记、状态栏与结果卡横幅提示复核块数（`ai.refine_enabled`，默认关 / `ai.refine_threshold` / `ai.refine_max_blocks`）
+- **低置信块 AI 复核**（onnx 引擎 + AI 视觉模型，**2026-12-10 新增**）：主识别 + 二次识别之后置信度仍低于阈值的块裁成小图，一次性交给 AI 视觉模型重读并替换结果；复核块带标记、状态栏与结果卡横幅提示复核块数；未配置 AI 地址 / 复核失败 / 开关开但地址未配时均有明确状态栏提示，设置页就地黄字提醒（`ai.refine_enabled`，默认关 / `ai.refine_threshold` / `ai.refine_max_blocks`）
 - **推理性能调优**（onnx 引擎）：ORT 推理线程数默认「自动」，按 min(逻辑核数, 8) 显式设置——高核机器上不再铺满常驻线程拖垮 GUI（`rec.intra_threads`）；图优化等级默认扩展档（`rec.graph_opt`）
 - **配置校验集中化**：`validateConfig()` 统一钳制全部数值范围（GUI onChange / CLI / HTTP / DLL 读配置共用同一套规则），load/save 两侧兜底，config.ini 永远合法
 - **结果区一键清空 / 分块折叠**：「清空」按钮清除原文、译文、识别块、分段、可信度与性能磁贴；原文与译文各带独立折叠/展开按钮，互不影响
@@ -326,7 +326,7 @@ OCR_qf/
 | ~~`ai.provider`~~ | **2026-12-10 已废弃删除**。原值 `OpenAiCompatible` / `Doubao` / `Kimi` / `Zhipu` / `Ollama`——这 5 家全部提供 OpenAI 兼容接口，AI 引擎构造的就是标准 chat completions 请求体，该键无任何消费点，厂商差异由 `ai.api_url` / `ai.api_key` / `ai.model` 表达。旧配置残留行被静默忽略，下次保存时自然抹掉 |
 | `translate.backend` | 翻译后端：`MyMemory` / `OnlineApi` / `LocalHttp` / `LlamaCpp` |
 | `translate.online_api_model` | 翻译「OnlineApi」后端的模型名（**2026-12-10 新增**）。此前该后端借用 `ai.model`（AI OCR 的视觉模型名），但翻译卡没有模型名输入框——拿 `qwen2.5-vl` 之类视觉模型翻译文本会失败/乱码且无处可改。现独立成键，与 `translate.local_http_model` / `translate.llamacpp_model` 对称；**留空则沿用 `ai.model`**（兼容旧配置） |
-| `ai.refine_enabled` | 低置信块 AI 复核开关（`1` = 开；`0` = 关，**默认**；**2026-12-10 新增**）。开启后 onnx 主识别 + 二次识别之后置信度仍低于 `ai.refine_threshold` 的块裁成小图，一次性交给 AI 视觉模型重读并替换结果（状态栏提示复核块数）。AI 是网络往返（秒级）且可能被幻觉改错，默认关闭；需 `ai.api_url` 已配置，仅 onnx 引擎生效 |
+| `ai.refine_enabled` | 低置信块 AI 复核开关（`1` = 开；`0` = 关，**默认**；**2026-12-10 新增**）。开启后 onnx 主识别 + 二次识别之后置信度仍低于 `ai.refine_threshold` 的块裁成小图，一次性交给 AI 视觉模型重读并替换结果（状态栏提示复核块数）。AI 是网络往返（秒级）且可能被幻觉改错，默认关闭；需 `ai.api_url` 已配置，仅 onnx 引擎生效。**未配置地址时自动跳过并在状态栏提示「AI 复核已开启但未配置 AI 地址，已跳过」**（2026-12-10 提示补全，此前静默跳过）；设置页在开关开 + 地址空时就地黄字提醒 |
 | `ai.refine_threshold` | AI 复核触发阈值：低于该值的块才送 AI（范围 0.1~0.99，默认 `0.9`；**2026-12-10 新增**）。刻意高于 `rec.refine_threshold`（0.75）——实测 onnx 对糊图「自信地错」，字符级错误（O→0、Q→0）的块置信度仍 >0.88，0.5 阈值零触发；0.9 才能覆盖「高置信但错」的硬块。复核块会标记「AI 已复核」+ 横幅提示，可人工核对 |
 | `ai.refine_max_blocks` | 单次最多复核块数（范围 1~20，默认 `5`；**2026-12-10 新增**）。防止糊图一次送几十块，请求体与延迟失控；超出时按置信度取最低的 N 块 |
 | `translate.enabled` | 是否执行翻译（`1` = 开；`0` = 只识别，**默认**） |

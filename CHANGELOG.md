@@ -4,6 +4,14 @@
 
 ## [未发布]
 
+### 修复
+
+- **低置信块 AI 复核：未生效场景补全用户提示**（`app/ui/ui_flow_work.cpp`、`app/ui/ui_settings_page.cpp`、`README.md`、`docs/USAGE_GUIDE.md`、`config.example.ini`）：
+  - **问题 1（静默跳过）**：开关开（`ai.refine_enabled=1`）但 `ai.api_url` 未配置时，编排层门槛 `!cfg.ai_api_url.empty()` 不成立，整段复核**静默跳过、零提示**——用户以为复核在跑，实际被绕过；且设置页提示只写在 tooltip 里，识别时看不到。现拆成「onnx 引擎」与「URL 已配」两级门槛：前者不满足照常跳过（AI 引擎场景无复核语义）；后者不满足时记跳过原因，状态栏追加「**AI 复核已开启但未配置 AI 地址，已跳过**」，并写 diag 日志。
+  - **问题 2（失败提示被覆盖）**：复核失败时原实现在复核段内 `status += " | AI 复核失败: ..."`，但下方 `status = "完成 | ..."` **整体重新赋值**，失败原因被丢弃——用户同样零提示（且 diag 默认关，日志也查不到）。现改为存独立变量 `aiFailMsg`，在最终状态行构造后统一追加，与跳过提示（`aiSkipReason`）同组处理；二者语义互斥（失败=请求已发出，跳过=根本没发），拼接顺序仅为确定性。
+  - **设置页就地提醒**：「AI 识别」卡内，开关开 + URL 空时渲染警示色黄字「⚠ 已开启 AI 复核，但未配置上方 AI API URL，复核不会生效」（`style.warn` 主题导出色，明暗主题自适应；读 `live.cfg` 实时值，最多延迟一个刷新周期 500ms）。配置时就发现，不用等识别。
+  - **影响面**：仅 GUI 编排层与设置页渲染；复核逻辑本身、引擎层、CLI/HTTP/DLL 均未触及。成功路径（「AI 复核 N 块」+ 蓝色横幅）不变。
+
 ### 新增
 
 - **低置信块 AI 复核：onnx 识别后仍低的块交 AI 视觉模型重读**（`config/app_config.{hpp,cpp}`、`engines/ai/ai_engine.{hpp,cpp}`、`app/ui/ui_flow_work.cpp`、`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_settings_page.cpp`、`app/ui/ui_recognize_page.cpp`、`core/types.hpp`、`config.example.ini`）：

@@ -57,6 +57,16 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
     bool lowConfidence = false;
     bool lOneSuspect = false;
     int aiReviewedCount = 0;
+    // ── AI 复核提示（2026-12-10 提示补全）──
+    // status 在下方会被「完成 | ...」整体重新赋值，复核相关的提示若在中途
+    // 直接 status += 会被丢弃。故两类提示都存独立字符串，等最终状态行
+    // 构造完毕后统一追加：
+    //   · aiFailMsg   —— 复核请求失败的原因（网络/超时/无 content）；
+    //   · aiSkipReason —— 开关开但 AI 地址未配置而跳过复核的原因。
+    // 两者互斥（失败说明地址已配且请求已发出；跳过说明根本没发请求），
+    // 但为稳妥仍按「先跳过后失败」顺序拼接，不做互斥假设。
+    std::string aiSkipReason;   // 复核被跳过且需提示的原因（空串 = 无需提示）
+    std::string aiFailMsg;      // 复核失败提示（空串 = 无失败）
     std::vector<ocr_qf::SegmentedText::Seg> segs;
     bool translationOk = false;
 
@@ -236,8 +246,20 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             // 替换策略：无条件替换（AI 无置信度，「更可信才换」规则失效），
             // 但块标记 reviewedByAI + confidence 置 0（无置信度语义），
             // 状态栏追加「AI 复核 N 块」，让用户能看出哪些块是 AI 改的。
-            if (cfg.ai_refine_enabled && !cfg.ai_api_url.empty()
-                && cfg.engine == ocr_qf::EngineType::Onnx) {
+            // ⚠ 2026-12-10（提示补全）：开关开但 AI URL 未配置时，原实现直接
+            // 不进入本段、静默跳过——用户以为复核在跑，实际整段被绕过。现拆成
+            // 「onnx 引擎」与「URL 已配」两级门槛：前者不满足时整段照常跳过
+            //（AI 引擎/未来引擎场景无复核语义）；后者不满足时记跳过原因，
+            // 在最终状态栏提示（status 在下方被重新赋值，故存独立变量延后追加，
+            // 与 aiSkipReason 同款手法——见下方 status 赋值处）。
+            const bool aiRefineForOnnx = cfg.ai_refine_enabled
+                && cfg.engine == ocr_qf::EngineType::Onnx;
+            // aiSkipReason 在函数开头声明（与 aiFailMsg 同组），此处只赋值。
+            if (aiRefineForOnnx && cfg.ai_api_url.empty()) {
+                aiSkipReason = "AI 复核已开启但未配置 AI 地址，已跳过";
+                diag::log("doWork: AI refine skipped — ai.api_url empty");
+            }
+            if (aiRefineForOnnx && !cfg.ai_api_url.empty()) {
                 const auto tAi = std::chrono::steady_clock::now();
                 // ① 筛选候选块：confidence < 阈值 且 未复核过
                 std::vector<size_t> cand;
@@ -303,9 +325,13 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                                       + " crops=" + std::to_string(crops.size())
                                       + " replaced=" + std::to_string(replaced));
                         } else {
-                            // 复核失败不阻断主流程：保留 onnx 结果，状态栏提示
+                            // 复核失败不阻断主流程：保留 onnx 结果，状态栏提示。
+                            // ⚠ 2026-12-10（提示补全）：不能直接 status += ——
+                            // 下方 status 会被「完成 | ...」整体重新赋值，这里
+                            // 追加的失败原因会被丢弃（用户看不到任何提示）。
+                            // 故存入独立变量，在最终状态行构造后统一追加。
                             diag::log("doWork: AI refine failed: " + aiErr);
-                            status += std::string(" | AI 复核失败: ") + aiErr;
+                            aiFailMsg = std::string("AI 复核失败: ") + aiErr;
                         }
                     }
                 }
@@ -385,6 +411,14 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
         if (aiReviewedCount > 0) {
             status += " | AI 复核 " + std::to_string(aiReviewedCount) + " 块";
         }
+        // ── AI 复核未生效提示（2026-12-10 提示补全）──
+        // 两类提示都在复核段产生，但 status 已被上方「完成 | ...」重新赋值，
+        // 中途追加会丢失，故在此统一追加：
+        //   · 跳过（开关开但 AI 地址未配置）——让用户知道复核没跑及原因；
+        //   · 失败（请求发出但失败）——保留 onnx 结果，附失败原因便于排错。
+        // 顺序：先跳过后失败（二者语义互斥，拼接顺序仅为确定性）。
+        if (!aiSkipReason.empty()) status += " | " + aiSkipReason;
+        if (!aiFailMsg.empty())    status += " | " + aiFailMsg;
 
         // ── 识别后自动复制 ──
         // 开启时：翻译有效则复制译文，否则复制原始识别文本；关闭时不复制。
