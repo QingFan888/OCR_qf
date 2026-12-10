@@ -660,7 +660,7 @@ int main() {
         AppConfig d = defaultConfig();
         check(d.auto_copy == true, "case21a: auto_copy defaults true");
         check(d.enable_translate == false, "case21b: enable_translate defaults false");
-        check(d.det_tile_size == 512, "case21c: det_tile_size defaults 512");
+        check(d.det_tile_size == 384, "case21c: det_tile_size defaults 384");
         check(d.rec_refine == true, "case21d: rec_refine defaults true");
         check(d.rec_enhance == true, "case21e: rec_enhance defaults true");
         check(d.rec_graph_opt == 1, "case21f: rec_graph_opt defaults 1 (extended)");
@@ -672,7 +672,7 @@ int main() {
         AppConfig c1;
         bool ok1 = loadConfig(iniPath, c1);
         check(ok1 && c1.auto_copy == true && c1.enable_translate == false &&
-              c1.det_tile_size == 512 && c1.rec_refine == true &&
+              c1.det_tile_size == 384 && c1.rec_refine == true &&
               c1.rec_enhance == true && c1.rec_graph_opt == 1,
               "case21i: missing keys -> keep new defaults");
 
@@ -698,7 +698,7 @@ int main() {
         AppConfig c4;
         bool ok4 = loadConfig(iniPath, c4);
         check(ok3 && ok4 && c4.auto_copy == true && c4.enable_translate == false &&
-              c4.det_tile_size == 512 && c4.rec_refine == true &&
+              c4.det_tile_size == 384 && c4.rec_refine == true &&
               c4.rec_enhance == true && c4.rec_graph_opt == 1,
               "case21k: new defaults round-trip stable");
 

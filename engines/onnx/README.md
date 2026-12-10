@@ -127,7 +127,7 @@ det.tile_size > 0 且（宽 > 1200px 或 高 > 1200px）时启用
 
 | 超参 | 值 | 说明 |
 |---|---|---|
-| `det.tile_size`（配置） | `512`（**2026-12-10 起默认开启**） | 分块边长；`0` = 关闭（整图检测）；范围 64~4096，超范围自动钳制 |
+| `det.tile_size`（配置） | `384`（**2026-12-10 起默认开启**，由 512 下调） | 分块边长；`0` = 关闭（整图检测）；范围 64~4096，超范围自动钳制 |
 | `kTileMin` | 64 | 分块最小边长 |
 | `kTileMax` | 4096 | 分块最大边长 |
 | `kTileMinDim` | 1200 | 触发门槛：图宽或高 > 1200px 才分块 |
@@ -176,7 +176,7 @@ rec.refine = 1 时启用
 | `engine=Onnx` | 选用 onnx 引擎 | — |
 | `paths.onnx_model_dir` | 模型目录，需含 `det/det.onnx` 与 `rec/rec.onnx` | `assets/models/PP-OCRv6_tiny` |
 | `paths.onnx_runtime` | `onnxruntime.dll` 路径；**为空时按顺序探测**：`runtime/onnxruntime.dll` → `engines/onnx/runtime/onnxruntime.dll` → `onnxruntime.dll` | 空（自动探测） |
-| `det.tile_size` | 分块检测块大小（px）：`0` = 关闭（整图检测）；`512` = 默认（推荐）；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效（见 §3.4） | `512` |
+| `det.tile_size` | 分块检测块大小（px）：`0` = 关闭（整图检测）；`384` = 默认（推荐，2026-12-10 起由 512 下调）；范围 64~4096，超范围自动钳制；仅 onnx 引擎生效（见 §3.4） | `384` |
 | `rec.refine` | 低置信度二次识别开关：`1` = 开（默认）；仅 onnx 引擎生效（见 §3.5） | `1` |
 | `rec.refine_threshold` | 二次识别置信度阈值：低于该值的块触发放大重识别；范围 0.1~0.99，超范围自动钳制 | `0.75` |
 | `rec.enhance` | 低置信块定向增强预处理开关：`1` = 开（默认；crop 先灰度化 + CLAHE 再进 rec，提升模糊/低对比度场景准确率）；需配合 `rec.refine=1`，仅 onnx 引擎生效（见 §3.5） | `1` |

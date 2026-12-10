@@ -56,7 +56,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | 引擎 | `engine`、`paths.*` | 引擎选择与路径（相对路径按 exe/DLL 目录解析）。⚠ `ai.provider` 已于 2026-12-10 删除——5 家服务商全走 OpenAI 兼容接口，该键无消费点，厂商差异由 `ai.api_url` / `ai.api_key` / `ai.model` 表达 |
 | 翻译 | `translate.*` | 后端选择 + 各后端参数（URL/Key/模型） |
 | 界面 | `ui.*` | `auto_copy`（默认开）/ `toast_enabled` / `font_size` / `tray_on_close` / `toast_*` |
-| 检测 | `det.tile_size` | onnx 分块检测块大小（默认 512，0=关闭，64~4096） |
+| 检测 | `det.tile_size` | onnx 分块检测块大小（默认 384，0=关闭，64~4096） |
 | 识别 | `rec.refine`、`rec.refine_threshold`、`rec.enhance` | onnx 低置信度二次识别开关（默认开）与阈值（默认 0.75，0.1~0.99）；二次识别 crop 的灰度化 + CLAHE 增强预处理开关（默认开，需配合 `rec.refine=1`） |
 | 性能 | `rec.intra_threads`、`rec.graph_opt` | onnx 会话选项：推理线程数（0=自动，归一到 min(逻辑核数, 8)）与图优化等级（默认 1=ORT_EXTENDED）；改后需重启引擎 |
 | 内存 | `rec.arena_limit_mb` | onnx 内存 arena 上限（MB，0=关闭上界默认，256~16384）：>0 时注册带上限的共享 arena 并 `DisableCpuMemArena` 关掉 session 默认 arena（2026-12-10 新增，A/B 实测定理：只注册 env 级 allocator 不关 session arena 拦不住 mem_pattern 的暴涨）；改后需重启引擎 |
@@ -214,7 +214,7 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 
 | 常量 | 值 | 说明 |
 |---|---|---|
-| `det.tile_size`（配置） | 512（2026-12-10 起默认开启） | 分块边长；0 = 关闭（整图检测）；范围 64~4096，超范围钳制 |
+| `det.tile_size`（配置） | 384（2026-12-10 起默认开启，由 512 下调） | 分块边长；0 = 关闭（整图检测）；范围 64~4096，超范围钳制 |
 | `kTileMin` | 64 | 分块最小边长（小于则不分块） |
 | `kTileMax` | 4096 | 分块最大边长 |
 | `kTileMinDim` | 1200 | 触发门槛：图宽或高 > 1200px 才分块 |

@@ -294,13 +294,13 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
 
                 // ── 分块检测（det tiling）──
                 // 大图按块分别过 det 再跨块去重，绕开 960px 缩放上限，
-                // 提升整屏/大图场景的小字检出率。2026-12-10 起默认开启（512）。
+                // 提升整屏/大图场景的小字检出率。2026-12-10 起默认开启（384）。
                 widgets::addCheckboxWithTip(ui, "chk_det_tile", "大图分块检测（onnx）",
                     rs.cfg.det_tile_size > 0,
                     [&live](bool on) {
                         std::lock_guard<std::mutex> lock(g_stateMtx);
-                        // 开 → 恢复默认块大小 512；关 → 0（整图检测）
-                        live.cfg.det_tile_size = on ? 512 : 0;
+                        // 开 → 恢复默认块大小 384；关 → 0（整图检测）
+                        live.cfg.det_tile_size = on ? 384 : 0;
                         ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
                         app::requestUpdate();
                     },
@@ -320,8 +320,8 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                     [](AppState& s, int v) { s.cfg.det_tile_size = v; },
                     [](const std::string& v) { return std::stoi(v); },
                     [](int v) { return ocr_qf::clampTileSize(v); },
-                    style, inW, ctx, "512",
-                    "默认 512。范围 64~4096，超范围自动钳制；0 = 关闭分块。改动后下次识别生效。");
+                    style, inW, ctx, "384",
+                    "默认 384。范围 64~4096，超范围自动钳制；0 = 关闭分块。改动后下次识别生效。");
 
                 // ── 二次识别（rec refine）──
                 // 低置信度块放大后重识别一次，取更可信结果替换；高置信块直通。

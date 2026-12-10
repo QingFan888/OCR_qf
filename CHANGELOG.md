@@ -51,6 +51,12 @@
   - **配置层新增两个早期读取函数**：`readIniBoolEarlyDefault(path, key, defaultVal)`（键缺失返回调用方默认值，区别于 `readIniBoolEarly` 的「缺失→true」——用于默认关闭的开关，避免旧配置被误判）与 `readIniStringEarly(path, key, fallback)`（读字符串值，供端口预检）。
   - **测试**：`validate_config_test` 新增 case19（follow_ui 6 断言）与 case20（早期读取函数 6 断言），case18 更新为 no_window 默认 true；累计 146 断言。验证：全量构建零 error / 零 `/W4` 警告，validate_config_test 0 failure，ctest 全过。
   - **文档**：`config.example.ini` 与 `docs/USAGE_GUIDE.md`（外部入口页描述 + 配置键列表 + 配置表 + HTTP 章节说明）同步新键与 no_window 默认值变化。
+- **`det.tile_size` 默认值 `512 → 384`：大图瞬时峰值 -38%、耗时 -20%**（`config/app_config.hpp`、`config.example.ini`、`app/ui/ui_settings_page.cpp`、`README.md`、`docs/USAGE_GUIDE.md`、`docs/ARCHITECTURE.md`、`engines/onnx/README.md`）：
+  - **动机**：承接 arena 修复后的瞬时峰值分析——方案 A（关 MemPattern）已把峰值从 4.5GB 压到 1.5GB，剩余峰值主体是 det 单块 512×512 的 FPN+DB 中间张量链；块越小该链越短。
+  - **bench 实测**（2559x1425 大图，`ocr_qf_bench --mem --keepalive`）：512 → 1.51GB / 1.74s；**384 → 928MB（-38%）/ 1.40s（反而快 20%）**；256 → 884MB（仅再 -4.7%，收益递减且耗时回升）。384 快于 512 的原因：单块推理耗时降幅超过块数增幅。
+  - **代价**：检出块 116 → 109（-6%，分块边界去重差异），是否影响准确率需评测集确认（项目暂无评测集，为已知待办）。
+  - **连带修改**：设置页「大图分块检测」勾选逻辑恢复值 `512 → 384`、块大小输入框占位与提示文案同步；`validate_config_test` case21 的 3 处默认值断言 `512 → 384`。
+  - **兼容性**：旧 config.ini 显式写 `det.tile_size=512` 的用户不受影响（按文件值解析）；键缺失时落到新默认 384。
 
 ### 修复
 
