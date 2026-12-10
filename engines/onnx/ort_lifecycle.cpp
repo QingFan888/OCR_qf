@@ -153,24 +153,33 @@ bool OnnxEngine::start(const AppConfig& cfg) {
         OrtStatus* stO = ort_->SetSessionGraphOptimizationLevel(options, lvl);
         if (stO) ort_->ReleaseStatus(stO);
     }
-    // 3) 内存模式优化：输入 shape 相同时（rec 固定 H=48，宽度常为 32 倍数）
-    //    可复用内部内存分配，减少 Run 时的分配开销。det/rec 均为 Sequential 模式，可用。
-    {
-        OrtStatus* stM = ort_->EnableMemPattern(options);
-        if (stM) ort_->ReleaseStatus(stM);
-    }
-    // 3b) arena 上限开启时关闭 session 级 CPU arena（2026-12-10）：
-    //   bench A/B 实测——只注册 env 级带上限 allocator 而不动 session 默认
-    //   arena 时，大区域识别仍冲到 5.5GB（上限完全没生效）；session 默认
-    //   arena 是 mem_pattern 分配规划的实际落点。DisableCpuMemArena 后分配
-    //   落到上面注册的带上限 allocator，上限才真正生效。
-    //   arenaLimitMb_==0 时不动（保持旧行为，默认 arena 无限扩容驻留）。
+    // 3) 内存模式优化与 arena 上界的联动（2026-12-10 方案 A）：
+    //   · 默认（arenaLimitMb_==0）：启用 EnableMemPattern。输入 shape 相同时
+    //     （rec 固定 H=48，宽度常为 32 倍数）可复用内部内存分配，减少 Run 时
+    //     的分配开销。det/rec 均为 Sequential 模式，可用。
+    //   · arena 上限开启（arenaLimitMb_>0）：MemPattern 与 arena 上限互斥，必须同时关掉：
+    //     a) 关 MemPattern：MemPattern 的内存规划依赖 arena 做复用；关 arena 后
+    //        规划落点变成堆，且中间结果保留引用直到 Run 结束才释放，28 块 det
+    //        串行推理的中间张量层层叠加，瞬时峰值被放大（实测 4.5GB）。
+    //     b) 关 session 默认 arena（DisableCpuMemArena）：只注册 env 级带上限
+    //        allocator 而不动 session 默认 arena 时，大区域识别仍冲到 5.5GB
+    //        （上限完全没生效）；session 默认 arena 才是 mem_pattern 分配规划的
+    //        实际落点。关掉后分配落到上面注册的带上限 allocator，上限才真正生效。
+    //   两者配合让内存变成「按需分配、用完即还」，瞬时峰值与驻留双双受控。
     if (arenaLimitMb_ > 0) {
-        OrtStatus* stD = ort_->DisableCpuMemArena(options);
+        OrtStatus* stD = ort_->DisableMemPattern(options);
         if (stD) {
-            diag::logFormat("ORT DisableCpuMemArena failed: %s", ortError(stD).c_str());
+            diag::logFormat("ORT DisableMemPattern failed: %s", ortError(stD).c_str());
             ort_->ReleaseStatus(stD);
         }
+        OrtStatus* stA = ort_->DisableCpuMemArena(options);
+        if (stA) {
+            diag::logFormat("ORT DisableCpuMemArena failed: %s", ortError(stA).c_str());
+            ort_->ReleaseStatus(stA);
+        }
+    } else {
+        OrtStatus* stM = ort_->EnableMemPattern(options);
+        if (stM) ort_->ReleaseStatus(stM);
     }
 
     // GPU：仅当 CUDA provider 动态库（onnxruntime_providers_cuda.dll）存在时才注册 CUDA EP，
