@@ -4,6 +4,14 @@
 
 ## [未发布]
 
+### 新增
+
+- **性能指标卡：AI 耗时磁贴与条件显隐（L1）**（`app/ui/ui_flow_work.cpp`、`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_recognize_page.cpp`、`docs/USAGE_GUIDE.md`）：
+  - **主引擎标签自适应**：`engine=AI` 时整图识别即 AI 网络请求，主识别磁贴标签由「OCR 耗时」自动变「**AI 识别**」（消除语义错位）；onnx 引擎下保持「OCR 耗时」。
+  - **AI 复核磁贴（新增）**：onnx 引擎下低置信块 AI 复核**实际执行过**（`aiRefineMs>0`，覆盖筛块→裁块编码→HTTP 请求→解析全段，含失败路径）时新增磁贴，标签带「候选/替换」块数（如「AI 复核 3/2 块」），数值为复核段耗时。复核未触发（开关关 / 无低置信块 / 跳过）时磁贴不出现——避免「0 ms」误导。`AppState`/`RenderState` 新增 `aiRefineMs` / `aiCandidateCount` 字段，清空按钮一并归零。
+  - **翻译磁贴条件显隐**：未启用翻译（`enable_translate=0`）时翻译磁贴隐藏（此前恒显示 0 ms）。
+  - **影响面**：仅 GUI 性能卡渲染与 `doWork` 计时；复核逻辑、引擎层、CLI/HTTP/DLL 未触及。ctest 19/19 通过。
+
 ### 修复
 
 - **低置信块 AI 复核：未生效场景补全用户提示**（`app/ui/ui_flow_work.cpp`、`app/ui/ui_settings_page.cpp`、`README.md`、`docs/USAGE_GUIDE.md`、`config.example.ini`）：

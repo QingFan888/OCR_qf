@@ -57,6 +57,12 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
     bool lowConfidence = false;
     bool lOneSuspect = false;
     int aiReviewedCount = 0;
+    // ── AI 耗时与复核统计（2026-12-10 L1 性能磁贴）──
+    // aiRefineMs：低置信块 AI 复核段总耗时（裁块编码 + HTTP 请求 + 解析）。
+    // 复核段未进入（开关关 / 无候选块）或候选为空时保持 0，性能卡据此
+    // 条件显隐「AI 复核」磁贴。aiCandidateCount 是裁块前筛出的候选块数。
+    double aiRefineMs = 0.0;
+    int aiCandidateCount = 0;
     // ── AI 复核提示（2026-12-10 提示补全）──
     // status 在下方会被「完成 | ...」整体重新赋值，复核相关的提示若在中途
     // 直接 status += 会被丢弃。故两类提示都存独立字符串，等最终状态行
@@ -89,6 +95,8 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             st.lowConfidence = lowConfidence;
             st.lOneSuspect = lOneSuspect;
             st.aiReviewedCount = aiReviewedCount;
+            st.aiRefineMs = aiRefineMs;
+            st.aiCandidateCount = aiCandidateCount;
             st.segs = std::move(segs);
             st.translationOk = translationOk;
         }
@@ -260,7 +268,9 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 diag::log("doWork: AI refine skipped — ai.api_url empty");
             }
             if (aiRefineForOnnx && !cfg.ai_api_url.empty()) {
-                const auto tAi = std::chrono::steady_clock::now();
+                // 复核段计时起点：覆盖筛块 → 裁块编码 → HTTP 请求 → 解析
+                // 替换全段（网络往返是大头，但裁块编码在大图上也非零）。
+                const auto tRefineSeg = std::chrono::steady_clock::now();
                 // ① 筛选候选块：confidence < 阈值 且 未复核过
                 std::vector<size_t> cand;
                 for (size_t i = 0; i < r.blocks.size(); ++i) {
@@ -277,6 +287,14 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                     // 恢复阅读顺序（升序裁完再按原下标排，避免裁块顺序乱）
                     std::sort(cand.begin(), cand.end());
                 }
+                // 候选数在截断后记录：这是「实际送去复核的块数」上限，
+                // 性能卡磁贴显示「候选/替换」对（候选是请求规模、替换是产出）。
+                aiCandidateCount = static_cast<int>(cand.size());
+                // 复核段耗时：只要复核段实际进入（URL 已配且候选已筛出），
+                // 无论裁块是否成功、请求成败与否都计时——磁贴语义是
+                // 「AI 复核环节花了多久」，失败路径同样值得展示（网络超时
+                // 正是用户最需要看到的耗时数据）。无候选（cand 空）时不计时，
+                // aiRefineMs 保持 0，性能卡据此隐藏磁贴。
                 if (!cand.empty()) {
                     // ③ 解码原图 + 裁块（外扩 4px 边距，防 det 框贴边切字）
                     cv::Mat src = cv::imdecode(cv::Mat(img), cv::IMREAD_COLOR);
@@ -335,6 +353,10 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                         }
                     }
                 }
+                // 复核段计时终点：放在 if (!cand.empty()) 块之外，
+                // 保证「有候选但裁块全失败」等路径也记录耗时。
+                aiRefineMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - tRefineSeg).count();
             }
 
             // 分段拼接：segs 与 originalText 文本完全一致（buildSegmented 是

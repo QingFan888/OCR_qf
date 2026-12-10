@@ -59,6 +59,14 @@ struct AppState {
     // 经 AI 视觉模型重读并替换文本（见 ui_flow_work.cpp 的 AI 复核段）。
     // 状态栏追加「AI 复核 N 块」提示；复核块本身带 reviewedByAI 标记。
     int aiReviewedCount = 0;
+    // ── AI 耗时与复核统计（2026-12-10 L1 性能磁贴）──
+    // aiRefineMs：低置信块 AI 复核段总耗时（裁块编码 + 一次 HTTP 请求 +
+    // 解析替换）。仅 engine=onnx 且复核实际触发时 >0；复核段整体未进入
+    //（开关关 / 无候选块 / 跳过）保持 0，性能卡据此条件显隐。
+    // aiCandidateCount：本次筛出的低置信候选块数（裁块前的筛选结果，
+    // 与 aiReviewedCount「实际替换数」分开：候选数决定请求规模）。
+    double aiRefineMs = 0.0;
+    int aiCandidateCount = 0;
     // 原文分段渲染：每段文本 + 对应块索引。UI 仅对「问题块」段（块级低置信度
     // 或 l/1 嫌疑）渲染警示黄，其余段保持正常色，便于快速定位问题位置。
     // 与 originalText 的文本拼接完全一致（buildSegmented 是 fullText 的内部实现）。
@@ -124,6 +132,10 @@ struct RenderState {
     bool lowConfidence = false;
     bool lOneSuspect = false;
     int aiReviewedCount = 0;   // 本次经 AI 复核替换的块数（快照自 AppState）
+    // AI 耗时与复核统计（快照自 AppState，2026-12-10 L1 性能磁贴）：
+    // aiRefineMs>0 表示本次复核实际执行过（性能卡据此条件显隐磁贴）。
+    double aiRefineMs = 0.0;
+    int aiCandidateCount = 0;
     std::vector<ocr_qf::SegmentedText::Seg> segs;
     bool translationOk = false;
     bool collapseOrig = false;   // 原文区块是否折叠（快照自 AppState）

@@ -201,6 +201,8 @@ void renderResultActions(eui::Ui& ui, float inW, AppState& live,
             live.lowConfidence = false;
             live.lOneSuspect = false;
             live.aiReviewedCount = 0;
+            live.aiRefineMs = 0.0;
+            live.aiCandidateCount = 0;
             live.translationOk = false;
             live.engineStartMs = 0.0;
             live.ocrMs = 0.0;
@@ -442,7 +444,25 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
     // ── 卡片 3：性能指标（流式磁贴，宽屏 3 列 / 窄屏自动换行）──
     // 用 flow() 流式布局替代原三列 row：磁贴按可用宽度自动换行，
     // 宽屏排 3 列、窄屏（移动端）排 2 列，避免固定三列在窄屏挤瘪。
+    //
+    // ── AI 耗时与条件显隐（2026-12-10 L1）──
+    // AI 在 OCR_qf 里有两种角色，磁贴按角色切换：
+    //   ① 主引擎（engine=AI）：整图识别就是 AI 网络请求，ocrMs 即 AI 耗时，
+    //      磁贴标签显示「AI 识别」（不再叫「OCR 耗时」——语义错位）；
+    //   ② 复核增强（engine=onnx + ai_refine_enabled）：主识别是本地 onnx，
+    //      AI 耗时单独计在 aiRefineMs，另起「AI 复核」磁贴；此时低置信
+    //      候选块数（aiCandidateCount）一并显示在数值里（候选/替换）。
+    // 条件显隐：复核磁贴只在复核段实际执行过（aiRefineMs>0）时出现；
+    // 翻译磁贴只在 enable_translate 时出现。未触发的指标不占磁贴位，
+    // 避免「0 ms」误导（0ms 看起来像执行了但瞬间完成，实际根本没执行）。
     widgets::addCard(ui, "card_metrics", "性能指标", style, inW, [&]() {
+        const bool engineIsAi = (rs.cfg.engine == ocr_qf::EngineType::AI);
+        // 复核磁贴：AI 主引擎时不显示（复核语义仅针对 onnx 主识别的
+        // 低置信块，AI 引擎下 ai_refine 整段不参与）；onnx 引擎下
+        // 复核段实际执行过（aiRefineMs>0）才出现。
+        const bool showAiRefine = !engineIsAi && (rs.aiRefineMs > 0.0);
+        // 翻译磁贴：未启用翻译时隐藏（与 doWork 的翻译分支条件一致）。
+        const bool showTranslate = rs.cfg.enable_translate;
         const float gap = 10.0f;
         const float third = (inW - 2.0f * gap) / 3.0f;
         // 指标数值统一中性文字色（700 加粗已足够醒目）：强调色只保留给
@@ -482,8 +502,27 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 // 可信度磁贴保持正常样式（不再整体变色）：
                 // 问题定位靠原文中按块着色的警示黄段，磁贴只作数值展示。
                 tile("m_conf", "可信度", widgets::fmtConfidence(rs), false);
-                tile("m_ocr", "OCR 耗时", widgets::fmtMs(rs.ocrMs), false);
-                tile("m_trans", "翻译耗时", widgets::fmtMs(rs.translateMs), false);
+                // 主引擎磁贴：engine=AI 时整图识别即 AI 网络请求，标签
+                // 显示「AI 识别」；onnx 引擎下保持「OCR 耗时」。
+                tile("m_ocr", engineIsAi ? "AI 识别" : "OCR 耗时",
+                     widgets::fmtMs(rs.ocrMs), false);
+                // AI 复核磁贴（仅 onnx 引擎 + 复核段实际执行过时出现）：
+                // 数值 = 复核耗时；标签带候选块数（候选/替换），让用户
+                // 知道这次复核的规模与产出（候选是请求规模、替换是实际
+                // 改写的块数；无低置信块时候选为 0，磁贴本就不会出现）。
+                if (showAiRefine) {
+                    std::string aiLabel = "AI 复核";
+                    if (rs.aiCandidateCount > 0) {
+                        aiLabel = "AI 复核 " + std::to_string(rs.aiCandidateCount)
+                                + "/" + std::to_string(rs.aiReviewedCount) + " 块";
+                    }
+                    tile("m_ai_refine", aiLabel.c_str(),
+                         widgets::fmtMs(rs.aiRefineMs), false);
+                }
+                // 翻译磁贴：未启用翻译时隐藏（doWork 不会执行翻译分支，
+                // translateMs 恒 0，显示出来是误导）。
+                if (showTranslate)
+                    tile("m_trans", "翻译耗时", widgets::fmtMs(rs.translateMs), false);
                 tile("m_stop", "引擎关闭", widgets::fmtMs(rs.engineStopMs), false);
                 tile("m_total", "总耗时", widgets::fmtMs(rs.totalMs), true);
         });
