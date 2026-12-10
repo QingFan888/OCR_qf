@@ -9,6 +9,7 @@
 #include "app/ui/ui_names.hpp"
 #include "core/text_fix.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <string>
@@ -138,29 +139,35 @@ void renderWarnBanner(eui::Ui& ui, float inW, const RenderState& rs,
     }
 }
 
-// 区块 2：复制/清空三按钮行。放在卡片最上方，避免结果很长时按钮被推到底部。
-// 复制按钮用强调色（primary），清空为中性色，形成视觉区分。
+// 区块 2：复制/清空/编辑按钮行。放在卡片最上方，避免结果很长时按钮被推到底部。
+// 复制按钮用强调色（primary），清空/编辑为中性色，形成视觉区分。
+// ── 轻量编辑（2026-12-10 方案 C 吸收）──
+// 「编辑」按钮切换 editMode：进入后原文区变可编辑输入框（editedText 缓冲），
+// 「复制OCR内容」按钮在有修正时变为「复制修正版」并复制 editedText。
 void renderResultActions(eui::Ui& ui, float inW, AppState& live,
                          const widgets::Style& style) {
     const auto& th = style.th;
     const float btnGap = 8.0f;
-    const float thirdW = (inW - 2.0f * btnGap) / 3.0f;
+    // 四按钮行：复制OCR / 复制翻译 / 编辑 / 清空（等宽四列）。
+    const float quadW = (inW - 3.0f * btnGap) / 4.0f;
 
     ui.row("btn_copy_row").width(inW).gap(btnGap)
        .content([&] {
         auto btnCopyOcr = components::button(ui, "btn_copy_ocr");
-        btnCopyOcr.icon(0xF0C5).text("复制OCR内容")
-               .size(thirdW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, true);
+        // 有修正时按钮文案变「复制修正版」，复制 editedText（用户改过的版本）。
+        const bool hasEdits = live.hasEdits;
+        btnCopyOcr.icon(0xF0C5).text(hasEdits ? "复制修正版" : "复制OCR内容")
+               .size(quadW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, true);
         btnCopyOcr.onClick([&live]() {
             std::string text;
             {
                 std::lock_guard<std::mutex> lock(g_stateMtx);
-                text = live.originalText;
+                text = live.hasEdits ? live.editedText : live.originalText;
             }
             if (!text.empty()) {
                 setClipboardText(text);
                 std::lock_guard<std::mutex> lock(g_stateMtx);
-                live.status = "OCR 内容已复制到剪贴板";
+                live.status = live.hasEdits ? "修正版已复制到剪贴板" : "OCR 内容已复制到剪贴板";
                 app::requestUpdate();
             }
         });
@@ -168,7 +175,7 @@ void renderResultActions(eui::Ui& ui, float inW, AppState& live,
 
         auto btnCopyTrans = components::button(ui, "btn_copy_trans");
         btnCopyTrans.icon(0xF0C5).text("复制翻译")
-               .size(thirdW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, true);
+               .size(quadW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, true);
         btnCopyTrans.onClick([&live]() {
             std::string text;
             {
@@ -184,12 +191,27 @@ void renderResultActions(eui::Ui& ui, float inW, AppState& live,
         });
         btnCopyTrans.build();
 
+        // 编辑：切换 editMode。进入编辑时初始化 editedText = originalText
+        //（若已有修正则保留修正内容，不重置）；退出时若 hasEdits 提示。
+        auto btnEdit = components::button(ui, "btn_edit");
+        btnEdit.icon(0xF044).text(live.editMode ? "退出编辑" : "编辑")
+               .size(quadW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, false);
+        btnEdit.onClick([&live]() {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.editMode = !live.editMode;
+            if (live.editMode && live.editedText.empty())
+                live.editedText = live.originalText;   // 首次进入：以原文为编辑起点
+            live.status = live.editMode ? "已进入编辑模式" : "已退出编辑模式";
+            app::requestUpdate();
+        });
+        btnEdit.build();
+
         // 清空：清除当前显示的所有识别结果内容（原文/译文/块/分段/
         // 可信度/警示标志/性能磁贴），并重置折叠状态。性能磁贴归零后
         // 显示 "—"（fmtMs/fmtConfidence 对 0 值的行为见其实现）。
         auto btnClear = components::button(ui, "btn_clear");
         btnClear.icon(0xF1F8).text("清空")
-               .size(thirdW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, false);
+               .size(quadW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, false);
         btnClear.onClick([&live]() {
             std::lock_guard<std::mutex> lock(g_stateMtx);
             live.originalText.clear();
@@ -219,6 +241,16 @@ void renderResultActions(eui::Ui& ui, float inW, AppState& live,
             live.totalMs = 0.0;
             live.collapseOrig = false;
             live.collapseTrans = false;
+            // 图文对照与编辑状态复位（2026-12-10 方案 B/C）：
+            // shotPath 保留——清空只抹结果，原图预览仍可用（用户可能想
+            // 对照图片再重新识别）；selectedBlockIdx/editMode/editedText/
+            // hasEdits 归零。collapsePreview 不重置（阅读偏好）。
+            live.shotW = 0;
+            live.shotH = 0;
+            live.selectedBlockIdx = -1;
+            live.editMode = false;
+            live.editedText.clear();
+            live.hasEdits = false;
             // collapseMetrics 不重置：折叠状态是用户的阅读偏好，与结果
             // 内容无关（区别于 collapseOrig/Trans 的「结果清空即复位」）。
             live.status = "已清空识别结果";
@@ -229,10 +261,37 @@ void renderResultActions(eui::Ui& ui, float inW, AppState& live,
 }
 
 // 原文内容区（三分支）：空占位 / 分段着色（问题块段警示黄）/ 整体正常色。
+// ── 图文联动 + 轻量编辑（2026-12-10 方案 B/C）──
+// · 每个分段加 onClick：点击段 → selectedBlockIdx 联动高亮对应 bbox；
+// · editMode=true 时整个原文区切换为可编辑 multiline 输入框（编辑缓冲
+//   editedText），退出编辑后恢复只读分段视图。
 void renderOriginalContent(eui::Ui& ui, [[maybe_unused]] float inW, const RenderState& rs,
-                           const OrigWarnInfo& info, const core::Color& thWarn,
-                           const widgets::Style& style) {
+                           AppState& live, const OrigWarnInfo& info,
+                           const core::Color& thWarn, const widgets::Style& style) {
     const float fs13 = widgets::scaledFont(style.fs, 13.0f);
+    // ── 编辑模式：可编辑 multiline 输入框 ──
+    // 输入框绑 editedText（独立缓冲，避免每帧被 originalText 回写覆盖——
+    // 见 eui-neo-gui-app 技能「input 内部缓冲独立于应用 state」的坑）。
+    if (rs.editMode) {
+        ui.text("txt_edit_hint")
+           .text("编辑模式：直接修改下方文本，复制时将使用修正版。")
+           .fontSize(widgets::scaledFont(style.fs, 11.0f))
+           .width(core::SizeValue::fill()).wrap(true)
+           .color(components::theme::withOpacity(style.th.text, 0.72f)).build();
+        auto in = components::input(ui, "input_edit_orig");
+        in.value(rs.editedText)
+           .multiline(true).scrollbar(true)
+           .size(inW, 160.0f)
+           .fontSize(fs13).theme(style.th);
+        in.onChange([&live](const std::string& v) {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.editedText = v;
+            live.hasEdits = (v != live.originalText);
+            app::requestUpdate();
+        });
+        in.build();
+        return;
+    }
     if (rs.originalText.empty()) {
         ui.text("txt_orig").text("(无)")
            .fontSize(fs13).width(core::SizeValue::fill())
@@ -247,12 +306,20 @@ void renderOriginalContent(eui::Ui& ui, [[maybe_unused]] float inW, const Render
                 const bool suspect = bi >= 0 &&
                     bi < static_cast<int>(rs.blocks.size()) &&
                     blockIsSuspicious(rs.blocks[bi]);
+                // 图文联动：点段 → 高亮对应块（再次点击取消）。
                 ui.text("orig_seg_" + std::to_string(i))
                    .text(rs.segs[i].text)
                    .fontSize(fs13)
                    .width(core::SizeValue::fill())
                    .maxLines(0).wrap(true)
-                   .color(suspect ? thWarn : style.th.text).build();
+                   .color(suspect ? thWarn : style.th.text)
+                   .onClick([&, bi]() {
+                       if (bi < 0) return;
+                       std::lock_guard<std::mutex> lock(g_stateMtx);
+                       live.selectedBlockIdx = (live.selectedBlockIdx == bi) ? -1 : bi;
+                       app::requestUpdate();
+                   })
+                   .build();
             }
         }).build();
     } else {
@@ -262,6 +329,137 @@ void renderOriginalContent(eui::Ui& ui, [[maybe_unused]] float inW, const Render
            .fontSize(fs13).width(core::SizeValue::fill())
            .maxLines(0).wrap(true).color(style.th.text).build();
     }
+}
+
+// ── 图文对照预览（2026-12-10 方案 B）──
+// 预览缩放常量：适应宽度=1.0；手动缩放范围 0.5~4.0（滚轮/按钮共用）。
+// 这些是显示层的临时会话值（不持久化），后续需要再加 config 键。
+constexpr float kPreviewMinScale = 0.5f;
+constexpr float kPreviewMaxScale = 4.0f;
+
+// 计算 bbox 在预览容器内的绘制矩形（Contain 换算）。
+// 图在容器内保持纵横比居中（fit=Contain 的渲染行为），显示宽 = min(容器宽,
+// 容器高 * 原图宽高比) * previewScale（>1 时超出容器部分由 overflow Clip 裁剪）。
+// 返回 {x, y, w, h}（容器局部坐标）；无图时由调用方保证不调用。
+struct PreviewRect { float x, y, w, h; };
+PreviewRect computePreviewRect(int shotW, int shotH, float contW, float contH, float scale) {
+    // 容器内可用区域（Contain 的基准）：容器尺寸即基准框。
+    const float aspect = static_cast<float>(shotW) / static_cast<float>(shotH);
+    float dispW, dispH;
+    if (contH * aspect <= contW) { dispW = contH * aspect; dispH = contH; }
+    else                         { dispW = contW; dispH = contW / aspect; }
+    // 手动缩放：以容器中心为锚点缩放（简单且不易漂移；光标锚点缩放后续再加）。
+    dispW *= scale;
+    dispH *= scale;
+    return { (contW - dispW) * 0.5f, (contH - dispH) * 0.5f, dispW, dispH };
+}
+
+// 预览区主体：图片 + bbox 叠加框 + 缩放按钮行。在结果卡左栏调用。
+// imgW/imgH：图片显示框宽（= 左栏宽）；imgH：图片显示框高（布局决定）。
+// 注意：图片用固定高度容器（由调用方给），内部 fit=Contain 保持纵横比。
+void renderPreview(eui::Ui& ui, float imgW, float imgH, const RenderState& rs,
+                   AppState& live, const core::Color& thWarn,
+                   const widgets::Style& style) {
+    const auto& th = style.th;
+    if (rs.shotPath.empty() || rs.shotW <= 0 || rs.shotH <= 0) return;
+
+    const PreviewRect pr = computePreviewRect(rs.shotW, rs.shotH, imgW, imgH, rs.previewScale);
+
+    // ── 图片容器：固定高度，图片 fit=Contain 居中，overflow 裁剪超出手动缩放 ──
+    ui.stack("preview_img").width(imgW).height(imgH)
+       .content([&] {
+        ui.image("preview_img_src")
+           .source(rs.shotPath)
+           .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+           .fit(eui::ImageFit::Contain).build();
+        // ── bbox 叠加框（在图片之上）──
+        // 每个块一个 rect：问题块黄框（warn 色）、AI 复核块蓝框（primary）、
+        // 选中块加粗描边。框位置按 computePreviewRect 的换算映射到容器坐标。
+        for (size_t i = 0; i < rs.blocks.size(); ++i) {
+            const auto& b = rs.blocks[i];
+            const float sx = pr.w / static_cast<float>(rs.shotW);
+            const float sy = pr.h / static_cast<float>(rs.shotH);
+            const float bx = pr.x + static_cast<float>(b.x) * sx;
+            const float by = pr.y + static_cast<float>(b.y) * sy;
+            const float bw = static_cast<float>(b.w) * sx;
+            const float bh = static_cast<float>(b.h) * sy;
+            const bool suspect = blockIsSuspicious(b);
+            const bool selected = (static_cast<int>(i) == rs.selectedBlockIdx);
+            // 选中框：primary 加粗；可疑框：warn；复核块：primary 细框。
+            core::Color boxColor = selected ? th.primary
+                               : (suspect ? thWarn : th.primary);
+            float boxW = selected ? 2.5f : (suspect ? 1.8f : 1.2f);
+            // 正常块默认不画框（太多框会糊成一片），只画可疑/复核/选中。
+            if (!suspect && !b.reviewedByAI && !selected) continue;
+            ui.rect("bbox_" + std::to_string(i))
+               .position(bx, by).size(bw, bh)
+               .border(boxW, boxColor)
+               .radius(2.0f)
+               .onClick([&, i]() {
+                   std::lock_guard<std::mutex> lock(g_stateMtx);
+                   live.selectedBlockIdx = (live.selectedBlockIdx == static_cast<int>(i)) ? -1 : static_cast<int>(i);
+                   app::requestUpdate();
+               })
+               .build();
+        }
+    }).build();
+
+    // ── 缩放按钮行：缩小 / 放大 / 适应 / 复位 + 尺寸提示 ──
+    const float btnW = 40.0f;
+    ui.row("preview_zoom_row").width(imgW).gap(6.0f).alignItems(core::Align::CENTER)
+       .content([&] {
+        // 缩小：scale 减小（下限 kPreviewMinScale）
+        auto btnMinus = components::button(ui, "btn_zoom_out");
+        btnMinus.text("−").size(btnW, 28.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, false);
+        btnMinus.onClick([&live]() {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.previewScale = std::max(kPreviewMinScale, live.previewScale * 0.8f);
+            live.previewMode = 1;
+            app::requestUpdate();
+        });
+        btnMinus.build();
+        // 放大：scale 增大（上限 kPreviewMaxScale）
+        auto btnPlus = components::button(ui, "btn_zoom_in");
+        btnPlus.text("+").size(btnW, 28.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, false);
+        btnPlus.onClick([&live]() {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.previewScale = std::min(kPreviewMaxScale, live.previewScale * 1.25f);
+            live.previewMode = 1;
+            app::requestUpdate();
+        });
+        btnPlus.build();
+        // 适应：回 1.0（适应容器）
+        auto btnFit = components::button(ui, "btn_zoom_fit");
+        btnFit.text("适应").size(52.0f, 28.0f).fontSize(widgets::scaledFont(style.fs, 12.0f)).theme(th, false);
+        btnFit.onClick([&live]() {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.previewScale = 1.0f;
+            live.previewMode = 0;
+            app::requestUpdate();
+        });
+        btnFit.build();
+        // 复位：scale=1 且取消选中
+        auto btnReset = components::button(ui, "btn_zoom_reset");
+        btnReset.text("复位").size(52.0f, 28.0f).fontSize(widgets::scaledFont(style.fs, 12.0f)).theme(th, false);
+        btnReset.onClick([&live]() {
+            std::lock_guard<std::mutex> lock(g_stateMtx);
+            live.previewScale = 1.0f;
+            live.previewMode = 0;
+            live.selectedBlockIdx = -1;
+            app::requestUpdate();
+        });
+        btnReset.build();
+        // 尺寸与缩放提示
+        char buf[48];
+        if (rs.previewScale > 1.0f)
+            std::snprintf(buf, sizeof(buf), "%dx%d · %.0f%%", rs.shotW, rs.shotH, rs.previewScale * 100.0f);
+        else
+            std::snprintf(buf, sizeof(buf), "%dx%d", rs.shotW, rs.shotH);
+        ui.text("preview_size").text(buf)
+           .fontSize(widgets::scaledFont(style.fs, 11.0f))
+           .color(components::theme::withOpacity(th.text, 0.72f))
+           .horizontalAlign(core::HorizontalAlign::Left).build();
+    }).build();
 }
 
 // 区块 3：通用「标签行 + 折叠按钮 + 内容区」。原文与译文结构同构，参数化复用。
@@ -444,33 +642,78 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
     });
 
     // ── 卡片 2：识别结果 ──
-    // 拆分为四个职责单元（警示判定/横幅、按钮行、原文、译文），本 lambda 仅编排。
+    // 拆分为职责单元（警示判定/横幅、按钮行、原文、译文），本 lambda 仅编排。
     // 警示判定（needReview + 分段着色依据）一次算好，横幅与原文渲染共用。
+    // ── 图文对照双栏（2026-12-10 方案 B）──
+    // 宽屏（inW >= 620）：左栏原图预览（40% 宽）+ 右栏结果（60% 宽）；
+    // 窄屏：上下堆叠（预览在上，结果在下）。预览区无图（文本输入/取消）
+    // 时整卡回退为单栏结果布局，不留空栏。
     widgets::addCard(ui, "card_result", "识别结果", style, inW, [&]() {
         const OrigWarnInfo wi = computeOrigWarn(rs);
-        if (wi.needReview) renderWarnBanner(ui, inW, rs, wi, thWarn, style);
-        // AI 复核横幅：复核块存在但无「需审核」条件时（如复核后均值回升），
-        // 警示横幅不出现，复核提示仍须单独渲染。
-        else if (rs.aiReviewedCount > 0) renderWarnBanner(ui, inW, rs, wi, thWarn, style);
-        renderResultActions(ui, inW, live, style);
-        // 原文区块：折叠状态存 AppState（collapseOrig），标签行保留、只隐藏内容区。
-        renderCollapsibleBlock<&AppState::collapseOrig>(
-            ui, inW, live, "lbl_orig", "── 原文 ──", "btn_fold_orig",
-            rs.collapseOrig,
-            [&] { renderOriginalContent(ui, inW, rs, wi, thWarn, style); },
-            style);
-        // 译文区块：同构复用，内容区为单文本。
-        renderCollapsibleBlock<&AppState::collapseTrans>(
-            ui, inW, live, "lbl_trans", "── 译文 ──", "btn_fold_trans",
-            rs.collapseTrans,
-            [&] {
-                ui.text("txt_trans")
-                   .text(rs.translatedText.empty() ? "(无)" : rs.translatedText)
-                   .fontSize(widgets::scaledFont(style.fs, 13.0f))
-                   .width(core::SizeValue::fill())
-                   .maxLines(0).wrap(true).color(th.text).build();
-            },
-            style);
+        const bool hasShot = !rs.shotPath.empty() && rs.shotW > 0 && rs.shotH > 0;
+        // 宽屏双栏判据：预览至少 240px 才值得并排（否则图太小看不清）。
+        const bool twoCol = hasShot && inW >= 620.0f;
+        const float gap = 12.0f;
+
+        // 右栏内容（横幅 + 按钮 + 原文 + 译文）抽成 lambda，两栏/单栏复用。
+        auto renderRightCol = [&](float colW) {
+            if (wi.needReview) renderWarnBanner(ui, colW, rs, wi, thWarn, style);
+            // AI 复核横幅：复核块存在但无「需审核」条件时（如复核后均值回升），
+            // 警示横幅不出现，复核提示仍须单独渲染。
+            else if (rs.aiReviewedCount > 0) renderWarnBanner(ui, colW, rs, wi, thWarn, style);
+            renderResultActions(ui, colW, live, style);
+            // 原文区块：折叠状态存 AppState（collapseOrig），标签行保留、只隐藏内容区。
+            renderCollapsibleBlock<&AppState::collapseOrig>(
+                ui, colW, live, "lbl_orig", "── 原文 ──", "btn_fold_orig",
+                rs.collapseOrig,
+                [&] { renderOriginalContent(ui, colW, rs, live, wi, thWarn, style); },
+                style);
+            // 译文区块：同构复用，内容区为单文本。
+            renderCollapsibleBlock<&AppState::collapseTrans>(
+                ui, colW, live, "lbl_trans", "── 译文 ──", "btn_fold_trans",
+                rs.collapseTrans,
+                [&] {
+                    ui.text("txt_trans")
+                       .text(rs.translatedText.empty() ? "(无)" : rs.translatedText)
+                       .fontSize(widgets::scaledFont(style.fs, 13.0f))
+                       .width(core::SizeValue::fill())
+                       .maxLines(0).wrap(true).color(th.text).build();
+                },
+                style);
+        };
+
+        if (!twoCol) {
+            // ── 单栏（窄屏 / 无图）：预览在上（有图时），结果在下 ──
+            if (hasShot) {
+                renderCollapsibleBlock<&AppState::collapsePreview>(
+                    ui, inW, live, "lbl_preview", "── 原图预览 ──", "btn_fold_preview",
+                    rs.collapsePreview,
+                    [&] { renderPreview(ui, inW, 260.0f, rs, live, thWarn, style); },
+                    style);
+            }
+            renderRightCol(inW);
+            return;
+        }
+
+        // ── 双栏（宽屏 + 有图）：左预览 40% / 右结果 60% ──
+        const float leftW = std::floor((inW - gap) * 0.4f);
+        const float rightW = inW - gap - leftW;
+        ui.row("result_two_col").width(inW).gap(gap)
+           .alignItems(core::Align::START)
+           .content([&] {
+            // 左栏：预览（折叠状态存 collapsePreview）
+            ui.column("result_left").width(leftW).gap(8.0f)
+               .content([&] {
+                renderCollapsibleBlock<&AppState::collapsePreview>(
+                    ui, leftW, live, "lbl_preview", "── 原图预览 ──", "btn_fold_preview",
+                    rs.collapsePreview,
+                    [&] { renderPreview(ui, leftW, 300.0f, rs, live, thWarn, style); },
+                    style);
+            }).build();
+            // 右栏：结果（固定宽度，内容自适应高度）
+            ui.column("result_right").width(rightW).gap(8.0f)
+               .content([&] { renderRightCol(rightW); }).build();
+        }).build();
     });
 
     // ── 卡片 3：性能指标（流式磁贴，宽屏 3 列 / 窄屏自动换行）──

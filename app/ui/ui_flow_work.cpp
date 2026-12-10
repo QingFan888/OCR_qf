@@ -85,6 +85,12 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
     int aiReqCount = 0;
     double aiCropsBytes = 0.0;
     int aiChangedCount = 0;
+    // ── 图文对照原图（2026-12-10 方案 B）──
+    // shotPath/shotW/shotH：本次识别输入的原图（PNG 临时文件路径 + 像素宽高）。
+    // 识别成功时由 doWork 写入；文本输入路径不进入识别段，保持空（预览区隐藏）。
+    std::string shotPath;
+    int shotW = 0;
+    int shotH = 0;
     // ── AI 复核提示（2026-12-10 提示补全）──
     // status 在下方会被「完成 | ...」整体重新赋值，复核相关的提示若在中途
     // 直接 status += 会被丢弃。故两类提示都存独立字符串，等最终状态行
@@ -127,6 +133,16 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             st.aiReqCount = aiReqCount;
             st.aiCropsBytes = aiCropsBytes;
             st.aiChangedCount = aiChangedCount;
+            st.shotPath = shotPath;
+            st.shotW = shotW;
+            st.shotH = shotH;
+            // 图文联动与编辑状态复位（2026-12-10 方案 B/C）：新结果覆盖旧结果，
+            // 旧选中块/旧编辑缓冲不再适用；previewScale/previewMode 是用户
+            // 视图偏好，保留不动（同 collapseMetrics 语义）。
+            st.selectedBlockIdx = -1;
+            st.editMode = false;
+            st.editedText.clear();
+            st.hasEdits = false;
             st.segs = std::move(segs);
             st.translationOk = translationOk;
         }
@@ -185,6 +201,9 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                     lowConfidence = false;
                     lOneSuspect = false;
                     translationOk = false;
+                    // 图文对照与编辑状态一并复位（2026-12-10 方案 B/C）
+                    shotPath.clear();
+                    shotW = shotH = 0;
                     finish();
                     return;
                 }
@@ -275,12 +294,38 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             // 实现：imdecode 只解头拿尺寸（IMREAD_COLOR 解出完整 Mat 仅用于读 rows/cols，
             // 随即释放；相对 OCR 本身开销可忽略）。解码失败（非图片数据）时降级为 0x0，
             // 不影响识别主流程。
+            // ── 原图保存（2026-12-10 方案 B 图文对照）──
+            // probe 成功时把输入图 imencode 成 PNG 存临时目录（固定文件名，
+            // 每次识别覆盖），供结果卡左栏预览。识别本身用原始 img（BMP），
+            // 不受影响；保存失败只影响预览，不影响识别（diag 记录）。
             {
                 int inW = 0, inH = 0;
                 const cv::Mat probe = cv::imdecode(img, cv::IMREAD_COLOR);
                 if (!probe.empty()) { inW = probe.cols; inH = probe.rows; }
                 diag::logFormat("doWork: recognize input %dx%d px, encoded=%zu bytes, detTile=%d",
                                 inW, inH, img.size(), rcfg.det_tile_size);
+                // 原图保存：probe 成功才存（解码失败 = 非图片数据，无可预览）。
+                if (!probe.empty()) {
+                    char tmpPath[MAX_PATH] = {};
+                    GetTempPathA(MAX_PATH, tmpPath);
+                    const std::string shotPng = std::string(tmpPath) + "ocr_qf_last_shot.png";
+                    std::vector<unsigned char> png;
+                    if (cv::imencode(".png", probe, png) && !png.empty()) {
+                        FILE* f = nullptr;
+                        if (fopen_s(&f, shotPng.c_str(), "wb") == 0 && f) {
+                            fwrite(png.data(), 1, png.size(), f);
+                            fclose(f);
+                            shotPath = shotPng;
+                            shotW = inW;
+                            shotH = inH;
+                            diag::log("doWork: shot saved -> " + shotPng + " (" + std::to_string(png.size()) + " bytes)");
+                        } else {
+                            diag::log("doWork: shot save FAILED — cannot open " + shotPng);
+                        }
+                    } else {
+                        diag::log("doWork: shot save FAILED — imencode");
+                    }
+                }
             }
             ocr_qf::OcrResult r = g_engine->recognize(img);
             // ── 识别后：二次识别耗时读回 + 内存峰值（2026-12-10 L2）──

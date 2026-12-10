@@ -6,6 +6,14 @@
 
 ### 新增
 
+- **识别结果窗口：图文对照预览 + 轻量编辑**（`app/ui/ui_flow_work.cpp`、`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_recognize_page.cpp`、`docs/USAGE_GUIDE.md`）：
+  - **图文对照双栏（方案 B）**：结果卡重构为「左图右文」——宽屏（inW ≥ 620）左栏原图预览（40% 宽）+ 右栏结果（60% 宽）；窄屏自动回退为上下堆叠（预览在上）。**原图保存**：doWork 识别前把输入图（BMP/剪贴板图）imencode 成 PNG 存临时目录（`%TEMP%/ocr_qf_last_shot.png`，每次覆盖），渲染层经 `ui.image` 文件源显示（`fit=Contain` 保持纵横比）。
+  - **bbox 叠加渲染**：按原图宽高与预览容器尺寸换算（Contain 公式），**问题块黄框、AI 复核块蓝框、选中块加粗**；正常块默认不画框（避免糊成一片）。点击框可高亮对应原文段（`selectedBlockIdx` 联动）。
+  - **缩放交互**：预览区下方「− / + / 适应 / 复位」按钮 + 尺寸提示（`2559x1425 · 125%`）；缩放范围 0.5~4.0，以容器中心为锚点。缩放值为会话级（不持久化，重启回 1.0）。
+  - **图文联动**：点击原文问题段 → 左图对应 bbox 高亮加粗；再次点击取消。点图上 bbox 同样联动。
+  - **轻量编辑（方案 C 吸收）**：按钮行新增「编辑」按钮——进入后原文区切换为可编辑 multiline 输入框（`editedText` 独立缓冲，避免每帧被 originalText 回写覆盖）；有修正时「复制OCR内容」按钮自动变「**复制修正版**」并复制 `editedText`。机读文本与人工修正分开存储，不静默覆盖。
+  - **清空语义**：清空结果时 `selectedBlockIdx`/`editMode`/`editedText`/`hasEdits` 归零，但 `shotPath` 保留（清空只抹结果，原图预览仍可用，用户可对照图片重新识别）。
+  - **影响面**：仅 GUI 结果卡渲染与 doWork 的原图保存；识别逻辑、引擎层、CLI/HTTP/DLL 未触及。ctest 19/19 通过。
 - **性能指标卡：详细指标折叠区（L2 引擎层 + L3 AI 明细层）**（`app/ui/ui_flow_work.cpp`、`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_recognize_page.cpp`、`core/ocr_engine.hpp`、`engines/onnx/ort_engine.{hpp,cpp}`、`engines/ai/ai_engine.{hpp,cpp}`、`CMakeLists.txt`）：
   - **L1 主层收敛**：性能卡默认只显示 5 个高频磁贴（总耗时 / OCR 或 AI 识别 / AI 复核 / 翻译 / 可信度），低频指标移入折叠区。
   - **L2 引擎层（折叠区，有值才显示）**：新增「**二次识别**」磁贴（`rec.refine` 耗时从 `ocrMs` 拆出——`IOcrEngine::lastRefineMs()` 虚接口，onnx 引擎在 recognize 内部计时写入，doWork 读回；其他引擎默认 0）、「**内存峰值**」磁贴（识别阶段增量峰值 MB，`GetProcessMemoryInfo` 私有字节采样，与 bench `--mem` 同口径；文本输入路径无识别段不显示）；引擎启动/引擎关闭磁贴改为**有值才显示**（常驻复用后 ≈0，不再恒占磁贴位）。

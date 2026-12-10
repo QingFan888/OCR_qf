@@ -57,6 +57,16 @@ RenderState snapshotState(const AppState& st) {
     rs.collapseOrig = st.collapseOrig;
     rs.collapseTrans = st.collapseTrans;
     rs.collapseMetrics = st.collapseMetrics;
+    rs.shotPath = st.shotPath;
+    rs.shotW = st.shotW;
+    rs.shotH = st.shotH;
+    rs.previewScale = st.previewScale;
+    rs.previewMode = st.previewMode;
+    rs.selectedBlockIdx = st.selectedBlockIdx;
+    rs.editMode = st.editMode;
+    rs.editedText = st.editedText;
+    rs.hasEdits = st.hasEdits;
+    rs.collapsePreview = st.collapsePreview;
     rs.httpSvcStarting = st.httpSvcStarting;
     rs.httpSvcMsg = st.httpSvcMsg;
     rs.httpSvcMsgError = st.httpSvcMsgError;

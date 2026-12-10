@@ -103,6 +103,32 @@ struct AppState {
     // 折叠状态是用户的阅读偏好，与结果内容无关（区别于 collapseOrig/Trans
     // 的「结果清空即复位」语义）。
     bool collapseMetrics = true;
+    // ── 图文对照预览（2026-12-10 方案 B）──
+    // doWork 把本次识别的原图（BMP/剪贴板图）imencode 成 PNG 存临时目录，
+    // shotPath 即该文件路径；shotW/shotH 是原图像素宽高（bbox 换算用）。
+    // 无图（文本输入 / 取消 / 识别失败）时 shotPath 为空，预览区不渲染。
+    std::string shotPath;
+    int shotW = 0;
+    int shotH = 0;
+    // 预览缩放（1.0 = 适应容器宽度）。滚轮缩放、按钮缩放共用；持久到
+    // config.ini（preview_scale），重启后保持用户习惯。
+    float previewScale = 1.0f;
+    // 缩放模式：0=适应宽度（默认，图宽 = 容器宽），1=手动缩放（滚轮/按钮）。
+    int previewMode = 0;
+    // 当前选中的块索引（图文联动高亮）：-1 = 无选中。点原文问题段或
+    // 点图上 bbox 都会设置；清空/新识别复位为 -1。
+    int selectedBlockIdx = -1;
+    // ── 轻量编辑（2026-12-10 方案 C 吸收）──
+    // editMode：原文区是否处于编辑态（显示 multiline 输入框而非只读文本）。
+    // editedText：编辑缓冲（初始 = 识别原文）。hasEdits：editedText 与
+    // 原文不一致（复制按钮变「复制修正版」、清空时提示有未保存修正）。
+    // 清空结果时 editMode 复位 false、editedText 清空。
+    bool editMode = false;
+    std::string editedText;
+    bool hasEdits = false;
+    // 预览区折叠状态（2026-12-10 方案 B）：默认展开。清空结果不重置
+    // （阅读偏好，同 collapseMetrics 语义）。
+    bool collapsePreview = false;
 
     // ── HTTP 服务进程控制（2026-12-09，外部入口页「启动/停止服务」按钮）──
     // 与 external.http.enabled（授权开关，只管 OCR_qf.exe --http 转发路径）语义
@@ -181,6 +207,18 @@ struct RenderState {
     bool collapseOrig = false;   // 原文区块是否折叠（快照自 AppState）
     bool collapseTrans = false; // 译文区块是否折叠（快照自 AppState）
     bool collapseMetrics = true; // 详细指标折叠区是否折叠（快照自 AppState）
+    // ── 图文对照预览（快照自 AppState，2026-12-10 方案 B）──
+    std::string shotPath;
+    int shotW = 0;
+    int shotH = 0;
+    float previewScale = 1.0f;
+    int previewMode = 0;
+    int selectedBlockIdx = -1;
+    // ── 轻量编辑（快照自 AppState，2026-12-10 方案 C 吸收）──
+    bool editMode = false;
+    std::string editedText;
+    bool hasEdits = false;
+    bool collapsePreview = false; // 预览区折叠（快照自 AppState）
     // HTTP 服务进程控制状态（快照自 AppState，供外部入口页渲染启停按钮与提示）
     bool httpSvcStarting = false;
     std::string httpSvcMsg;
