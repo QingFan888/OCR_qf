@@ -83,7 +83,13 @@ OcrResult AIEngine::recognize(const std::vector<unsigned char>& pngBytes) {
           "Output only the recognized text from the image, exactly as it appears. "
           "Do not explain, do not describe the image, do not add commentary. "
           "If the image contains no readable text, output exactly: NULL\"},"
-          "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Recognize text:\"},"
+          // 2026-12-10：user content 去掉 text part（原 \"Recognize text:\"）。
+          // 实测 PaddleOCR-VL 这种专用 OCR 模型遇到「text + image_url」混合
+          // content 会陷入重复循环（把首行刷到 max_tokens 耗尽，finish=length）；
+          // 仅保留 image_url 后 3/3 轮稳定且正确。任务说明已在 system prompt
+          // 里完整给出，text part 本就冗余；recognizeRegions 的 text part 带
+          // 编号规则、实测无此问题，故不动。
+          "{\"role\":\"user\",\"content\":["
           "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,"
         + b64 + "\"}}]}],\"max_tokens\":2000}";
     Url u = parseUrl(cfg_.ai_api_url);

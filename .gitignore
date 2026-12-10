@@ -30,6 +30,9 @@ engines/onnx/runtime/*.dll
 tools/*.exe
 tools/*.obj
 tools/*.dll
+# 临时测试图 / 探针脚本（一次性实测用，不入仓库）
+tools/*.png
+tools/probe_*.py
 
 # 用户运行时配置（2026-12-08，P2-SEC3）：含 translate.online_api_key /
 # ai.api_key 等敏感字段，绝不入库；首次运行由程序从 config.example.ini
