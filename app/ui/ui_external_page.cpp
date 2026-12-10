@@ -16,10 +16,12 @@
 #include "app/ui/ui_external_page.hpp"
 #include "config/app_config.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <thread>
 #include <chrono>
+#include <vector>
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -39,24 +41,65 @@ std::string wideToUtf8(const std::wstring& w) {
     return utf8;
 }
 
-bool processRunning(const wchar_t* exeName) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    bool found = false;
-    if (Process32FirstW(snap, &pe)) {
-        do {
-            if (_wcsicmp(pe.szExeFile, exeName) == 0) { found = true; break; }
-        } while (Process32NextW(snap, &pe));
+namespace {
+// ── 进程枚举节流缓存（2026-12-10 内存/性能修复）──
+// 问题：renderExternalPage 每次 compose 都调 detectExternal → processRunning，
+// busy 期间刷新线程以 10Hz 驱动 compose（降频后仍 2Hz），每次都做全系统
+// 进程枚举（CreateToolhelp32Snapshot 快照可达数百 KB 内核内存 + 用户态
+// 遍历），长时间运行下快照分配 churn 与 GC 压力可观。
+// 修法：进程列表缓存 kProcessProbeTtlMs 毫秒，TTL 内直接复用上次结果。
+// HTTP 服务启停状态的用户感知延迟 ≤1s，完全可接受（按钮点击后仍有
+// 1.5s 复查线程兜底，见下方 btnStart 回调）。
+// 仅本文件使用（GUI 单 UI 线程渲染，无并发访问；worker 线程不读缓存）。
+constexpr long long kProcessProbeTtlMs = 1000;
+std::vector<std::wstring> g_procCache;          // 缓存的进程名列表（小写）
+long long g_procCacheTick = 0;                  // 缓存生成时刻（GetTickCount64）
+
+// 取进程名快照：TTL 内复用缓存，过期则重新枚举。
+const std::vector<std::wstring>& processSnapshot() {
+    const long long now = static_cast<long long>(GetTickCount64());
+    if (g_procCacheTick != 0 && now - g_procCacheTick < kProcessProbeTtlMs) {
+        return g_procCache;
     }
-    CloseHandle(snap);
-    return found;
+    g_procCache.clear();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                // 统一转小写存储，比较时无需再关心大小写
+                std::wstring name(pe.szExeFile);
+                std::transform(name.begin(), name.end(), name.begin(),
+                               [](wchar_t c) { return static_cast<wchar_t>(::towlower(c)); });
+                g_procCache.push_back(std::move(name));
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+    g_procCacheTick = now;
+    return g_procCache;
 }
 
-// 按进程名查 PID（TerminateProcess 需要 PID，processRunning 只给 bool）。
-// 与 processRunning 同一枚举机制，命中即返回，未找到返回 0。
-DWORD findProcessIdByName(const wchar_t* exeName) {
+bool snapshotContains(const wchar_t* exeName) {
+    // exeName 调用方传的字面量都是小写（L"ocr_qf_http.exe"），
+    // 这里仍做一次小写化兜底，防将来调用方传大写。
+    std::wstring target(exeName);
+    std::transform(target.begin(), target.end(), target.begin(),
+                   [](wchar_t c) { return static_cast<wchar_t>(::towlower(c)); });
+    const auto& snap = processSnapshot();
+    for (const auto& n : snap) {
+        if (n == target) return true;
+    }
+    return false;
+}
+
+DWORD snapshotFindPid(const wchar_t* exeName) {
+    std::wstring target(exeName);
+    std::transform(target.begin(), target.end(), target.begin(),
+                   [](wchar_t c) { return static_cast<wchar_t>(::towlower(c)); });
+    // findProcessIdByName 需要真实 PID，缓存里只有名字——
+    // 命中缓存时再枚举一次拿 PID（调用频率极低：仅停止服务/退出收尾）。
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return 0;
     PROCESSENTRY32W pe{};
@@ -64,11 +107,27 @@ DWORD findProcessIdByName(const wchar_t* exeName) {
     DWORD pid = 0;
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, exeName) == 0) { pid = pe.th32ProcessID; break; }
+            std::wstring name(pe.szExeFile);
+            std::transform(name.begin(), name.end(), name.begin(),
+                           [](wchar_t c) { return static_cast<wchar_t>(::towlower(c)); });
+            if (name == target) { pid = pe.th32ProcessID; break; }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
     return pid;
+}
+} // namespace
+
+bool processRunning(const wchar_t* exeName) {
+    // 走节流缓存（2026-12-10）：busy 期间高频渲染不再每次全量枚举进程。
+    return snapshotContains(exeName);
+}
+
+// 按进程名查 PID（TerminateProcess 需要 PID，processRunning 只给 bool）。
+// 与 processRunning 同一枚举机制，命中即返回，未找到返回 0。
+// 注：此函数调用频率极低（停止服务/退出收尾），不走缓存，直接枚举拿真实 PID。
+DWORD findProcessIdByName(const wchar_t* exeName) {
+    return snapshotFindPid(exeName);
 }
 
 ExternalStatus detectExternal() {
@@ -93,10 +152,22 @@ ExternalStatus detectExternal() {
 bool isPortAvailable(const std::string& bindIp, int port) {
     if (port <= 0 || port > 65535 || bindIp.empty()) return false;
 
-    WSADATA wsa;
-    // WSAStartup 可重入（内部引用计数），反复调用安全；这里不 WSA cleanup，
-    // 因为 GUI 进程生命周期内可能多次预检，且进程退出时系统自动回收。
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+    // ── Winsock 初始化：进程级一次 + 配对 WSACleanup（2026-12-10 内存修复）──
+    // WSAStartup 是可重入引用计数，但旧实现只增不减——GUI 生命周期内每次
+    // 端口预检都 +1，Winsock 内部状态随调用次数累积（引用计数泄漏）。
+    // 现在用 static 标志保证 WSAStartup 全进程只调一次；退出路径的
+    // WSACleanup 由 WinsockCleanupGuard 在进程退出时（atexit）执行，
+    // 与「进程退出时系统自动回收」语义一致，但不再累积中间状态。
+    static const bool wsaOk = [] {
+        WSADATA wsa{};
+        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }();
+    if (!wsaOk) return false;
+    struct WinsockCleanupGuard {
+        ~WinsockCleanupGuard() { WSACleanup(); }
+    };
+    static WinsockCleanupGuard cleanupGuard;
+    (void)cleanupGuard;   // static 对象，进程退出时析构 → WSACleanup 配对
 
     SOCKET srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv == INVALID_SOCKET) return false;

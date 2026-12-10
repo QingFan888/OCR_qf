@@ -348,7 +348,8 @@ add_executable(ocr_qf_bench
 target_include_directories(ocr_qf_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/engines/onnx/deps/include)
 target_compile_options(ocr_qf_bench PRIVATE /utf-8)
 target_compile_definitions(ocr_qf_bench PRIVATE NOMINMAX)
-target_link_libraries(ocr_qf_bench PRIVATE winhttp ${OCRQF_OPENCV_LIB})
+# psapi：--mem 内存回落验证模式用 GetProcessMemoryInfo 采样私有字节/工作集。
+target_link_libraries(ocr_qf_bench PRIVATE winhttp psapi ${OCRQF_OPENCV_LIB})
 
 # 阅读顺序测试（纯逻辑）：验证 sortInReadingOrder 与 fullText 段落拼接。
 add_executable(reading_order_test

@@ -313,8 +313,17 @@ void startRefreshThread() {
     if (g_refreshStarted) return;
     g_refreshStarted = true;
     std::thread([] {
+        // ── 内存优化（2026-12-10）：busy 期间刷新降频 100ms → 500ms ──
+        // 动机：每次 requestUpdate 都触发完整 compose（重建整棵元素树，
+        // 设置页约 50 个控件），OCR 一跑数百毫秒到数秒，100ms 节奏下
+        // busy 期间产生 10Hz 的元素树重建 churn——这是长时间使用后
+        // 内存持续增长的主要来源之一（元素/回调/字形缓存反复创建销毁）。
+        // 忙碌反馈（spinner + 「处理中...」状态行）500ms 刷新一次观感上
+        // 完全够用；doWork 结束时 finish() 会再 requestUpdate 一次，
+        // 结果上屏不受降频影响。
+        // 托盘轮询同节奏：托盘点击后最迟 500ms 被消费，无感。
         for (;;) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
             // 忙碌时持续驱动界面刷新；同时轮询托盘「重启 / 退出」请求——
             // 托盘点击不伴随 busy，若不主动 requestUpdate，compose 不会重跑，
             // 标志将无人消费。命中即驱动一帧，由 compose（UI 线程）消费。
