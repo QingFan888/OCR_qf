@@ -54,6 +54,10 @@
 
 ### 修复
 
+- **ORT arena 内存上界：大区域识别不再把私有字节撑到数 GB**（`config/app_config.{hpp,cpp}`、`engines/onnx/ort_lifecycle.cpp`、`engines/onnx/ort_engine.hpp`）：承接上一条「内存增长排查」——排查确认应用无泄漏，但 ORT `EnableMemPattern` 的默认 arena 按「历史最大输入形状」扩容并驻留，单次大区域截图可把私有字节一次性撑到 6~15GB 且**不回落**（重启才清）。新增配置键 `rec.arena_limit_mb`（0=关闭上界，默认；>0=arena 上限 MB，钳 256~16384）：开启时引擎在 `CreateEnv` 后经 `CreateArenaCfg`（**kSameAsRequested 精确扩容**，避免 kNextPowerOfTwo 的 2 倍预留提前吃掉上限内空间）+ `CreateAndRegisterAllocator` 注册 det/rec 共用的带上限 arena。
+  - **关键教训（A/B 实测定理）**：仅注册 env 级 allocator **拦不住**暴涨——mem_pattern 的分配规划走 **session 默认 arena**，env 注册的 allocator 并不接管它（实测 limit=2048 下大区域识别仍冲 5.5GB，与 limit=0 无差别）。必须同时 `DisableCpuMemArena(options)` 关掉 session 默认 arena，分配才落到带上限 allocator，上限才真正生效。第一版只注册不关 arena，用户实测「结果没变化」即此因。
+  - **可观测性**：注册/关闭失败不再静默（上一版静默失败导致排查绕弯），经 `diag::logFormat` 写诊断日志（受 `diag.enabled` 控制）。
+  - **验证**：`bench --mem --keepalive` 对 2559x1425 大图（`tools/make_big_test.cpp` 生成）A/B 实测——对照（limit=0）第 2 轮私有字节 5.5GB；修复后（limit=2048）4 轮稳定 36~40MB；diag 日志确认 `ORT arena limit registered: 2048 MB`。ctest 19/19。
 - **GUI 长时间运行内存持续增长**（`app/ui/ui_clipboard.cpp`、`app/ui/ui_external_page.cpp`、`bench/bench_main.cpp`、`CMakeLists.txt`）：用户反馈应用使用越久内存占用越高。逐条排查（EUI-NEO 元素累积 / 回调闭包 / ORT、WinHTTP、GDI、llama.cpp 句柄 / toast / 诊断日志 / 配置防抖）后锁定两处 GUI 进程内的真问题：
   - **增长主因——busy 期间高频重建元素树**：`ui_clipboard.cpp` 的刷新线程在 `g_busy` 期间以 **100ms（10Hz）** 节奏驱动 `requestUpdate()`，每次触发完整 compose 重建整棵元素树（设置页约 50 个控件），OCR 一跑数百毫秒到数秒，期间产生大量元素 / 回调 / 字形缓存的创建销毁 churn。现降频至 **500ms**：spinner 与「处理中...」状态行观感无影响，`doWork` 结束时 `finish()` 仍会 `requestUpdate`，结果上屏不受影响；托盘轮询同节奏，点击后最迟 500ms 被消费。
   - **常驻增长——每帧全系统进程枚举 + Winsock 引用计数泄漏**：`ui_external_page.cpp` 的 `renderExternalPage` 每次 compose 都调 `detectExternal()` → `processRunning()` 做全系统进程枚举（`CreateToolhelp32Snapshot` 快照可达数百 KB）；`isPortAvailable` 每次调用都 `WSAStartup` 却从不 `WSACleanup`（可重入引用计数只增不减）。现新增**进程快照节流缓存**（TTL 1s，TTL 内复用上次结果，`findProcessIdByName` 因需真实 PID 仍直接枚举）+ Winsock 改为**进程级一次初始化 + static `WinsockCleanupGuard` 配对 `WSACleanup`**。

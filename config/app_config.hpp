@@ -106,6 +106,16 @@ struct AppConfig {
     // 2026-12-10 默认改为 1（开启扩展图优化）。非法值回落 0。
     // GUI 设置页可调（chk_ort_extended）。
     int rec_graph_opt = 1;
+    // ── ORT 内存 arena 上限（仅 onnx 引擎生效，2026-12-10 新增）──
+    // 背景：EnableMemPattern 的 arena 按「历史最大输入形状」扩容并驻留——单次
+    //   超大截图（分块以原分辨率进 det）可把私有字节撑到数 GB 且不再回落
+    //   （实测 2559x1393 截图 → 15GB）。本配置给 arena 设一个内存上界，
+    //   超过后 ORT 回落按需分配，用「偶发的分配开销」换「内存有界」。
+    // 语义（单位 MB）：
+    //   · 0   = 关闭上界（默认，保持旧行为：arena 无限扩容驻留）；
+    //   · >0 = arena 上限（钳制范围见 kClampArenaMin/Max）。
+    //   改配置需重启引擎（会话选项只在 CreateSession 时生效）。
+    int rec_arena_limit_mb = 0;
     std::string mymemory_email, online_api_url, online_api_key;
     // 翻译「在线 API」后端的模型名（2026-12-10 新增，键 online_api_model）。
     // 此前 OnlineApiTranslator::translate 借用 cfg_.ai_model 当模型名，但翻译卡
@@ -254,6 +264,11 @@ inline constexpr double kClampRefineThrMin = 0.1; // rec.refine_threshold 下限
 inline constexpr double kClampRefineThrMax = 0.99; // rec.refine_threshold 上限
 inline constexpr int    kClampThreadsMin  = 1;   // rec.intra_threads 下限（>0 时）
 inline constexpr int    kClampThreadsMax  = 256; // rec.intra_threads 上限
+// ORT 内存 arena 上限钳制常量（2026-12-10）：
+// 下限 256MB（低于此 arena 无法承载 det/rec 的中间张量，会退化成逐次分配）；
+// 上限 16384MB（16GB，再大失去「限内存」意义）。0=关闭上界单独处理。
+inline constexpr int    kClampArenaMin    = 256;   // rec.arena_limit_mb 下限（>0 时）
+inline constexpr int    kClampArenaMax    = 16384; // rec.arena_limit_mb 上限
 // 低置信块 AI 复核钳制常量（2026-12-10）：
 // 阈值复用 kClampRefineThrMin/Max（0.1~0.99，与 rec.refine_threshold 同范围）；
 // 块数上限 1~20（0 无意义——关闭复核用开关，不是块数）。
@@ -305,6 +320,8 @@ int    clampIntraThreads(int v);                  // 0=自动；正数钳 1~256
 // 纯函数（只读 CPU 核数），可在单测中断言「0 → ≤8」「正数不变」。
 int    resolveIntraThreads(int v);
 int    clampGraphOpt(int v);                      // 仅 0/1，其余回落 0
+// ORT 内存 arena 上限（MB，2026-12-10）：0=关闭上界；正数钳 256~16384。
+int    clampArenaLimitMb(int v);
 // 低置信块 AI 复核块数上限（2026-12-10）：钳 1~20，0/负值回落默认 5。
 int    clampAiRefineMaxBlocks(int v);
 float  clampFontSize(float v);                    // 钳 10~40

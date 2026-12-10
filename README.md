@@ -346,6 +346,7 @@ OCR_qf/
 | `rec.enhance` | onnx 低置信块定向增强预处理开关（`1` = 开，**默认**；`0` = 关）：二次识别的 crop 先做「灰度化 + CLAHE 对比度增强」再进 rec，提升模糊/低对比度场景准确率；需配合 `rec.refine=1`，仅 onnx 引擎生效 |
 | `rec.intra_threads` | ORT 推理线程数（`0` = 自动，**默认**：按 min(逻辑核数, 8) 显式设置，高核机器不再铺满常驻线程）；显式值范围 1~256 原样使用；需重启引擎 |
 | `rec.graph_opt` | ORT 图优化等级（`0` = ORT_ALL；`1` = 扩展 ORT_EXTENDED，**默认**）；需重启引擎 |
+| `rec.arena_limit_mb` | ORT CPU 内存 arena 上限（MB）。`0` = 关闭上界（**默认**）；`>0` 时注册带上限的共享 arena 并关闭 session 默认 arena，大区域识别的私有字节被压在上限内（实测 2048 上限下 4 轮稳定 ~40MB，无上限时单轮冲 5.5GB）。范围 256~16384；需重启引擎 |
 | `paths.onnx_model_dir` | Onnx 引擎模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
 | `paths.onnx_runtime` | Onnx 引擎 `onnxruntime.dll` 路径（空时自动探测） |
 | `external.cli.enabled` | CLI 外部入口开关（`1` = 开；统一入口 `--cli` 检查此开关） |

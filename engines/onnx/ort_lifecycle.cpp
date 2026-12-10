@@ -10,6 +10,7 @@
 #include "ort_internal.hpp"
 #include "deps/include/onnxruntime_c_api.h"
 #include "../../config/app_config.hpp"
+#include "../../app/diag_log.hpp"   // arena 上限注册/关闭失败的诊断日志（受 diag.enabled 控制）
 
 #include <string>
 #include <vector>
@@ -76,9 +77,58 @@ bool OnnxEngine::start(const AppConfig& cfg) {
     //   cfg.rec_intra_threads 与 GUI 输入框仍显示用户原值（0=自动），语义不变。
     intraThreads_ = ocr_qf::resolveIntraThreads(cfg.rec_intra_threads);
     graphOpt_ = cfg.rec_graph_opt;
+    // arena 上限快照（2026-12-10）：0=关闭上界；>0=arena 内存上限（MB）。
+    arenaLimitMb_ = cfg.rec_arena_limit_mb;
 
     OrtStatus* st = ort_->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "ocr_qf", &env_);
     if (st) { ort_->ReleaseStatus(st); return false; }
+
+    // ── 带上限的内存 arena（2026-12-10）──
+    // 背景：EnableMemPattern 的默认 arena 按「历史最大输入形状」扩容并驻留，
+    //   单次超大截图可把私有字节撑到数 GB 且不回落（实测 15GB）。
+    //   这里在 arenaLimitMb_>0 时创建一个带上限的 arena 分配器并注册到 env，
+    //   det/rec 两个 session 共用；超过上限后 ORT 回落按需分配，内存有界。
+    //   arenaLimitMb_==0 时不创建（保持旧行为），arenaAlloc_ 保持 nullptr。
+    //
+    //   ⚠ 实测教训（2026-12-10，bench A/B）：只靠 CreateAndRegisterAllocator
+    //   注册 env 级 allocator 拦不住暴涨——mem_pattern 的分配规划走 session
+    //   默认 allocator，env 注册的 allocator 并不接管它，2048MB 上限下大区域
+    //   识别仍冲到 5.5GB。因此必须同时：
+    //   1) 注册 env 级带上限 arena（本段）；
+    //   2) 会话选项 DisableCpuMemArena（见下）——关掉 session 默认 arena，
+    //      让分配落到已注册的带上限 allocator / 默认分配器上。
+    if (arenaLimitMb_ > 0) {
+        // 先建 CPU MemoryInfo（CreateAndRegisterAllocator 需要；stop 前复用给 cpuMemInfo_）
+        OrtMemoryInfo* allocMemInfo = nullptr;
+        st = ort_->CreateMemoryInfo("Cpu", OrtDeviceAllocator, 0, OrtMemTypeDefault, &allocMemInfo);
+        if (st) { ort_->ReleaseStatus(st); return false; }
+        // 创建带上限的 arena：max_mem 单位是字节。
+        // 扩展策略用 kSameAsRequested(1)：按请求量精确扩容，避免 kNextPowerOfTwo
+        // 的 2 倍预留把上限内的空间提前吃掉。
+        OrtArenaCfg* arenaCfg = nullptr;
+        const size_t maxBytes = static_cast<size_t>(arenaLimitMb_) * 1024 * 1024;
+        st = ort_->CreateArenaCfg(maxBytes, /*arena_extend_strategy=*/1,
+                                  /*initial_chunk_size_bytes=*/-1,
+                                  /*max_dead_bytes_per_chunk=*/-1, &arenaCfg);
+        if (st) { ort_->ReleaseMemoryInfo(allocMemInfo); ort_->ReleaseStatus(st); return false; }
+        // 注册到 env：此后该 env 下 session 的 CPU 分配走这个带上限的 arena。
+        st = ort_->CreateAndRegisterAllocator(env_, allocMemInfo, arenaCfg);
+        ort_->ReleaseArenaCfg(arenaCfg);   // 注册后 cfg 可释放（allocator 内部已拷贝）
+        if (st) {
+            // 注册失败不致命：回落旧行为（无上限），但必须把错误打出来——
+            // 上一版静默失败导致「配置了上限却毫无效果」排查了半天。
+            diag::logFormat("ORT arena limit FAILED to register (limit=%d MB): %s",
+                          arenaLimitMb_, ortError(st).c_str());
+            ort_->ReleaseStatus(st);
+            ort_->ReleaseMemoryInfo(allocMemInfo);
+            // allocMemInfo 不释放：留作 cpuMemInfo_（runSession 仍需要）
+            cpuMemInfo_ = allocMemInfo;
+        } else {
+            cpuMemInfo_ = allocMemInfo;   // 复用为 runSession 的 MemoryInfo（stop 时释放）
+            diag::logFormat("ORT arena limit registered: %d MB (max=%zu bytes)",
+                          arenaLimitMb_, maxBytes);
+        }
+    }
 
     OrtSessionOptions* options = nullptr;
     st = ort_->CreateSessionOptions(&options);
@@ -108,6 +158,19 @@ bool OnnxEngine::start(const AppConfig& cfg) {
     {
         OrtStatus* stM = ort_->EnableMemPattern(options);
         if (stM) ort_->ReleaseStatus(stM);
+    }
+    // 3b) arena 上限开启时关闭 session 级 CPU arena（2026-12-10）：
+    //   bench A/B 实测——只注册 env 级带上限 allocator 而不动 session 默认
+    //   arena 时，大区域识别仍冲到 5.5GB（上限完全没生效）；session 默认
+    //   arena 是 mem_pattern 分配规划的实际落点。DisableCpuMemArena 后分配
+    //   落到上面注册的带上限 allocator，上限才真正生效。
+    //   arenaLimitMb_==0 时不动（保持旧行为，默认 arena 无限扩容驻留）。
+    if (arenaLimitMb_ > 0) {
+        OrtStatus* stD = ort_->DisableCpuMemArena(options);
+        if (stD) {
+            diag::logFormat("ORT DisableCpuMemArena failed: %s", ortError(stD).c_str());
+            ort_->ReleaseStatus(stD);
+        }
     }
 
     // GPU：仅当 CUDA provider 动态库（onnxruntime_providers_cuda.dll）存在时才注册 CUDA EP，
@@ -148,8 +211,12 @@ bool OnnxEngine::start(const AppConfig& cfg) {
     }
     ort_->ReleaseSessionOptions(options);
 
-    st = ort_->CreateMemoryInfo("Cpu", OrtDeviceAllocator, 0, OrtMemTypeDefault, &cpuMemInfo_);
-    if (st) { ort_->ReleaseStatus(st); return false; }
+    // cpuMemInfo_：arenaLimitMb_>0 时已在前面创建（供 CreateAndRegisterAllocator 用，
+    // 复用到这里，避免重复建）；==0 时此处新建（旧行为）。
+    if (!cpuMemInfo_) {
+        st = ort_->CreateMemoryInfo("Cpu", OrtDeviceAllocator, 0, OrtMemTypeDefault, &cpuMemInfo_);
+        if (st) { ort_->ReleaseStatus(st); return false; }
+    }
     st = ort_->CreateRunOptions(&runOpts_);
     if (st) { ort_->ReleaseStatus(st); return false; }
 

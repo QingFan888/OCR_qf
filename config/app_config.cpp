@@ -123,6 +123,13 @@ int clampGraphOpt(int v) {
     return (v == 1) ? 1 : 0;
 }
 
+int clampArenaLimitMb(int v) {
+    // ORT 内存 arena 上限（MB）：0=关闭上界（保持 arena 无限扩容的旧行为）；
+    // 负值回落 0；正数钳 kClampArenaMin~kClampArenaMax（256~16384）。
+    if (v <= 0) return 0;
+    return std::max(kClampArenaMin, std::min(kClampArenaMax, v));
+}
+
 float clampFontSize(float v) {
     // 界面基准字号：钳 10~40（与设置页 slider .range(10,40) 一致）。
     // 越界值（如手改 config.ini 写 1000）会导致全界面字号异常，必须收敛。
@@ -170,6 +177,7 @@ void validateConfig(AppConfig& cfg) {
     cfg.rec_refine_threshold = clampRefineThreshold(cfg.rec_refine_threshold);
     cfg.rec_intra_threads    = clampIntraThreads(cfg.rec_intra_threads);
     cfg.rec_graph_opt        = clampGraphOpt(cfg.rec_graph_opt);
+    cfg.rec_arena_limit_mb   = clampArenaLimitMb(cfg.rec_arena_limit_mb);
     // 低置信块 AI 复核（2026-12-10）：阈值复用 refine 的 0.1~0.99 钳制；
     // NaN 防护同 font_size 的处理（std::min/max 对 NaN 行为不确定）。
     if (std::isfinite(cfg.ai_refine_threshold)) cfg.ai_refine_threshold = clampRefineThreshold(cfg.ai_refine_threshold);
@@ -303,6 +311,11 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
             //（规则集中于 clampGraphOpt）。
             try { cfg.rec_graph_opt = clampGraphOpt(std::stoi(val)); }
             catch (...) { cfg.rec_graph_opt = 0; }
+        } else if (key == "rec.arena_limit_mb") {
+            // ORT 内存 arena 上限（MB）：0=关闭上界（旧行为）；正数钳 256~16384。
+            // 非法/负值回落 0。钳制规则集中于 clampArenaLimitMb。
+            try { cfg.rec_arena_limit_mb = clampArenaLimitMb(std::stoi(val)); }
+            catch (...) { cfg.rec_arena_limit_mb = 0; }
         } else if (key == "translate.mymemory_email") {
             cfg.mymemory_email = val;
         } else if (key == "translate.online_api_url") {
@@ -424,6 +437,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
     fout << "rec.enhance=" << (safe.rec_enhance ? "1" : "0") << "\n";
     fout << "rec.intra_threads=" << safe.rec_intra_threads << "\n";
     fout << "rec.graph_opt=" << safe.rec_graph_opt << "\n";
+    fout << "rec.arena_limit_mb=" << safe.rec_arena_limit_mb << "\n";
     fout << "translate.mymemory_email=" << safe.mymemory_email << "\n";
     fout << "translate.online_api_url=" << safe.online_api_url << "\n";
     fout << "translate.online_api_key=" << safe.online_api_key << "\n";

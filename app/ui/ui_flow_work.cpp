@@ -202,6 +202,20 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             }
 
             const auto tOcr = std::chrono::steady_clock::now();
+            // ── 输入尺寸追踪（2026-12-10 内存排查 P0）──
+            // 背景：大区域截图会让 ORT arena 一次性扩容到数 GB 并驻留（EnableMemPattern
+            // 按历史最大输入形状预留）。为把「内存峰值」对应到「具体触发的图」，
+            // 在识别前记录输入编码图的像素尺寸与编码字节数。
+            // 实现：imdecode 只解头拿尺寸（IMREAD_COLOR 解出完整 Mat 仅用于读 rows/cols，
+            // 随即释放；相对 OCR 本身开销可忽略）。解码失败（非图片数据）时降级为 0x0，
+            // 不影响识别主流程。
+            {
+                int inW = 0, inH = 0;
+                const cv::Mat probe = cv::imdecode(img, cv::IMREAD_COLOR);
+                if (!probe.empty()) { inW = probe.cols; inH = probe.rows; }
+                diag::logFormat("doWork: recognize input %dx%d px, encoded=%zu bytes, detTile=%d",
+                                inW, inH, img.size(), rcfg.det_tile_size);
+            }
             ocr_qf::OcrResult r = g_engine->recognize(img);
             diag::log("doWork: recognize done, ok=" + std::to_string(r.ok ? 1 : 0) + " error=\"" + r.error + "\" blocks=" + std::to_string(r.blocks.size()));
             const auto tOcrEnd = std::chrono::steady_clock::now();

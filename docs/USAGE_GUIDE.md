@@ -321,6 +321,7 @@ else:
 | `ai.refine_max_blocks` | 单次最多复核块数（范围 1~20，默认 `5`；**2026-12-10 新增**）。防止糊图一次送几十块，请求体与延迟失控；超出时按置信度取最低的 N 块。生效时机同 `rec.refine` |
 | `rec.intra_threads` | ORT 推理线程数（`0` = 自动，默认）。**2026-12-10 起自动模式按 `min(逻辑核数, 8)` 显式设置**（`resolveIntraThreads`）——ORT 默认按全部逻辑核建常驻线程池，高核机器上会拖垮 GUI 响应；显式配置的值（`1~256`）原样使用、不受上限 8 覆盖。需重启引擎 |
 | `rec.graph_opt` | ORT 图优化等级（`0` = ORT_ALL；`1` = 扩展 ORT_EXTENDED）。**2026-12-10 起默认 `1`**；需重启引擎 |
+| `rec.arena_limit_mb` | ORT CPU 内存 arena 上限（MB）。`0` = 关闭上界（默认）。`>0` 时引擎注册带上限的共享 arena 并关闭 session 默认 arena——大区域截图不再把私有字节一次性撑到数 GB 且不回落（2026-12-10 新增，实测 2048 上限下稳定 ~40MB）；范围 256~16384；需重启引擎 |
 | `paths.onnx_model_dir` | Onnx 模型目录（默认 `assets/models/PP-OCRv6_tiny`，含 `det/det.onnx`、`rec/rec.onnx`） |
 | `paths.onnx_runtime` | Onnx `onnxruntime.dll` 路径（空时自动探测） |
 | `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled` | 外部入口开关（`1` = 开） |

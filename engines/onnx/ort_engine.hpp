@@ -96,6 +96,12 @@ private:
     // 会话选项只在 CreateSession 时生效，改配置需重启引擎（与 refine 的"即时生效"不同）。
     int intraThreads_ = 0;
     int graphOpt_ = 0;
+    // ── ORT 内存 arena 上限（start 时快照 cfg.rec_arena_limit_mb，2026-12-10）──
+    // 0 = 关闭上界（默认，保持 arena 无限扩容驻留的旧行为）；
+    // >0 = arena 内存上限（MB），start 时经 CreateAndRegisterAllocator 注册带上限的
+    //      arena，det/rec 两个 session 共用。会话选项只在 CreateSession 时生效，
+    //      改配置需重启引擎。
+    int arenaLimitMb_ = 0;
 
     // ── ORT 辅助 ──
     std::string ortError(const OrtStatus* s) const;
