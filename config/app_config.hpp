@@ -115,10 +115,13 @@ struct AppConfig {
     //   （实测 2559x1393 截图 → 15GB）。本配置给 arena 设一个内存上界，
     //   超过后 ORT 回落按需分配，用「偶发的分配开销」换「内存有界」。
     // 语义（单位 MB）：
-    //   · 0   = 关闭上界（默认，保持旧行为：arena 无限扩容驻留）；
+    //   · 0   = 关闭上界（旧行为：arena 无限扩容驻留，大截图可冲到数 GB）；
     //   · >0 = arena 上限（钳制范围见 kClampArenaMin/Max）。
     //   改配置需重启引擎（会话选项只在 CreateSession 时生效）。
-    int rec_arena_limit_mb = 0;
+    // 2026-12-10 默认改为 2048（原 0）：limit=0 时用户拿到的是「单次大截图
+    //   撑到数 GB 且不回落」的旧行为，实测 2048 上限下引擎常驻仅 ~35MB 私有
+    //   字节、识别峰值受控，2GB 对正常截图场景足够宽松、不影响性能。
+    int rec_arena_limit_mb = 2048;
     std::string mymemory_email, online_api_url, online_api_key;
     // 翻译「在线 API」后端的模型名（2026-12-10 新增，键 online_api_model）。
     // 此前 OnlineApiTranslator::translate 借用 cfg_.ai_model 当模型名，但翻译卡

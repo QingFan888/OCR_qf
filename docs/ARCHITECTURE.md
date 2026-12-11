@@ -59,7 +59,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | 检测 | `det.tile_size` | onnx 分块检测块大小（默认 384，0=关闭，64~4096） |
 | 识别 | `rec.refine`、`rec.refine_threshold`、`rec.enhance` | onnx 低置信度二次识别开关（默认开）与阈值（默认 0.75，0.1~0.99）；二次识别 crop 的灰度化 + CLAHE 增强预处理开关（默认开，需配合 `rec.refine=1`） |
 | 性能 | `rec.intra_threads`、`rec.graph_opt` | onnx 会话选项：推理线程数（0=自动，归一到 min(逻辑核数, 8)）与图优化等级（默认 1=ORT_EXTENDED）；改后需重启引擎 |
-| 内存 | `rec.arena_limit_mb` | onnx 内存 arena 上限（MB，0=关闭上界默认，256~16384）：>0 时注册带上限的共享 arena 并 `DisableCpuMemArena` 关掉 session 默认 arena（2026-12-10 新增，A/B 实测定理：只注册 env 级 allocator 不关 session arena 拦不住 mem_pattern 的暴涨）；改后需重启引擎 |
+| 内存 | `rec.arena_limit_mb` | onnx 内存 arena 上限（MB，**默认 2048**，256~16384；`0`=关闭上界恢复旧行为）：>0 时注册带上限的共享 arena 并 `DisableCpuMemArena` 关掉 session 默认 arena（2026-12-10 新增，A/B 实测定理：只注册 env 级 allocator 不关 session arena 拦不住 mem_pattern 的暴涨）；改后需重启引擎 |
 | 外部入口 | `external.*` | CLI/HTTP/DLL 开关 + HTTP 端口/绑定地址/访问令牌（`external.http.token`，非回环 bind 时必填，fail-closed）+ **抓屏开关与超时**（`external.http.interactive_capture` 默认关、`external.http.capture_timeout_sec` 默认 60 秒，合法域 10~300，2026-12-09 新增，为第二步覆盖层接入预留） |
 | 安全 | `security.allow_invalid_cert` | TLS 证书校验放宽开关（默认 `0`=严格校验；`1` 仅企业代理/自签场景，只影响 HTTPS。P0-SEC1 修复：旧代码无条件忽略证书错误） |
 | 诊断 | `diag.enabled` | 诊断日志开关（默认 `0`=关）。开启后写 `OCR_qf_diagnose.log`，单文件超 2MB 自动轮转（P2-5） |

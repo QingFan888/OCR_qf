@@ -6,6 +6,7 @@
 #include "app/ui/ui_state.hpp"
 #include "app/ui/ui_names.hpp"
 #include "app/diag_log.hpp"    // 诊断日志开关（P2-5：loadConfig 后按 diag.enabled 设置）
+#include "eui/app.h"           // app::requestUpdate（mutateConfigNow/Defer 驱动重绘）
 
 #include <fstream>
 
@@ -16,6 +17,9 @@ std::atomic<bool> g_busy{false};
 bool g_configLoaded = false;
 bool g_refreshStarted = false;
 std::mutex g_stateMtx;
+
+// 应用级 AppState 单点（2026-12-10 设置窗口原型）：主窗口与设置窗口共享同一实例。
+AppState g_appState;
 
 std::unique_ptr<ocr_qf::IOcrEngine> g_engine;
 int g_engineIdx = -1;
@@ -67,9 +71,14 @@ RenderState snapshotState(const AppState& st) {
     rs.editedText = st.editedText;
     rs.hasEdits = st.hasEdits;
     rs.collapsePreview = st.collapsePreview;
+    rs.collapseAiQuick = st.collapseAiQuick;
     rs.httpSvcStarting = st.httpSvcStarting;
     rs.httpSvcMsg = st.httpSvcMsg;
     rs.httpSvcMsgError = st.httpSvcMsgError;
+    // 设置页 UI 状态（2026-12-11 桌面端改版）
+    rs.settingsCat = st.settingsCat;
+    rs.settingsQuery = st.settingsQuery;
+    rs.resetConfirmPending = st.resetConfirmPending;
     return rs;
 }
 
@@ -152,6 +161,53 @@ void loadConfig(AppState& st) {
     st.status = std::string("就绪 | 引擎:") + kEngineNames[static_cast<int>(cfg.engine)]
               + " | 后端:" + kBackendNames[static_cast<int>(cfg.translate_backend)]
               + " | 源:" + kSourceNames[st.inputSource];
+}
+
+// ── 配置初始化（幂等，2026-12-10 设置窗口原型）──
+// 全局只加载一次配置到 g_appState。主窗口与设置窗口的 compose 开头都调用：
+// 谁先到谁初始化，后到的命中 g_configLoaded 直接跳过——消除「设置窗口先于
+// 主窗口启动」的顺序依赖（原实现把 loadConfig 绑死在主窗口首帧的
+// !g_configLoaded 分支里，子窗口无法复用）。
+// 注意：本函数只负责「加载配置 + 置位标志」；刷新线程启动（startRefreshThread）
+// 仍由 main.cpp 在首次初始化后调用——它自带 g_refreshStarted 幂等保护，且
+// 定义在 ui_clipboard.cpp，若挪进本文件需让 ui_state.hpp 反向依赖 ui_flow.hpp，
+// 违背「状态层不依赖流程层」的分层，故不挪。
+void ensureConfigLoaded() {
+    if (g_configLoaded) return;
+    std::lock_guard<std::mutex> lock(g_stateMtx);
+    if (g_configLoaded) return;   // 双检：等锁期间可能已被另一窗口初始化
+    loadConfig(g_appState);
+    g_configLoaded = true;
+}
+
+// ── 配置统一写入口（2026-12-11 设置界面重构）──
+// 实现细节见 ui_state.hpp 的声明注释。核心：任何写盘前先把防抖队列里
+// 尚未落盘的旧快照 flush 掉，保证磁盘最终状态 == 内存 g_appState.cfg。
+
+void mutateConfigNow(std::function<void(AppState&)> mutate, bool refresh) {
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        // 先清掉防抖队列里的旧快照：否则它稍后落盘会用「入队时的 cfg」
+        // 覆盖本次刚写入的「当前 cfg」，造成丢更新（根因 1）。
+        ocr_qf::flushConfigSave();
+        mutate(g_appState);
+        // 立即落盘当前 cfg（saveConfig 内部含 validateConfig 兜底 + 原子替换）。
+        ocr_qf::saveConfig(exeDir() + "config.ini", g_appState.cfg);
+    }
+    if (refresh) app::requestUpdate();
+}
+
+void mutateConfigDefer(std::function<void(AppState&)> mutate) {
+    {
+        std::lock_guard<std::mutex> lock(g_stateMtx);
+        // 同样先 flush 旧快照，再入队「改完后的当前 cfg」。
+        // 防抖 worker 落盘的将是这份最新快照，不会用更早的入队值覆盖它。
+        ocr_qf::flushConfigSave();
+        mutate(g_appState);
+        ocr_qf::requestConfigSave(exeDir() + "config.ini", g_appState.cfg);
+    }
+    // 注意：防抖路径【不】调 requestUpdate——滑块拖动等高频操作由刷新线程
+    // 或下一次交互驱动重绘，避免每帧多余刷新（与原实现语义一致）。
 }
 
 } // namespace app

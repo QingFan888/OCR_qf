@@ -9,6 +9,7 @@
 #include <cmath>        // std::isfinite：validateConfig 的 NaN 防护（C1）
 #include <condition_variable>
 #include <cstdio>
+#include <filesystem>   // 2026-12-11：saveConfig 原子替换用 std::filesystem::rename（零 Win32 依赖）
 #include <mutex>
 #include <thread>
 
@@ -216,7 +217,12 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
         if (line.empty() || line[0] == '#') continue;
 
         auto pos = line.find('=');
-        if (pos == std::string::npos) return false;
+        // 2026-12-11 设置界面重构：坏行容错——无 '=' 的行静默跳过，
+        // 不再让整份配置作废。旧实现 `return false` 的后果：进程异常退出
+        // （或 saveConfig 非原子写被截断）留下的半截/畸形 config.ini 会让
+        // 全部设置回退默认值，用户感知即「设置项无法正确读取」。
+        // 现在单行坏数据只影响该行，其余键照常解析。
+        if (pos == std::string::npos) continue;
 
         std::string key = trim(line.substr(0, pos));
         std::string val = trim(line.substr(pos + 1));
@@ -224,13 +230,10 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
         if (key == "engine") {
             // 2026-12-09：已移除的引擎名（Tiny/Paddle）不再让整份配置加载失败，
             // 而是静默回落默认值 Onnx——旧 config.ini 升级后照常启动。
-            // 其他非法值（拼写错误）仍返回 false 走 loadConfig 失败回退。
+            // 2026-12-11：拼写错误同样静默回落默认引擎（不再 return false），
+            // 与「坏行容错」语义一致：单键非法只影响该键。
             if (!strToEngine(val, cfg.engine)) {
-                if (val == "Tiny" || val == "Paddle") {
-                    cfg.engine = EngineType::Onnx;  // 历史引擎名 → 默认引擎
-                } else {
-                    return false;
-                }
+                cfg.engine = EngineType::Onnx;  // 历史引擎名/非法值 → 默认引擎
             }
         // ⚠ 2026-12-10：原 "ai.provider" 分支已删除（AiProvider 枚举移除，
         // 5 家服务商全走 OpenAI 兼容接口，该键无任何消费点）。旧 config.ini 里
@@ -240,7 +243,10 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
         // 的错误信号，且 config/ 是底层库（CLI/HTTP/DLL 都链接），打不了
         // app/ 层的 diag::log（反向依赖破坏分层，且 diag 开关此时尚未启用）。
         } else if (key == "translate.backend") {
-            if (!strToTranslateBackend(val, cfg.translate_backend)) return false;
+            // 2026-12-11：非法后端名静默保持默认（MyMemory），不再让整份配置作废。
+            if (!strToTranslateBackend(val, cfg.translate_backend)) {
+                cfg.translate_backend = TranslateBackend::MyMemory;
+            }
         } else if (key == "translate.enabled") {
             cfg.enable_translate = (val == "1" || val == "true" || val == "True" || val == "yes");
         } else if (key == "translate.source_lang") {
@@ -403,8 +409,15 @@ bool loadConfig(const std::string& path, AppConfig& cfg) {
 
 // 将配置写入 key=value 文本文件（全部 43 个 key，含 security.allow_invalid_cert、
 // external.http.token 与 diag.enabled）
+//
+// 2026-12-11 设置界面重构：原子写——先写临时文件 path+".tmp"，全部键写成功
+// （检查流状态）后再 MoveFileEx(MOVEFILE_REPLACE_EXISTING) 替换正式文件。
+// 旧实现直接ofstream截断写正式文件：进程在写入中途退出/崩溃会留下半截
+// config.ini，配合 loadConfig 的坏行容错（见上）以前是「整份回退默认」，
+// 现在是「半截文件至少能读出已写部分」。原子写从源头消灭半截文件。
 bool saveConfig(const std::string& path, const AppConfig& cfg) {
-    std::ofstream fout(path);
+    const std::string tmpPath = path + ".tmp";
+    std::ofstream fout(tmpPath, std::ios::binary | std::ios::trunc);
     if (!fout) return false;
 
     // 步骤 G：落盘前兜底校验——代码（含 GUI onChange 路径）写入的非法值
@@ -477,6 +490,27 @@ bool saveConfig(const std::string& path, const AppConfig& cfg) {
          << (safe.external_http_follow_ui ? "1" : "0") << "\n";
     fout << "diag.enabled=" << (safe.diag_enabled ? "1" : "0") << "\n";
 
+    // 2026-12-11：全部键写完后检查流状态，失败则清理临时文件、放弃替换
+    //（正式文件保持旧内容，绝不会出现半截替换）。
+    fout.flush();
+    if (!fout.good()) {
+        fout.close();
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+    fout.close();
+
+    // 原子替换：同目录 rename 在 Windows 上对「已存在目标」即原子覆盖
+    //（底层 MoveFileEx + REPLACE_EXISTING），POSIX 上 rename 天然原子。
+    // 选 std::filesystem::rename 而非直接 MoveFileExA：config/app_config.cpp
+    // 被 GUI/CLI/HTTP/DLL/测试 8 个目标共用，属跨平台底层库，不应引入
+    // <windows.h> 依赖（分层原则，与「config 层不打 app 层 diag::log」一致）。
+    // 失败时（如目标被占用）保留临时文件供下次重试，正式文件不受损。
+    std::error_code ec;
+    std::filesystem::rename(tmpPath, path, ec);
+    if (ec) {
+        return false;
+    }
     return true;
 }
 

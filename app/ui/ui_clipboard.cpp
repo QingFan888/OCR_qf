@@ -17,12 +17,6 @@
 
 namespace app {
 
-// ── 托盘重启/退出请求桥接（C，定义在 app/tray.cpp）──
-// peek：刷新线程只读窥探，决定是否 requestUpdate 驱动一帧；
-// consume：compose（UI 线程）消费并复位（在 main.cpp 调用，此处仅声明 peek）。
-extern "C" int eui_tray_peek_restart_requested(void);
-extern "C" int eui_tray_peek_exit_requested(void);
-
 std::vector<unsigned char> clipBmp() {
     if (!IsClipboardFormatAvailable(CF_DIB)) return {};
     if (!OpenClipboard(nullptr)) return {};
@@ -321,15 +315,14 @@ void startRefreshThread() {
         // 忙碌反馈（spinner + 「处理中...」状态行）500ms 刷新一次观感上
         // 完全够用；doWork 结束时 finish() 会再 requestUpdate 一次，
         // 结果上屏不受降频影响。
-        // 托盘轮询同节奏：托盘点击后最迟 500ms 被消费，无感。
+        //
+        // 2026-12-10 托盘重写：本线程不再轮询托盘请求、不再唤醒主循环。
+        // 托盘「显示」由 tray.cpp 直接 Win32 恢复（窗口事件自然驱动主循环）；
+        // 「重启/退出」由 tray.cpp 先恢复窗口再置位标志（compose 自然重跑消费）。
+        // 本线程职责收敛为单一：busy 期间持续驱动界面刷新。
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            // 忙碌时持续驱动界面刷新；同时轮询托盘「重启 / 退出」请求——
-            // 托盘点击不伴随 busy，若不主动 requestUpdate，compose 不会重跑，
-            // 标志将无人消费。命中即驱动一帧，由 compose（UI 线程）消费。
-            if (g_busy.load(std::memory_order_relaxed) ||
-                eui_tray_peek_restart_requested() ||
-                eui_tray_peek_exit_requested()) {
+            if (g_busy.load(std::memory_order_relaxed)) {
                 app::requestUpdate();
             }
         }

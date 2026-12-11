@@ -51,6 +51,37 @@ float scaledFont(float fs, float base);
 // 保证控件与卡片边框之间有明确的呼吸间距。
 constexpr float kCardInset = 16.0f;
 
+// ── 设置页行式列表布局常量（2026-12-11 桌面端改版，单一来源）──
+// 与桌面端原型一致：行高 46（触控目标 ≥44）、左列占 52%、控件定宽。
+// 放在头文件是因为 numRow 模板实现（下方）需要引用 kControlW；
+// .cpp 里的构件实现同样引用这些常量，禁止再各自写死。
+constexpr float kRowMinH      = 46.0f;  // 单行最小高度（触控目标 ≥44）
+constexpr float kLeftColFrac  = 0.52f;  // 左列（标题+说明）占行宽比例
+constexpr float kRowGap       = 12.0f;  // 左列与右控件的间距
+constexpr float kControlW     = 210.0f; // 输入框/数值框固定宽
+constexpr float kSliderW      = 120.0f; // 滑块宽
+constexpr float kChipW        = 56.0f;  // 数值 chip 宽
+constexpr float kSwitchTrackW = 40.0f;  // 开关轨道宽
+constexpr float kSwitchTrackH = 22.0f;  // 开关轨道高
+
+// ── 间距节奏（2026-12-11 UI 审查修复，单一来源）──
+// 审查实测：旧版「分组标题↔首行」33px、「行↔行」9~12px 混用，节奏失衡。
+// 统一为两档：组内行间距 kGroupRowGap、组与组之间 kGroupGap。
+// 行内边距由 settingRow 自身 minHeight 提供，组容器 gap 只负责组间空白。
+constexpr float kGroupRowGap  = 0.0f;   // 组内相邻行间距（行高 46 已含呼吸空间）
+constexpr float kGroupGap     = 14.0f;  // 分组与分组之间的间距
+constexpr float kGroupLabelMb = 6.0f;   // 分组标题与其下首行的间距
+
+// ── 导航项尺寸（2026-12-11 UI 审查修复）──
+// 审查实测：旧版 40px 高 + 2px 间距，低于桌面端 44px 触控目标且过密易误点。
+constexpr float kNavItemH     = 44.0f;  // 导航项高（触控目标 ≥44）
+constexpr float kNavItemGap   = 4.0f;   // 导航项间距
+
+// ── 控件右缘对齐（2026-12-11 UI 审查修复）──
+// 审查实测：分段控件/滑块/开关右缘相差约 13px，控件列没有统一右对齐基线。
+// settingRow 的右控件列加此右内边距，让所有控件右缘对齐到同一基线。
+constexpr float kControlRightPad = 8.0f;
+
 // ── 通用卡片容器：标题 + 主体 ──
 // 卡片内容容器是 Stack（子节点叠放）：标题与主体必须放进同一个 Column 才会
 // 纵向排列，否则两者会重叠在同一行。
@@ -114,11 +145,122 @@ void addClampedInput(eui::Ui& ui, const std::string& id, const char* label,
                      const Style& style, float inW, const SetCtx& ctx,
                      const char* placeholder, const char* tip);
 
+// numRow 模板实现（依赖上方 addClampedInput 的 applyClampedInput 纯逻辑）。
+// 行式布局：左侧标题+说明，右侧数值输入框（定宽 kControlW）。
+// 元素 ID：行 = id，标题 = id+".title"，说明 = id+".sub"，输入框 = id+".in"。
+template <typename T>
+void numRow(eui::Ui& ui, const std::string& id, const char* title, const char* sub,
+            T (*getter)(const AppState&),
+            void (*setter)(AppState&, T),
+            std::function<T(const std::string&)> parseFn,
+            std::function<T(T)> clampFn,
+            const char* placeholder,
+            const Style& style, float rowW, bool last) {
+    // getter/setter/parseFn/clampFn 均为函数指针或无捕获 lambda，可按值捕获。
+    // 显示值本帧读一次（渲染期 live 有效）。
+    const std::string disp = [&]() -> std::string {
+        char buf[32];
+        const T cur = getter(g_appState);
+        if constexpr (std::is_same_v<T, int>) {
+            std::snprintf(buf, sizeof(buf), "%d", cur);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.2f", cur);
+        }
+        return buf;
+    }();
+    settingRow(ui, id, title, sub, style, rowW, last,
+        [&](eui::Ui& ui2, float) {
+            auto in = components::input(ui2, id + ".in");
+            in.size(kControlW, 32.0f).fontSize(scaledFont(style.fs, 12.0f))
+              .value(disp).placeholder(placeholder ? placeholder : "").theme(style.th);
+            // ⚠ 跨帧回调：只按值捕获 setter/parseFn/clampFn（无捕获，安全），
+            // 不捕获任何栈上对象。落盘走 mutateConfigNow（内部先 flush 旧快照）。
+            in.onChange([setter, parseFn, clampFn](const std::string& v) {
+                app::mutateConfigNow([v, setter, parseFn, clampFn](AppState& st) {
+                    applyClampedInput<T>(st, v, setter, parseFn, clampFn);
+                }, false);   // refresh=false：数值框输入不打断
+            });
+            in.build();
+        });
+}
+
 // 复选框 + 悬停提示：包一层列，ⓘ/tooltip 作为该列浮层子节点。
 // onChange 回调由调用方提供（通常写 cfg + saveConfig + requestUpdate）。
 void addCheckboxWithTip(eui::Ui& ui, const char* id, const char* label, bool checked,
                         std::function<void(bool)> onChange, const char* tip,
                         const Style& style, float inW, int& tipZ);
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 设置页改版构件（2026-12-11，桌面端原型：侧栏导航 + 分组行式列表）
+// 设计参照主流设置页（Windows 11 / macOS / iOS 分组表 / Material 3）：
+//   · 行式布局「标题 + 说明在左、控件在右」；
+//   · 分组小标题 + 细分隔线建立排版层级；
+//   · 控件统一右对齐、固定宽度，颜色只用于交互态与状态。
+// 以下构件均渲染在「调用方提供的父容器」内（通常是分类面板的 column），
+// 自身不建外层容器，由调用方决定纵向排列与间距。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 分组小标题（12px、次级文字色、左对齐）。用于行式列表内部分组。
+void groupLabel(eui::Ui& ui, const char* id, const char* text, const Style& style);
+
+// 水平细分隔线（0.5px 视觉，用 1px 边框色矩形，宽度填满父容器）。
+void divider(eui::Ui& ui, const char* id, const Style& style);
+
+// 设置行容器：横向布局，左侧「标题(+说明)」、右侧控件，垂直居中，
+// 底部带细分隔线（last=false 时）。控件以 lambda 注入右侧。
+//   title   行标题（13px、主文字色、可换行）
+//   sub     行说明（11px、次级文字色、可换行；空串则不渲染）
+//   control 右侧控件（在 row 的右半区构建）
+//   last    true 时不画底部分隔线（行的最后一条）
+// 返回行内容区可用宽度（= rowW - 左列宽 - 间距），供控件定宽。
+float settingRow(eui::Ui& ui, const std::string& id, const char* title, const char* sub,
+                 const Style& style, float rowW, bool last,
+                 std::function<void(eui::Ui&, float)> control);
+
+// 开关行：settingRow 的特化——右侧是 components::toggleSwitch。
+// onToggle 由调用方提供（写 cfg，通常 mutateConfigNow）。
+void switchRow(eui::Ui& ui, const std::string& id, const char* title, const char* sub,
+               bool checked, std::function<void(bool)> onToggle,
+               const Style& style, float rowW, bool last);
+
+// 数值行：settingRow 的特化——右侧是「滑块 + 数值 chip」。
+// 滑块走 onChange 防抖落盘（mutateConfigDefer），数值 chip 实时显示当前值。
+void sliderRow(eui::Ui& ui, const std::string& id, const char* title, const char* sub,
+               float value, float rangeMin, float rangeMax, float step,
+               const char* unit, std::function<void(float)> onValue,
+               const Style& style, float rowW, bool last);
+
+// 文本输入行：settingRow 的特化——右侧是 components::input。
+// 写回走 mutateConfigNow（refresh=false，不打断输入）。
+void inputRow(eui::Ui& ui, const std::string& id, const char* title, const char* sub,
+              std::string& field, const char* placeholder,
+              const Style& style, float rowW, bool last);
+
+// 数值输入行（int/float 语义 + 钳制）：settingRow 的特化——右侧是数值输入框。
+// 解析/钳制/落盘复用 addClampedInput 的纯逻辑（settings_input.hpp 的
+// applyClampedInput），回调只按值捕获 getter/setter/parseFn/clampFn，
+// 不捕获任何栈上对象（跨帧回调安全，见 addClampedInput 的 ⚠ 说明）。
+template <typename T>
+void numRow(eui::Ui& ui, const std::string& id, const char* title, const char* sub,
+            T (*getter)(const AppState&),
+            void (*setter)(AppState&, T),
+            std::function<T(const std::string&)> parseFn,
+            std::function<T(T)> clampFn,
+            const char* placeholder,
+            const Style& style, float rowW, bool last);
+
+// 操作行：settingRow 的特化——右侧是操作按钮（重启/退出/打开目录等）。
+// 按钮用 components::button（danger=true 时警示色文字，用于「恢复默认」）。
+void actionRow(eui::Ui& ui, const std::string& id, const char* title, const char* sub,
+               const char* btnText, unsigned int btnIcon, bool danger, bool enabled,
+               std::function<void()> onAction,
+               const Style& style, float rowW, bool last);
+
+// 侧栏导航项：整行按钮，左侧图标（icon 字体 codepoint）+ 文字。
+// selected 决定高亮（primary 色底 + primary 文字）。onClick 切换分类。
+void navItem(eui::Ui& ui, const std::string& id, unsigned int iconCode, const char* text,
+             bool selected, std::function<void()> onClick,
+             const Style& style, float itemW, float itemH);
 
 template <typename T>
 void addClampedInput(eui::Ui& ui, const std::string& id, const char* label,
@@ -159,12 +301,14 @@ void addClampedInput(eui::Ui& ui, const std::string& id, const char* label,
               .value(disp).placeholder(placeholder).theme(th);
         }
         // onChange：解析失败不改动配置；成功则钳制 + 写回 + 落盘。
-        // 只按值捕获 st 与三个可调用对象，不捕获任何栈上对象的引用。
-        // 解析/钳制细节委派 applyClampedInput（纯函数，可单测）。
-        in.onChange([st, setter, parseFn, clampFn](const std::string& v) {
-            std::lock_guard<std::mutex> lock(g_stateMtx);
-            if (applyClampedInput<T>(*st, v, setter, parseFn, clampFn))
-                ocr_qf::saveConfig(exeDir() + "config.ini", st->cfg);
+        // 2026-12-11 重构：落盘收口到 mutateConfigNow（内部先 flush 旧快照，
+        // 杜绝防抖队列旧值覆盖）。mutateConfigNow 内部持 g_stateMtx，
+        // applyClampedInput 是纯函数（只操作传入的 AppState&），可在回调内调用。
+        // 只按值捕获 setter/parseFn/clampFn，不捕获任何栈上对象的引用。
+        in.onChange([setter, parseFn, clampFn](const std::string& v) {
+            app::mutateConfigNow([v, setter, parseFn, clampFn](AppState& st) {
+                applyClampedInput<T>(st, v, setter, parseFn, clampFn);
+            }, false);   // refresh=false：数值框输入不打断，提示延迟到下次刷新
         });
         in.build();
         if (tip && tip[0]) addInfo(ui, id.c_str(), tip, 16.0f, 16.0f, style, inW, ctx.tipZ);

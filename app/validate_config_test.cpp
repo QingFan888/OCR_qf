@@ -666,6 +666,9 @@ int main() {
         check(d.rec_graph_opt == 1, "case21f: rec_graph_opt defaults 1 (extended)");
         check(d.rec_intra_threads == 0, "case21g: rec_intra_threads stays 0 (auto)");
         check(d.rec_refine_threshold == 0.75, "case21h: refine threshold unchanged 0.75");
+        // 2026-12-10：arena 上限默认从 0 改为 2048（limit=0 的旧行为会让
+        // 大截图把私有字节撑到数 GB 且不回落；2048 下引擎常驻仅 ~35MB）。
+        check(d.rec_arena_limit_mb == 2048, "case21r: arena limit defaults 2048");
 
         // 21i: loadConfig 旧配置（无这些键）→ 保持新默认（不被旧文件覆盖）
         writeIni(iniPath, "engine=Onnx\n");
@@ -673,10 +676,12 @@ int main() {
         bool ok1 = loadConfig(iniPath, c1);
         check(ok1 && c1.auto_copy == true && c1.enable_translate == false &&
               c1.det_tile_size == 384 && c1.rec_refine == true &&
-              c1.rec_enhance == true && c1.rec_graph_opt == 1,
+              c1.rec_enhance == true && c1.rec_graph_opt == 1 &&
+              c1.rec_arena_limit_mb == 2048,
               "case21i: missing keys -> keep new defaults");
 
         // 21j: 显式写旧值 → 按文件值解析（用户选择优先于默认）
+        // arena 显式 0 也按文件值（用户主动关闭上界），不被默认 2048 覆盖
         writeIni(iniPath,
             "ui.auto_copy=0\n"
             "translate.enabled=1\n"
@@ -684,12 +689,14 @@ int main() {
             "rec.refine=0\n"
             "rec.enhance=0\n"
             "rec.graph_opt=0\n"
+            "rec.arena_limit_mb=0\n"
         );
         AppConfig c2;
         bool ok2 = loadConfig(iniPath, c2);
         check(ok2 && c2.auto_copy == false && c2.enable_translate == true &&
               c2.det_tile_size == 0 && c2.rec_refine == false &&
-              c2.rec_enhance == false && c2.rec_graph_opt == 0,
+              c2.rec_enhance == false && c2.rec_graph_opt == 0 &&
+              c2.rec_arena_limit_mb == 0,
               "case21j: explicit old values win over defaults");
 
         // 21k: saveConfig round-trip（新默认值落盘后稳定）
@@ -699,7 +706,8 @@ int main() {
         bool ok4 = loadConfig(iniPath, c4);
         check(ok3 && ok4 && c4.auto_copy == true && c4.enable_translate == false &&
               c4.det_tile_size == 384 && c4.rec_refine == true &&
-              c4.rec_enhance == true && c4.rec_graph_opt == 1,
+              c4.rec_enhance == true && c4.rec_graph_opt == 1 &&
+              c4.rec_arena_limit_mb == 2048,
               "case21k: new defaults round-trip stable");
 
         // 21l: resolveIntraThreads——正数原样返回（尊重用户显式配置）

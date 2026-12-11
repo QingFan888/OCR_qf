@@ -33,6 +33,8 @@ tools/*.dll
 # 临时测试图 / 探针脚本（一次性实测用，不入仓库）
 tools/*.png
 tools/probe_*.py
+# 根目录临时测试图（如 big_test.png，一次性实测用）
+/big_test.png
 
 # 用户运行时配置（2026-12-08，P2-SEC3）：含 translate.online_api_key /
 # ai.api_key 等敏感字段，绝不入库；首次运行由程序从 config.example.ini

@@ -271,11 +271,15 @@ void renderExternalPage(eui::Ui& ui, const RenderState& rs, AppState& live,
         auto in = components::input(ui, id);
         in.size(inW, 34.0f).fontSize(widgets::scaledFont(style.fs, 13.0f))
           .value(field).placeholder(label).theme(th);
-        in.onChange([&field, &live](const std::string& v) {
-            std::lock_guard<std::mutex> lock(g_stateMtx);
-            field = v;
-            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
-            app::requestUpdate();   // 立即刷新「当前地址」状态行
+        // 2026-12-11 重构：防抖落盘收口到 mutateConfigDefer（内部先 flush 旧
+        // 快照）。field 是 g_appState.cfg 成员的 std::string&，引用跨帧稳定。
+        // 刷新与落盘解耦：requestUpdate 只驱动重绘（刷新「当前地址」状态行），
+        // 无落盘竞态，故放在 mutateConfigDefer 之外。
+        in.onChange([&field](const std::string& v) {
+            app::mutateConfigDefer([&field, v](AppState&) {
+                field = v;
+            });
+            app::requestUpdate();
         });
         in.build();
         if (tip && tip[0]) widgets::addInfo(ui, id, tip, 16.0f, 16.0f, style, inW, tipZ);
@@ -297,15 +301,20 @@ void renderExternalPage(eui::Ui& ui, const RenderState& rs, AppState& live,
         auto in = components::input(ui, id);
         in.size(inW, 34.0f).fontSize(widgets::scaledFont(style.fs, 13.0f))
           .value(std::to_string(field)).placeholder(label).theme(th);
-        in.onChange([&field, &live, clampFn](const std::string& v) {
-            std::lock_guard<std::mutex> lock(g_stateMtx);
-            // 解析失败（非数字/空串）不改动字段，与设置页 addClampedInput 一致
+        // 2026-12-11 重构：防抖落盘收口到 mutateConfigDefer。解析失败
+        //（非数字/空串）时直接返回、不触碰配置也不落盘（与设置页
+        // addClampedInput 语义一致）。field 是 g_appState.cfg 成员的 int&，
+        // 引用跨帧稳定，经捕获链传入最内层 lambda 赋值。
+        in.onChange([&field, clampFn](const std::string& v) {
+            int parsed;
             try {
-                field = clampFn(std::stoi(v));
+                parsed = clampFn(std::stoi(v));
             } catch (...) {
-                // 保持原值，不落盘
+                return;   // 保持原值，不落盘
             }
-            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
+            app::mutateConfigDefer([&field, parsed](AppState&) {
+                field = parsed;
+            });
         });
         in.build();
         if (tip && tip[0]) widgets::addInfo(ui, id, tip, 16.0f, 16.0f, style, inW, tipZ);
@@ -326,13 +335,13 @@ void renderExternalPage(eui::Ui& ui, const RenderState& rs, AppState& live,
             chk.text(enabled ? "已允许外部调用（点击撤销）" : "已禁止外部调用（点击允许）")
                .checked(enabled)
                .size(inW, 32.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(style.th);
-            chk.onChange([&live, onToggle](bool on) {
-                {
-                    std::lock_guard<std::mutex> lock(g_stateMtx);
+            // 2026-12-11 重构：统一写入口。onToggle 是调用方传入的回调
+            //（std::function<void(bool)>，内部写 live.cfg，live==g_appState），
+            // 整体放进 mutate 回调；落盘与刷新由 mutateConfigNow 收口。
+            chk.onChange([onToggle](bool on) {
+                app::mutateConfigNow([onToggle, on](AppState&) {
                     onToggle(on);
-                    ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                }
-                app::requestUpdate();
+                });
             });
             chk.build();
             extra();
@@ -372,11 +381,10 @@ void renderExternalPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 widgets::addCheckboxWithTip(
                     ui, "ext_http_follow_ui", "服务跟随 UI 同开同关",
                     live.cfg.external_http_follow_ui,
-                    [&live](bool on) {
-                        std::lock_guard<std::mutex> lock(g_stateMtx);
-                        live.cfg.external_http_follow_ui = on;
-                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                        app::requestUpdate();
+                    [](bool v) {
+                        app::mutateConfigNow([v](AppState& st) {
+                            st.cfg.external_http_follow_ui = v;
+                        });
                     },
                     "开启后，HTTP 服务随本窗口启动而自动启动、随本窗口关闭而停止"
                     "（自动启动走端口预检与去重，失败不会打扰你）。受上方「允许外部"
@@ -391,11 +399,10 @@ void renderExternalPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 widgets::addCheckboxWithTip(
                     ui, "ext_http_no_window", "显示 HTTP 服务控制台窗口",
                     !live.cfg.external_http_no_window,
-                    [&live](bool on) {
-                        std::lock_guard<std::mutex> lock(g_stateMtx);
-                        live.cfg.external_http_no_window = !on;
-                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                        app::requestUpdate();
+                    [](bool v) {
+                        app::mutateConfigNow([v](AppState& st) {
+                            st.cfg.external_http_no_window = !v;
+                        });
                     },
                     "勾选后，启动 HTTP 服务时显示黑色控制台窗口（便于看启动日志/"
                     "错误输出）；不勾选则窗口隐藏（服务仍在后台正常运行）。默认隐藏。"
@@ -411,11 +418,10 @@ void renderExternalPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 widgets::addCheckboxWithTip(
                     ui, "ext_http_interactive_capture", "允许 HTTP 交互式截图",
                     live.cfg.external_http_interactive_capture,
-                    [&live](bool on) {
-                        std::lock_guard<std::mutex> lock(g_stateMtx);
-                        live.cfg.external_http_interactive_capture = on;
-                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                        app::requestUpdate();
+                    [](bool v) {
+                        app::mutateConfigNow([v](AppState& st) {
+                            st.cfg.external_http_interactive_capture = v;
+                        });
                     },
                     "开启后，HTTP 客户端可触发服务器屏幕框选截图（用户在覆盖层上"
                     "拖拽选区）。默认关闭。第一版无头抓屏（/capture、/ocr_capture）"

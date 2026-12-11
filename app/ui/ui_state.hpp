@@ -25,6 +25,7 @@
 #include "core/types.hpp"
 
 #include <atomic>
+#include <functional>   // 2026-12-11：mutateConfigNow/Defer 的 std::function 回调
 #include <memory>
 #include <mutex>
 #include <string>
@@ -129,6 +130,9 @@ struct AppState {
     // 预览区折叠状态（2026-12-10 方案 B）：默认展开。清空结果不重置
     // （阅读偏好，同 collapseMetrics 语义）。
     bool collapsePreview = false;
+    // 「AI 快捷配置」折叠状态（2026-12-10 方案 A）：默认展开。清空结果
+    // 不重置（配置偏好，同 collapsePreview 语义）。
+    bool collapseAiQuick = false;
 
     // ── HTTP 服务进程控制（2026-12-09，外部入口页「启动/停止服务」按钮）──
     // 与 external.http.enabled（授权开关，只管 OCR_qf.exe --http 转发路径）语义
@@ -137,6 +141,20 @@ struct AppState {
     bool httpSvcStarting = false;   // 正在启动（CreateProcess 后等待复查的窗口期），用于禁用按钮防连点
     std::string httpSvcMsg;         // 启停结果提示（端口冲突 / 启动失败 / 已停止等），空串表示无提示
     bool httpSvcMsgError = false;   // httpSvcMsg 是否为错误级（渲染成红色，否则普通色）
+
+    // ── 设置页 UI 状态（2026-12-11 桌面端改版）──
+    // settingsCat：当前选中的设置分类（0=外观与界面 1=识别引擎 2=AI 识别
+    // 3=识别后行为 4=高级与数据）。放 AppState 而非设置窗口 ui.state 的原因：
+    // 设置窗口关闭重开时保留用户上次的分类选择（跨窗口实例存活），与
+    // currentTab 同语义。worker 不写；受 g_stateMtx 保护。
+    int settingsCat = 0;
+    // settingsQuery：侧栏搜索框的过滤关键字（空串 = 不过滤）。按值更新
+    //（输入即生效），worker 不写；受 g_stateMtx 保护。
+    std::string settingsQuery;
+    // 恢复默认二次确认（2026-12-11）：false = 待确认（按钮显示「恢复默认…」
+    // 警示色）；true = 已确认（按钮变「确认恢复？」）。点击确认后 4 秒内
+    // 未点「确认恢复」则自动复位（见 ui_settings_page.cpp 的复位逻辑）。
+    bool resetConfirmPending = false;
 };
 
 // 低可信度阈值：OCR 块平均可信度低于此值时，判定结果可靠性不足，
@@ -166,6 +184,27 @@ extern bool g_refreshStarted;
 //   · 交互：onClick/onChange 内对 cfg/status/文本的写加锁。
 // 绝不把锁跨 OCR/翻译等耗时调用持有（避免把 worker 阻塞锁住）。
 extern std::mutex g_stateMtx;
+
+// ── 应用级 AppState 单点（2026-12-10 设置窗口原型）──
+// 背景：设置页从「主窗口内切页」改为「独立子窗口」后，子窗口的 compose 回调
+// 签名是 std::function<void(Ui&, const Screen&)>，拿不到主窗口的 Ui，也就无法
+// 经 ui.state<AppState> 触达主窗口 StateStore 里那份状态；而子窗口若自存一份
+// ui.state<AppState> 会默认构造空对象（配置全丢），且设置页写回调按值捕获的
+// AppState* 会因宿主窗口析构而悬垂（settings_input.hpp 记录的 2026-12-08 闪退
+// 同款根因）。
+// 解法（方案 C：全局单点持有 + 按页注入）：AppState 的所有权从「主窗口
+// StateStore 托管成员」提升为「应用级全局单例」。主窗口与设置窗口 compose 都
+// 引用同一 g_appState——配置零同步、零副本；全局对象生命周期 = 进程生命周期，
+// 写回调捕获的指针天然跨帧稳定，无悬垂风险。
+// 页面级 UI 状态（如设置窗口的分类选中/折叠）仍放各自窗口的 ui.state，随窗口
+// 销毁而重置，不污染 g_appState。
+extern AppState g_appState;
+
+// ── 配置初始化（幂等）──
+// 从 config.ini 加载配置到 g_appState 并启动刷新线程，全局只执行一次。
+// 主窗口与设置窗口的 compose 开头都调用它：谁先到谁初始化，后到的直接跳过，
+// 消除「设置窗口先于主窗口启动」的顺序依赖。调用方无需加锁（内部持 g_stateMtx）。
+void ensureConfigLoaded();
 
 // 渲染用快照：把 worker 会写的易变字段一次性锁内读入局部，供 compose 全程使用。
 struct RenderState {
@@ -219,10 +258,16 @@ struct RenderState {
     std::string editedText;
     bool hasEdits = false;
     bool collapsePreview = false; // 预览区折叠（快照自 AppState）
+    bool collapseAiQuick = false; // AI 快捷配置折叠（快照自 AppState）
     // HTTP 服务进程控制状态（快照自 AppState，供外部入口页渲染启停按钮与提示）
     bool httpSvcStarting = false;
     std::string httpSvcMsg;
     bool httpSvcMsgError = false;
+    // 设置页 UI 状态（快照自 AppState，2026-12-11 桌面端改版）：
+    // 分类选中 / 搜索关键字 / 恢复默认二次确认。
+    int settingsCat = 0;
+    std::string settingsQuery;
+    bool resetConfirmPending = false;
 };
 
 // 锁内把 AppState 的易变字段一次性拷入 RenderState（供 compose 渲染用）。
@@ -268,5 +313,30 @@ bool engineAvailable(const ocr_qf::AppConfig& cfg, ocr_qf::EngineType t);
 // 优先级、引擎吸附（配置引擎不可用时落到第一个可用引擎），并初始化 status。
 // 调用方需持有 g_stateMtx。
 void loadConfig(AppState& st);
+
+// ── 配置统一写入口（2026-12-11 设置界面重构）──
+//
+// 背景（旧实现的丢更新竞态）：配置落盘有两条路径——
+//   · ocr_qf::saveConfig        立即写「当前」cfg；
+//   · ocr_qf::requestConfigSave 300ms 防抖，worker 落盘的是「入队时」的 cfg 快照。
+// 两者混用时：先拖滑块（防抖入队快照 A）→ 300ms 内再勾选 checkbox（立即写当前值 B）
+// → 防抖 worker 稍后用旧快照 A 覆盖刚落盘的 B，勾选结果丢失。用户感知即
+//「设置项改了不生效 / 读不到」。
+//
+// 解决：所有设置页/识别页/外部页的「改配置」回调一律收口到下面两个函数，
+// 它们内部保证「先 flush 掉尚未落盘的旧快照，再写当前值」，任何时刻磁盘上
+// 的最终状态都等于内存中 g_appState.cfg 的最新值，杜绝旧快照覆盖。
+//
+// 调用约定：
+//   · 调用方【无需】持 g_stateMtx——两函数内部自持锁（与 loadConfig 相反）。
+//   · mutate 回调里完成对 st.cfg 的修改；返回值 ignored。
+//   · refresh=true 时额外 app::requestUpdate() 驱动重绘（多数交互需要）。
+//
+// 立即落盘：改完配置马上写盘（checkbox/按钮/输入框确认等低频操作）。
+void mutateConfigNow(std::function<void(AppState&)> mutate, bool refresh = true);
+
+// 防抖落盘：改完配置后合并 300ms 内的连续修改再写盘（滑块拖动等高频操作）。
+// 内部先 flushConfigSave() 清掉旧快照，再入队当前 cfg，避免旧快照覆盖。
+void mutateConfigDefer(std::function<void(AppState&)> mutate);
 
 } // namespace app

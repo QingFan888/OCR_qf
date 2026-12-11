@@ -131,7 +131,7 @@ add_executable(OCR_qf
     app/launcher.cpp      # 统一入口：--cli / --http 转发，默认 GUI
     app/main.cpp
     app/screen_capture.cpp
-    app/tray.cpp          # 自写 Win32 系统托盘（shadow 掉 eui_neo.lib 内置托盘）
+    app/tray.cpp          # 自写 Win32 系统托盘（符号遮蔽 eui_neo.lib 内置托盘，中文菜单）
     app/instance_control.cpp  # 单实例控制（互斥体/窗口激活/重启交接，2026-12-09）
     # GUI 分层模块（2026-12-07 重构：main.cpp 拆分）
     app/ui/ui_state.cpp

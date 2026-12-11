@@ -20,6 +20,9 @@
 //
 // 注意（本项目编码坑的教训）：断言标签用英文，期望值用显式 ASCII 构造，
 // 避免 MSVC 源文件编码差异干扰。
+// case 11/12（2026-12-11）用 std::fopen/fputs 直接构造 ini fixture 与探测
+// 临时文件，MSVC 默认报 C4996（建议 fopen_s）。测试场景无需安全版，关闭即可。
+#define _CRT_SECURE_NO_WARNINGS
 #include "app/ui/settings_input.hpp"
 #include "config/app_config.hpp"
 
@@ -193,6 +196,53 @@ int main() {
         const bool okLoad = loadConfig(path, loaded);
         check(okLoad, "round-trip loadConfig succeeds");
         check(loaded.det_tile_size == 300, "round-trip keeps written value");
+        std::remove(path.c_str());
+    }
+
+    // ── 11. 原子写：saveConfig 成功后不残留 .tmp 临时文件 ──
+    //（2026-12-11 设置界面重构：saveConfig 改为「先写 path.tmp 再 rename
+    //  原子替换」。成功路径必须把临时文件 rename 掉，不能留下孤儿 .tmp。）
+    {
+        const std::string path = "settings_input_atomic.ini";
+        AppConfig cfg = defaultConfig();
+        cfg.det_tile_size = 256;
+        const bool okSave = saveConfig(path, cfg);
+        check(okSave, "atomic saveConfig succeeds");
+        // 正式文件存在
+        std::FILE* fp = std::fopen(path.c_str(), "rb");
+        check(fp != nullptr, "atomic: config.ini exists after save");
+        if (fp) std::fclose(fp);
+        // 临时文件不得残留（rename 成功即已消失）
+        std::FILE* tmp = std::fopen((path + ".tmp").c_str(), "rb");
+        check(tmp == nullptr, "atomic: no leftover .tmp after successful save");
+        if (tmp) std::fclose(tmp);
+        std::remove(path.c_str());
+        std::remove((path + ".tmp").c_str());
+    }
+
+    // ── 12. 坏行容错：无 '=' 的行只跳过该行，不让整份配置作废 ──
+    //（2026-12-11 根因 2 修复：旧实现遇无 '=' 的行 return false，整份
+    //  config.ini 回退默认值。现在单行坏数据只影响该行。）
+    {
+        const std::string path = "settings_input_badline.ini";
+        // 写一份「混入坏行」的配置：正常键 + 一行无 '=' + 更多正常键
+        std::FILE* fp = std::fopen(path.c_str(), "wb");
+        check(fp != nullptr, "badline: write fixture ok");
+        if (fp) {
+            std::fputs("engine=Onnx\n", fp);
+            std::fputs("this_line_has_no_equals_sign\n", fp);   // 坏行
+            std::fputs("det.tile_size=320\n", fp);
+            std::fputs("another_bad_line\n", fp);               // 坏行
+            std::fputs("rec.refine=1\n", fp);
+            std::fclose(fp);
+        }
+        AppConfig loaded;
+        // 关键断言：即使有坏行，loadConfig 仍应成功，且坏行之后的正常键
+        // （det.tile_size / rec.refine）必须被读到——而不是整份回退默认。
+        const bool okLoad = loadConfig(path, loaded);
+        check(okLoad, "badline: loadConfig tolerates bad lines");
+        check(loaded.det_tile_size == 320, "badline: keys after bad line still parsed");
+        check(loaded.rec_refine == true, "badline: trailing key still parsed");
         std::remove(path.c_str());
     }
 

@@ -6,6 +6,30 @@
 
 ### 新增
 
+- **无边框窗口 + 自绘标题栏（路 1，2026-12-10）**（`app/main.cpp`）：
+  - **背景**：SDK v0.6.7 的 `decorated` 是 **app 级全局**配置（`DslAppConfig`），子窗口 `DslWindowConfig` 无 per-window 开关；且 `app_main.cpp` 的 `createManagedWindow` 构造 `WindowCreateRequest` 时根本不设 `decorated`（取默认 `true`），子窗口创建出来始终带原生标题栏。要让设置窗口也无边框，必须绕过 SDK。
+  - **实现（零 SDK 改动）**：主窗口 `cfg.decorated(false)`（SDK 原生支持）；设置子窗口照常 `openWindow` 创建（带原生标题栏），compose 首帧用 `FindWindowW` 拿 HWND 后 `SetWindowLongPtr` 剥掉 `WS_CAPTION/WS_THICKFRAME/WS_MINIMIZEBOX/WS_MAXIMIZEBOX/WS_SYSMENU`——标准 Win32 操作，GLFW 只管消息泵、不锁样式。
+  - **自绘标题栏**：主窗口与设置窗口各加一条 36px 标题栏（stack 叠层：底色 + 拖拽区 + 品牌/标题 + 按钮）。**拖拽**用经典 Win32 hack——`ReleaseCapture + SendMessage(WM_NCLBUTTONDOWN, HTCAPTION)`（SDK 的 `beginWindowMove` 在 Windows 无实现，只 X11/Wayland）。
+  - **关闭语义**：主窗口关闭按钮 → **隐藏到托盘**（用户决策；`ShowWindow(SW_HIDE)`，绕开 SDK 的 `hiddenToTray` 状态机，托盘「显示」走 Win32 `ShowWindow(SW_SHOW)` 恢复，不依赖 `restoreWindowFromTray`）；`tray_on_close` 关闭时退回 `PostMessage(WM_CLOSE)` 走正常退出。设置窗口关闭按钮 → `PostMessage(WM_CLOSE)` 关窗 + **复位 `g_settingsOpen`**（解决原型阶段「关窗后无法再弹窗」的单例局限）。主窗口另加最小化按钮（`ShowWindow(SW_MINIMIZE)`）。
+  - **已知局限（如实记录）**：① 设置窗口从「创建」到「剥样式」之间可能有一帧带原生标题栏的闪烁（compose 首帧即剥，实测间隔极短）；② **边缘拖拽缩放未实现**（用户确认本次不做）——无边框后窗口边缘无 resize 热区，窗口尺寸固定，后续可补 `WM_NCHITTEST` 子类化。
+  - **验证**：ninja 全量构建通过、ctest 19/19；GUI 冒烟启动正常（PID 46728，无崩溃）。
+- **设置窗口原型：设置从主窗口内切页改为独立子窗口（方案 C，最小验证）**（`app/main.cpp`、`app/ui/ui_state.{hpp,cpp}`）：
+  - **架构**：AppState 所有权从「主窗口 `Ui::StateStore` 托管成员」提升为「应用级全局单例 `g_appState`」，主窗口与设置窗口 compose 共享同一实例——配置零同步、零副本；写回调捕获的指针进程级稳定（无悬垂）。新增幂等 `ensureConfigLoaded()`，主/设置窗口谁先 compose 谁加载，消除启动顺序依赖。
+  - **设置窗口**：侧边栏「设置」按钮由「切页」（`currentTab=1`）改为 `app::openWindow` 弹出独立子窗口（`pageId=settings_window`，`logicalWindowSize(760,560)` 继承 uiScale，**非模态** `modal(false)` 可边改设置边看识别页）。子窗口 compose 复用 `renderSettingsPage`，主题/字号/样式与主窗口同一套。
+  - **单例**：`g_settingsOpen` 标志防重复弹出。**关窗保存**：设置页 onChange 本就走 `saveConfig`（立即）/`requestConfigSave`（防抖）落盘，点 X 关窗时磁盘 config.ini 已是最新值，无需额外动作。
+  - **原型局限（如实记录）**：SDK v0.6.7 未暴露「子窗口已关闭」的应用层回调（`DslWindowConfig` 仅有 `onKeyEvent`，无 onClose/句柄查询），故无法在关窗瞬间自动复位 `g_settingsOpen`——**点 X 关窗后再点「设置」不会重新弹窗，需重启应用**。原型先验证「弹窗 + 共享状态 + 关窗落盘」三件事；精确关窗语义待 SDK 提供 onClose 后补。
+  - **验证**：ninja 全量构建通过、ctest 19/19；GUI 冒烟启动正常（无崩溃）。
+- **`rec.arena_limit_mb` 默认值 0 → 2048**（`config/app_config.hpp`、`config.example.ini`、`README.md`、`docs/USAGE_GUIDE.md`、`docs/ARCHITECTURE.md`、`app/validate_config_test.cpp`）：
+  - **动机**：该键 2026-12-10 新增时默认 0（关闭上界，保持旧行为），但 `limit=0` 意味着用户拿到的是「mem_pattern arena 按历史最大输入形状扩容驻留、单次大截图把私有字节撑到数 GB 且不回落」的旧行为（实测 15GB）。GUI 设置页又没有该键的输入项，用户改不了只能手编 config.ini——打包发布若漏带这行，等于修复白做。
+  - **变更**：`AppConfig::rec_arena_limit_mb` 默认值改为 `2048`；`config.example.ini` 示例值同步；README / USAGE_GUIDE / ARCHITECTURE 三处配置表同步「默认 2048，0=关闭上界恢复旧行为（不推荐）」。
+  - **兼容性**：`loadConfig` 的「键缺失→保持默认」语义不变，旧 config.ini（无此键）自动获得 2048；显式写 `rec.arena_limit_mb=0` 仍按文件值解析（用户主动关闭上界的通道保留）。validate_config_test case21 补 21r（默认 2048）断言，21i/21j/21k 同步覆盖。
+  - **实测依据**（bench `--mem --keepalive`，复刻 GUI 常驻路径）：2048 上限下引擎常驻 ~35MB 私有字节 / ~50MB 工作集，且不随图大小增长（小图 / 1920x1080 / 2559x1425 三种尺寸均 ~35MB）；识别瞬时峰值由 det 分块中间张量决定（1080p ~690MB、2559x1425 ~907MB），识别完回落。2GB 上限对正常截图场景足够宽松，不影响性能。
+  - **设置页输入项**（`app/ui/ui_settings_page.cpp`）：「引擎路径」卡 ORT 会话选项区新增「内存 arena 上限 MB（0=关）」输入框（元素 ID `set_arena_limit`，placeholder `2048`），与推理线程数/扩展图优化并列；钳制走 `clampArenaLimitMb`（0=关闭上界，正数钳 256~16384，与 loadConfig 共用实现），非法输入不写入；需重启引擎生效（与同区两项一致）。
+- **识别配置卡：AI 快捷配置 + 按钮语义化 + 语言并排（方案 A）**（`app/ui/ui_recognize_page.cpp`、`app/ui/ui_state.{hpp,cpp}`、`docs/USAGE_GUIDE.md`）：
+  - **AI 快捷配置区（新增，可折叠）**：识别页「识别配置与操作」卡新增「── AI 快捷配置 ──」折叠区——**服务商分段（六家：Ollama / OpenAI / DeepSeek / Kimi / Zhipu / 自定义）**，选中即自动回填 AI API URL + 推荐模型名（如 Ollama → `http://127.0.0.1:11434/v1/chat/completions` + `qwen2.5-vl`），免手抄；**URL / Key / 模型名输入框**写回 `live.cfg` 同一组字段（`ai_api_url` / `ai_api_key` / `ai_model`），与设置页 AI 卡互通；**Key 密码回显**（`components::input.password(true)`，SDK 自带显示/隐藏切换）。当前服务商由 URL 反推（命中预设端点 → 该家；空 → Ollama；其余 → 自定义），不持久化选中索引。折叠状态存 `AppState::collapseAiQuick`（默认展开，清空结果不重置）。
+  - **按钮语义化 + 一行三列**：三个输入源按钮文案由「截图 / 粘贴 / 粘贴」改为「**截图 / 粘贴图片 / 粘贴文本**」（消除两个「粘贴」的歧义），布局从纵向堆叠改为一行三列等宽（卡片更紧凑，与结果卡按钮行风格统一）。
+  - **源/目标语言并排**：两个输入框从纵向堆叠改为一行两列（卡片更矮、减少滚动）。
+  - **影响面**：仅 GUI 识别页配置卡渲染与 `AppState` 新增字段；识别逻辑、引擎层、CLI/HTTP/DLL 未触及。ctest 19/19 通过。
 - **识别结果窗口：图文对照预览 + 轻量编辑**（`app/ui/ui_flow_work.cpp`、`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_recognize_page.cpp`、`docs/USAGE_GUIDE.md`）：
   - **图文对照双栏（方案 B）**：结果卡重构为「左图右文」——宽屏（inW ≥ 620）左栏原图预览（40% 宽）+ 右栏结果（60% 宽）；窄屏自动回退为上下堆叠（预览在上）。**原图保存**：doWork 识别前把输入图（BMP/剪贴板图）imencode 成 PNG 存临时目录（`%TEMP%/ocr_qf_last_shot.png`，每次覆盖），渲染层经 `ui.image` 文件源显示（`fit=Contain` 保持纵横比）。
   - **bbox 叠加渲染**：按原图宽高与预览容器尺寸换算（Contain 公式），**问题块黄框、AI 复核块蓝框、选中块加粗**；正常块默认不画框（避免糊成一片）。点击框可高亮对应原文段（`selectedBlockIdx` 联动）。
@@ -28,14 +52,47 @@
 
 ### 修复
 
+- **托盘「显示」与单击图标无法恢复隐藏到托盘的主窗口**（`app/tray.cpp`、`app/ui/ui_clipboard.cpp`）：用户实测反馈——点标题栏「X」把窗口藏进托盘后，托盘右键菜单「显示」与单击托盘图标均无反应。根因：托盘点击置位的 `showRequested` 标志只在 compose 里消费，而 compose 重跑依赖 `requestUpdate()`；刷新线程此前只轮询「重启 / 退出」两个 peek 标志，**漏了「显示」**——主窗口隐藏后托盘点击无人驱动刷新帧，标志永远无人消费。修法（与 restart/exit 同款窥探模式）：`tray.cpp` 新增 `eui_tray_peek_show_requested()`（只读窥探，消费分离避免刷新线程误吞标志），刷新线程轮询条件补上它，命中即驱动一帧，由 compose 既有消费段 `ShowWindow(SW_SHOW)` 恢复窗口。ninja 构建通过、ctest 19/19。
+- **识别结果窗口：小图时缩放行尺寸提示越框（跑到右栏）**（`app/ui/ui_recognize_page.cpp`）：用户截图反馈——图片尺寸较小（如 655x257）时，缩放按钮行尾部的尺寸提示文字「655x257」超出左栏底板宽度、画到右栏区域。根因：四个按钮（40+40+52+52）+ 4 个间隙（6px）+ 提示文字的总固有宽超过左栏可用宽，而 Row 子项默认不收缩（flexShrink=0），溢出部分直接渲染到父框外。修法（与 `renderResultActions` 按钮自适应宽度同一思路）：按文案估算提示文字固有宽（ASCII 0.55em 口径，按最长串「%dx%d · 1000%」估），总宽放得下 → 按钮保持原宽、提示完整；放不下 → 四个按钮**等比压缩**（下限 32px，保证 −/+/两字文案可读），剩余空间仍不足时提示文字 `maxWidth + Ellipsis` 收敛——整行永不越框。
+- **识别结果窗口：拉宽窗口出现大片空白 + 预览缩放图片不随选框变化**（`app/main.cpp`、`app/ui/ui_recognize_page.cpp`）：用户实测反馈两处。
+  - **问题 1（窗口拉宽后内容不跟随）**：主区滚动区宽度此前被 `contentMaxW = 820` 锁死——窗口拉宽后 `mainW` 增大但 `scrollW` 不增长，卡片内容停留在 820 宽，右侧出现大片空白（截图 1/2/3 的识别/设置/外部入口页均如此）。现去掉固定限宽，滚动区 = 主区可用宽（`mainW - 2*MAIN_PAD`），内容随窗口尺寸自适应填充；窄屏保底 320 宽与 `mainW` 推导口径一致（`minWindowSize 520` 已挡住大部分场景，此处兜底防极窄窗口内容宽变负）。
+  - **问题 2（预览缩放只有选框变化）**：`ui.image` 此前用 `fill(容器)` + `fit=Contain`——SDK 在**整个容器**内按原图宽高比自动居中缩放，缩放倍率 `previewScale` 只作用于 `computePreviewRect` 算出的 bbox 显示矩形，图片尺寸/位置与缩放完全脱节，表现为「只有选框变化、图片本身不动」。现改为图片**显式定位**到 bbox 显示矩形（`.position(pr.x, pr.y).size(pr.w, pr.h)`）并 `fit=Stretch` 拉伸到该矩形：显示矩形与原图同宽高比（Contain 保持比例），Stretch 拉伸不变形；bbox 叠加框本就用同一 `pr` 换算，图片与选框天然同步缩放。放大超出容器部分仍由 `clip(true)` 裁剪。
+  - **影响面**：仅 GUI 主区布局与结果卡预览渲染；识别逻辑、引擎层、CLI/HTTP/DLL 未触及。ninja 构建通过、ctest 19/19。
+- **识别结果窗口：方案 A 布局重构——横幅通栏、底板等高收缩、按钮自适应宽度**（`app/ui/ui_recognize_page.cpp`）：用户实测反馈「警示横幅把内容挤下去了，不对称」，结合截图与主流产品（Umi-OCR 等）调研确认根因是布局模型问题——横幅塞在右栏内部挤压内容、双栏无统一基准。按方案 A 重构：
+  - **横幅提为卡片顶部通栏**：警示/AI 复核横幅从右栏内部移到双栏之上，横跨全宽（`inW`），左右对称、不再挤压任何一栏；单栏路径同样通栏。
+  - **双栏底板随内容收缩 + 与右栏等高**：EUI-NEO 布局引擎只有 START/CENTER/END 三档对齐、无 STRETCH，双栏无法声明式等高，改为「先量右栏内容高度（按钮行 + 原文区 + 译文区，文本换行按 `bannerHeightFor` 同一套规则估算），再把左栏底板显式设为 `max(底板内容高, 右栏高)`」。同时图片容器高随实际显示高收缩（`fit=Contain` 显示高 = `min(容器高, 容器宽/宽高比)`，扁图时容器收到显示高、下方空白消失）——底板高度推算与容器收缩共用同一公式，bbox 换算改在收缩之后进行（先收缩再换算，否则 bbox 按收缩前的容器高定位会整体错位）。
+  - **按钮自适应宽度**：四按钮行原为等宽 `quadW`，窄栏（双栏右栏 ~280px）时文字被截断（「复...」）。改为按文案长度估算固有宽（CJK 按 1em、ASCII 按 0.55em 累计，与横幅估算同口径）：估算总宽 ≤ 可用宽时按各自估算宽渲染（文案完整）；超出时退化为等宽 `quadW`（文字按 `maxLines(1)+Ellipsis` 收敛）。
+  - **影响面**：仅 GUI 结果卡渲染；识别逻辑、引擎层、CLI/HTTP/DLL 未触及。ninja 构建通过、ctest 19/19。
+- **识别结果窗口：双栏视觉不分、bbox 白底填充、警示横幅字号溢出**（`app/ui/ui_recognize_page.cpp`）：用户实测反馈三处，均为图文对照双栏（上一版新增）落地后的表现问题。
+  - **问题 1（双栏连成一片）**：左右两栏都是透明背景、中间只有 12px 透明间隙，视觉上是一整块，看不出「图片区」与「文本区」的分界。现给左栏加**预览面板底板**——`surfaceHover` 填色 + `border` 1px 勾边 + 10px 圆角，与卡片本体（`surface`）形成明度差；底板内缩 9px（`kPaneInset`）形成「卡中卡」的凹陷区。实现上用 `stack` 叠底板与内容（`column` 会让二者纵向排列，与 `addCard` 里 stack/col 的同类说明一致）。**顺带修**：图片容器补 `clip(true)`——手动放大（`previewScale>1`）时图片会超出容器，此前会盖到栏头与缩放按钮行上。
+  - **问题 2（bbox 框内白色不透明）**：`ui.rect` 图元的 `color` 默认值是**不透明白** `{1,1,1,1}`（`core/dsl.h` 的 `Element::color`），此前只设了 `.border()` 未设 `.color()`，导致每个 bbox 框内被白色实心块盖住图像——黄框实际渲染成「白底黄边」。现显式 `.color(theme::color(0,0,0,0))` 给透明填充，只留描边。
+  - **问题 3（警示横幅突出到框外）**：「部分行可信度较低……」与「已用 AI 复核 N 个低置信块……」两条横幅的高度**硬编码 34px**，但文字按 `scaledFont` 随 `ui.font_size` 缩放——字号 40（设置页上限）时文字行高 ≈ 48px（SDK `runtime_render.h` 的 `effectiveLineHeight = fontSize * 1.2f`），34px 容器装不下，文字从色块上下溢出；且 `wrap(true)` 未配显式 `maxWidth`，长文本还会横向冲出色块。现新增 `bannerHeightFor()`：按可用宽度**估算行数 × 行高 + 上下内边距**推算高度（CJK 按 1em、ASCII 按 0.55em 累计宽度；UTF-8 后续字节跳过，避免一个汉字算成 3 字宽），文字补 `maxWidth(inW - 2*kBannerPadH)` 限宽。**同源修复**：编辑模式提示文案（`txt_edit_hint`）此前也是裸 `text + wrap` 无限宽，一并走 `renderEditHint()` 按行估算高度。
+  - **影响面**：仅 GUI 结果卡渲染；识别逻辑、引擎层、CLI/HTTP/DLL 未触及。ninja 构建通过、ctest 19/19。
 - **低置信块 AI 复核：未生效场景补全用户提示**（`app/ui/ui_flow_work.cpp`、`app/ui/ui_settings_page.cpp`、`README.md`、`docs/USAGE_GUIDE.md`、`config.example.ini`）：
   - **问题 1（静默跳过）**：开关开（`ai.refine_enabled=1`）但 `ai.api_url` 未配置时，编排层门槛 `!cfg.ai_api_url.empty()` 不成立，整段复核**静默跳过、零提示**——用户以为复核在跑，实际被绕过；且设置页提示只写在 tooltip 里，识别时看不到。现拆成「onnx 引擎」与「URL 已配」两级门槛：前者不满足照常跳过（AI 引擎场景无复核语义）；后者不满足时记跳过原因，状态栏追加「**AI 复核已开启但未配置 AI 地址，已跳过**」，并写 diag 日志。
   - **问题 2（失败提示被覆盖）**：复核失败时原实现在复核段内 `status += " | AI 复核失败: ..."`，但下方 `status = "完成 | ..."` **整体重新赋值**，失败原因被丢弃——用户同样零提示（且 diag 默认关，日志也查不到）。现改为存独立变量 `aiFailMsg`，在最终状态行构造后统一追加，与跳过提示（`aiSkipReason`）同组处理；二者语义互斥（失败=请求已发出，跳过=根本没发），拼接顺序仅为确定性。
   - **设置页就地提醒**：「AI 识别」卡内，开关开 + URL 空时渲染警示色黄字「⚠ 已开启 AI 复核，但未配置上方 AI API URL，复核不会生效」（`style.warn` 主题导出色，明暗主题自适应；读 `live.cfg` 实时值，最多延迟一个刷新周期 500ms）。配置时就发现，不用等识别。
   - **影响面**：仅 GUI 编排层与设置页渲染；复核逻辑本身、引擎层、CLI/HTTP/DLL 均未触及。成功路径（「AI 复核 N 块」+ 蓝色横幅）不变。
+- **主窗口与设置窗口默认位置固定在屏幕左上角**（`app/main.cpp`）：用户反馈——主窗口与设置窗口都固定显示在屏幕左上角 (0,0)，不符合桌面软件惯例。根因：SDK 的 GLFW 版 `createWindow`（`window_backend.cpp:540`）只调 `glfwCreateWindow(w,h,title,nullptr,share)`，**完全忽略** `WindowCreateRequest.x/y/positionSet`（与 SDL 版行为不同）；子窗口 `DslWindowRequest` 连位置字段都没有；SDK 未暴露任何「设置窗口位置」的公开 API。修法（零 SDK 改动，应用层 Win32）：
+  - **定位策略**：主窗口与设置窗口均定位到「**工作区**（`GetMonitorInfo(rcWork)`，自动排除任务栏）水平居中、垂直偏上 1/3 处」——与 Windows「让窗口落在可用区域」的直觉一致；内容重心偏上（本窗口内容本就上密下疏）。多显示器时取主窗口所在屏的工作区（`MonitorFromWindow`），主窗口不可用则用主屏。
+  - **主窗口**：compose 首帧（窗口已创建、`GetWindowRect` 可用）用 `centerWindowInWorkArea()` 定位一次；`g_mainWindowPlaced` 标记保证只定位一次，之后尊重用户拖动/系统重排。
+  - **设置窗口**：同样工作区居中，`parent` 仅用于多显示器确定取哪块屏。**关键修复**：旧实现用 `static lastW/lastH` 做「连续两帧尺寸一致才定位」的稳定判定，且关闭时不复位——第二次打开新窗口时首帧逻辑尺寸（760×560）与残留物理尺寸（776×599）不一致，且窗口此后尺寸稳定，「两帧一致」条件永不满足 → 定位代码永不执行 → 窗口停在 (0,0)。现改为**窗口句柄身份**判定：每帧检测设置窗口句柄，发现是新句柄（新开的窗口）即重置 `placed` 并立即定位；同一窗口生命周期内只定位一次。
+  - **影响面**：仅 GUI 窗口定位；识别逻辑、引擎层、CLI/HTTP/DLL 未触及。验证：主窗口 (830,277) 900×560、设置窗口 (892,264) 776×599 均精确匹配工作区居中公式；拖动后位置保持不被拉回。
+- **设置窗口「第一次点击不显示、关闭后第二次才显示」竞态**（`app/main.cpp`）：用户反馈——第一次点侧边栏「设置」原本该显示的框不显示，关闭后第二次点击才显示。根因：设置窗口单例用 `g_settingsOpen` 标志，且只在自绘关闭按钮 `onClick` 里复位；但 `PostMessage(WM_CLOSE)` 是**异步**的，标志复位时窗口句柄还没被 SDK `pruneClosedWindows` 销毁（要等下一帧事件泵）。「标志已复位、窗口仍残留」的窗口期内再点「设置」，`openWindow` 提交的新请求撞上残留窗口 → 新窗口内容/边框渲染异常。修法：**彻底移除 `g_settingsOpen` 标志**，单例完全以窗口句柄实时探测为准——新增 `isWindowAlive(HWND)`（纯 Win32 `IsWindow()` 判定）与 `settingsWindowAlive()`（`findWindowByTitle` + `isWindowAlive`）；`openSettingsWindow()` 改为窗口存活则跳过、句柄不存在才放行创建；关闭按钮 `onClick` 不再复位标志（复位职责交给句柄探测，天然同步）。**关键教训**：GLFW 公共 API 只有 `glfwGetWin32Window`（`GLFWwindow*→HWND`），**没有反向查询**——应用层无法经 GLFW 读 `shouldClose`，必须用纯 Win32 判定。
+- **程序出现错误后点击「设置」按钮设置窗口不再弹出**（`app/main.cpp`）：用户反馈——程序出错后点「设置」再也弹不出窗口。根因：单例判据完全依赖「物理句柄实时探测」，但窗口从「用户点关闭」到「SDK `pruneClosedWindows` 真正销毁」之间存在异步窗口期；若程序此时出错（主循环停止推进/异常），销毁永远不会发生，残留句柄让单例探测永久判定「已存活」→ 此后每次点「设置」都静默跳过。修法：点击自绘关闭按钮的那一刻即置位 `g_settingsCloseRequested` 标记，单例探测升级为「物理存活 **且** 未标记逻辑关闭」——逻辑关闭立即生效，不再等待物理销毁；标记只在窗口确认创建（compose 首帧）后复位，避免误伤重开。
+- **设置窗口「关闭后重开又冒出系统标题栏」**（`app/main.cpp`）：用户反馈——关闭设置窗口后重新打开，原生系统标题栏又出现了。根因：旧实现在剥样式处放了 `static bool frameStripped`，首次剥样式成功即置真且**永不复位**；该静态量是进程级的，与窗口实例无关——用户关掉设置窗口后下次点「设置」会创建**全新的** GLFW 窗口（带原生标题栏），而静态标记仍为 true → 剥样式分支被整个跳过 → 系统「—□×」标题栏与 compose 自绘标题栏上下叠加显示。修法：改为每帧无条件探测——`stripWindowFrame` 内部先 `GetWindowLongPtr` 比对，样式已是目标值就直接返回 false，不做任何系统调用副作用。「已剥好」时每帧只是一次 `GetWindowLongPtr` + 位比较，开销可忽略，换来对任意窗口实例（首开/重开/未来多开）都成立。
+- **裸 `FindWindowW` 命中其它进程同名窗口导致设置窗口永远弹不出**（`app/main.cpp`）：实测 Windows「设置」应用的宿主进程 `ApplicationFrameHost.exe` 主窗口标题恰为「设置」，裸 `::FindWindowW(nullptr, L"设置")` 全局匹配会命中它 → 设置窗口单例探测永久误判「已打开」→ 点侧边栏「设置」再也弹不出窗口。修法：改用 `EnumWindows` 回调，逐窗口取所属进程 ID，只保留与当前进程相同且标题完全相等的窗口。主窗口 "OCR QF" 与设置窗口「设置」都在本进程内，进程过滤后标题唯一性恢复成立。
 
 ### 新增
 
+- **无边框窗口边缘缩放支持（方案 B：样式恢复 + WM_NCHITTEST 命中测试）**（`app/main.cpp`）：用户反馈——当前程序无法调整窗口大小。根因（实测确认）：主窗口 `cfg.decorated(false)` 后，GLFW 创建出的窗口样式为 `WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU`——**无 `WS_THICKFRAME`**（可缩放边框），也没有任何补回机制，故窗口完全无法调整大小；设置窗口同理（`stripWindowFrame` 主动剥掉了 `WS_THICKFRAME`）。SDK 的 GLFW 后端未暴露缩放相关 API。方案选型（调研结论）：
+  - **方案 A（系统原生非客户区）**：保留 `WS_THICKFRAME` + `WS_CAPTION`，缩放/光标/贴靠全交系统。与「完全无边框」视觉冲突，弃用。
+  - **方案 B（样式恢复 + WM_NCHITTEST）**：补回 `WS_THICKFRAME` + 子类化 WndProc 拦截 `WM_NCHITTEST`，边缘返回 `HTLEFT/HTRIGHT/...`。**采用**——业界无边框窗口通用做法（Electron/Tauri 底层同此），缩放手感原生、代码量小。
+  - **方案 C（自绘边缘手动计算）**：EUI `onDrag` 仅左键、无修饰键，能力受限且工作量大，弃用。
+  - **方案 D（跨框架封装）**：Electron/Tauri/Wails 与当前 C++ + EUI-NEO 栈不兼容，弃用。
+  - **实现（零 SDK 改动）**：新增文件级常量 `kTitleBarH = 36.0f`（标题栏高度，compose 布局与命中测试共用，单一来源）与 `kResizeBorderPx = 8`（边缘缩放命中宽度，物理像素）。新增 `resizeWndProc`：子类化 WndProc，拦截 `WM_NCHITTEST`——四边 8px 内返回对应 `HT*` 码；顶部 36px 留给自绘标题栏（走 EUI `onPress` → `beginTitleBarDrag` → `HTCAPTION`）；最大化/最小化态禁用边缘缩放。新增 `enableBorderlessResize(HWND)`：`SetWindowLongPtr` 补回 `WS_THICKFRAME`（**不加 `WS_CAPTION`**，避免改变窗口 rect 布局）+ `GWLP_WNDPROC` 子类化（按 HWND 幂等挂载，`g_subclassList` 记录原 WndProc）。主窗口 compose 每帧探测（幂等）；设置窗口 compose 在 `stripWindowFrame` **之后**补回样式（顺序不可颠倒）。
+  - **关键设计决策**：① 只恢复 `WS_THICKFRAME` 不加 `WS_CAPTION`——GLFW 创建窗口时按「有标题栏」预留了边框空间，若再加 `WS_CAPTION` 会改变窗口 rect 布局（标题栏高度被计入），破坏自绘标题栏与内容的贴合；② 命中测试避开顶部 36px——该区域留给自绘标题栏，避免 WndProc 与 EUI 指针事件两套系统抢同一片区域；③ 幂等挂载——按 HWND 记录已子类化窗口，同一窗口只挂一次，窗口销毁后句柄不再被命中，重开的新句柄会重新挂载。
+  - **影响面**：仅 GUI 窗口样式与消息处理；识别逻辑、引擎层、CLI/HTTP/DLL 未触及。验证：`WM_NCHITTEST` 返回码实测正确（右缘 HTRIGHT、左缘 HTLEFT、底缘 HTBOTTOM）；手动发 `WM_NCLBUTTONDOWN HTRIGHT` 窗口尺寸变化，证明 GLFW 转发了非客户区消息给 `DefWindowProcW`；用户实测确认主窗口与设置窗口边缘缩放均正常可用。
 - **低置信块 AI 复核：onnx 识别后仍低的块交 AI 视觉模型重读**（`config/app_config.{hpp,cpp}`、`engines/ai/ai_engine.{hpp,cpp}`、`app/ui/ui_flow_work.cpp`、`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_settings_page.cpp`、`app/ui/ui_recognize_page.cpp`、`core/types.hpp`、`config.example.ini`）：
   - **动机**：onnx tiny 的弱项（手写体 40.1%、裁剪鲁棒性 44.8%、复杂版面）恰是 VLM 强项；`rec.refine` 已救过一轮，但「放大重识别后仍然低」的硬块仍需要更强的模型。定位是**低置信块的 AI 复核**，不是整体准确率提升（那要靠模型档位与评测集）。
   - **触发条件**：`ai.refine_enabled=1`（**默认关**——网络往返秒级且可能被幻觉改错）+ `ai.api_url` 已配置 + 当前是 onnx 引擎 + 存在置信度低于 `ai.refine_threshold`（默认 0.9，刻意高于 refine 的 0.75——实测 onnx 对糊图「自信地错」，字符级错误的块置信度仍 >0.88，0.5 阈值零触发）的块。

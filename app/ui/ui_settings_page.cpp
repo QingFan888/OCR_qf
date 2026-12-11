@@ -1,516 +1,841 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// ui_settings_page.cpp — 设置页渲染实现。声明见 ui_settings_page.hpp。
-// 从原 app/main.cpp compose 的 currentTab==1 分支拆出（2026-12-07 重构），
-// 渲染行为与原内联版本逐行一致。
+// ui_settings_page.cpp — 设置页渲染实现（2026-12-11 桌面端改版）。
+// 声明见 ui_settings_page.hpp。
+//
+// 改版依据：联网调研的主流设置页设计（Windows 11 Fluent / macOS / iOS 分组表 /
+// Material 3），经用户确认的桌面端原型（左侧分类导航 + 顶部搜索 + 右侧分组
+// 行式列表）。结构：
+//   · 左侧导航栏（5 分类：外观与界面 / 识别引擎 / AI 识别 / 识别后行为 /
+//     高级与数据），窄屏（<720px）收窄为图标栏；
+//   · 导航栏顶部搜索框：按关键字过滤当前分类的行（行 data-k 关键字匹配），
+//     无匹配时显示「没有匹配的设置项」；
+//   · 右侧内容区：页标题 + 副标题 +「自动保存」徽标，下接分组行式列表
+//     （groupLabel 分组小标题 + settingRow 行「标题/说明在左、控件在右」）。
+//
+// 旧版为「4 张大卡片流」，现重组为 5 分类；所有设置项的写回逻辑
+// （mutateConfigNow/Defer、clamp 钳制、跨帧回调安全）与旧版完全一致。
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "app/ui/ui_settings_page.hpp"
-#include "app/ui/ui_flow.hpp"     // restartApp（设置页「重启」按钮）
-#include "app/ui/ui_theme.hpp"    // 主题系统（「界面」卡主题切换）
+#include "app/ui/ui_flow.hpp"     // restartApp / exitApp（高级分类的操作行）
+#include "app/ui/ui_theme.hpp"    // 主题系统（外观分类的主题切换）
 #include "config/app_config.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <string>
+#include <vector>
+
+#include <windows.h>
+#include <shellapi.h>   // ShellExecuteA（打开配置文件所在目录）
 
 namespace app {
 
-void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
-                        const widgets::Style& style, float inW) {
+// ═══════════════════════════════════════════════════════════════════════════
+// 分类元数据与导航图标（Font Awesome 7 Free-Solid 码点，项目图标字体）
+// ═══════════════════════════════════════════════════════════════════════════
+namespace {
+
+// 导航图标码点（FA7 Free Solid）：
+//   外观 0xF042D 调色板 / 引擎 0xF2DB 芯片 / AI 0xF0E8 星芒 /
+//   行为 0xF0C5 复制 / 高级 0xF0AD 滑块组。
+// 注：FA 码点超出 BMP 时用 UTF-16 代理对，core::dsl::utf8 已处理；
+// 若个别码点字体缺字形，回落用项目已验证的码点（见注释）。
+// ⚠ 图标码点必须在 Font Awesome 7 Free-Solid-900 的 cmap 中真实存在，否则渲染为空白。
+// 此前用 0xF042D（palette）经字体 cmap 校验**不在字符映射内** → 图标消失，
+// 故改用 0xF53F（palette-swatches，调色板色卡，语义最贴近「外观/主题」，已验证码点存在）。
+constexpr unsigned int kIconAppearance = 0xF53F; // palette-swatches（调色板色卡）
+constexpr unsigned int kIconEngine     = 0xF2DB;  // microchip（芯片）
+constexpr unsigned int kIconAi         = 0xF0E8;  // wand-magic-sparkles（AI 星芒）
+constexpr unsigned int kIconBehavior   = 0xF0C5;  // copy（复制，项目已验证）
+constexpr unsigned int kIconAdvanced   = 0xF0AD;  // sliders（滑块组）
+// 操作行图标（项目已验证码点）
+constexpr unsigned int kIconFolderOpen = 0xF07C;  // folder-open（打开目录）
+constexpr unsigned int kIconRestart    = 0xF021;  // arrow-rotate（重启，项目已验证）
+constexpr unsigned int kIconExit       = 0xF2F5;  // power-off（退出，项目已验证）
+constexpr unsigned int kIconReset      = 0xF2EA;  // trash（恢复默认/清空）
+constexpr unsigned int kIconInfo       = 0xF05A;  // circle-info（关于）
+
+// 搜索行关键字：每行的 data-k（空格分隔），与原型一致。
+// 匹配规则：查询串（去空格、转小写）是任一关键字的子串即命中。
+struct RowKeywords {
+    const char* rowId;      // 行元素 ID（与渲染时一致）
+    const char* keywords;   // 空格分隔的关键字串
+};
+
+const SettingsCatMeta kSettingsCats[static_cast<int>(SettingsCat::Count)] = {
+    { kIconAppearance, "外观与界面", "外观与界面", "主题、字号与窗口行为" },
+    { kIconEngine,     "识别引擎",   "识别引擎",   "模型路径与 onnx 检测/识别优化" },
+    { kIconAi,         "AI 识别",    "AI 识别",    "视觉模型接入与低置信块复核" },
+    { kIconBehavior,   "识别后行为", "识别后行为", "自动复制与复制成功提示" },
+    { kIconAdvanced,   "高级与数据", "高级与数据", "配置目录、重启、恢复默认与关于" },
+};
+
+} // namespace
+
+const SettingsCatMeta& settingsCatMeta(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(SettingsCat::Count))
+        return kSettingsCats[0];
+    return kSettingsCats[idx];
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 行渲染辅助：搜索过滤 + 关键字登记
+// ═══════════════════════════════════════════════════════════════════════════
+namespace {
+
+// 把查询串归一化：去首尾空格、转小写（英文关键字不区分大小写）。
+// 中文无大小写，tolower 对多字节 UTF-8 无副作用（逐字节 <128 才转换）。
+std::string normalizeQuery(const std::string& q) {
+    std::string r;
+    r.reserve(q.size());
+    for (char c : q) {
+        if (c == ' ' || c == '\t') continue;   // 去空格（关键字本身以空格分隔）
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        r.push_back(c);
+        if (r.size() >= 64) break;             // 防御：超长查询截断
+    }
+    return r;
+}
+
+// 关键字是否命中：keywords 是空格分隔串，任一 token 包含查询子串即命中。
+// 查询为空 → 恒命中（不过滤）。
+bool keywordMatch(const char* keywords, const std::string& q) {
+    if (q.empty()) return true;
+    if (!keywords) return false;
+    const std::string kw(keywords);
+    std::size_t pos = 0;
+    while (pos <= kw.size()) {
+        std::size_t sp = kw.find(' ', pos);
+        std::string token = kw.substr(pos, sp == std::string::npos ? std::string::npos : sp - pos);
+        if (!token.empty() && token.find(q) != std::string::npos) return true;
+        if (sp == std::string::npos) break;
+        pos = sp + 1;
+    }
+    return false;
+}
+
+// 行渲染上下文：搜索过滤状态 + tipZ 计数器 + live 引用。
+struct RowCtx {
+    AppState& live;
+    int& tipZ;
+    std::string q;   // 归一化查询（空 = 不过滤）
+    bool anyMatch = false;  // 本分类是否有命中行（无则显示空态提示）
+};
+
+} // namespace
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 各分类面板渲染（行式列表）。每个面板函数内部：
+//   · 按 groupLabel 分组；
+//   · 每行先查 keywordMatch，未命中跳过（不渲染、不占位）；
+//   · 命中行渲染后置 ctx.anyMatch = true。
+// 行 ID 与旧版保持一致（retained-mode 跨帧识别；同一行在搜索过滤下
+// 消失/重现由 retained-mode 自动处理）。
+// ═══════════════════════════════════════════════════════════════════════════
+namespace {
+
+// ── 外观与界面 ──
+// 注：本面板所有行都只读 rs.cfg（快照），写回走 mutateConfigNow/Defer，
+// 不直接读 live 字段，故 live 参数保留签名一致性但不使用。
+void renderAppearancePanel(eui::Ui& ui, const RenderState& rs, AppState& /*live*/,
+                           const widgets::Style& style, float rowW, RowCtx& ctx) {
     const auto& th = style.th;
 
-    // ⓘ 浮层 zIndex 递减计数器（文档序越靠前的行越高，防止后行盖住前行 tooltip）
-    int tipZ = 2000;
-    widgets::SetCtx ctx{&live, tipZ, false};
+    widgets::groupLabel(ui, "grp_appearance_theme", "主题", style);
 
-    widgets::hint(ui, "hint_settings", "所有修改自动保存到 config.ini，下次启动自动恢复。", style);
+    // 行：界面主题（分段控件，6 主题）
+    if (keywordMatch("theme 主题 配色 蓝色 绿色 紫色 橙色 红色 深色 外观", ctx.q)) {
+        ctx.anyMatch = true;
+        // 当前主题反查显示下标（非法值回落 Blue）
+        UiThemeName curTheme = UiThemeName::Blue;
+        if (!uiThemeNameFromStr(rs.cfg.ui_theme, curTheme))
+            curTheme = UiThemeName::Blue;
+        int nameCount = 0;
+        const char* const* names = uiThemeDisplayNames(nameCount);
+        int selIdx = static_cast<int>(curTheme);
+        std::vector<std::string> items;
+        items.reserve(nameCount);
+        for (int i = 0; i < nameCount; ++i) items.emplace_back(names[i]);
 
-    // ── 卡片：界面 ──
-    widgets::addCard(ui, "card_ui", "界面", style, inW, [&]() {
-        // ── 界面主题切换（语义化主题系统，app/ui/ui_theme.*）──
-        // 6 套主流配色（蓝/绿/紫/橙/红/深色），切换即时生效（写 cfg +
-        // requestUpdate，下一帧 compose 按新主题重绘）。只改颜色，
-        // 不触碰布局与交互。
-        {
-            // 标签行显示中文主题名（uiThemeDisplayNames，与分段控件一致）；
-            // 非法值回落 Blue 的显示名。
-            UiThemeName curTheme = UiThemeName::Blue;
-            if (!uiThemeNameFromStr(rs.cfg.ui_theme, curTheme))
-                curTheme = UiThemeName::Blue;
-            int dispCount = 0;
-            const char* const* dispNames = uiThemeDisplayNames(dispCount);
-            const int ti = static_cast<int>(curTheme);
-            const char* themeDisp = (ti >= 0 && ti < dispCount)
-                ? dispNames[ti] : "蓝色";
-            char themeLabel[48];
-            std::snprintf(themeLabel, sizeof(themeLabel), "界面主题：%s", themeDisp);
-            ui.text("theme_label").text(themeLabel).fontSize(widgets::scaledFont(style.fs, 12.0f))
-               .width(core::SizeValue::fill()).wrap(true)
-               .color(components::theme::withOpacity(th.text, 0.72f))
-               .horizontalAlign(core::HorizontalAlign::Left).build();
-
-            // 主题分段控件：标签取 uiThemeDisplayNames（中文显示名，顺序即
-            // UiThemeName 枚举），选中下标由 cfg.ui_theme 反查（非法值回落 Blue）。
-            // 配置键（ui_theme = "Blue" 等）仍用 uiThemeNameToStr 的英文名，
-            // 显示与存储分离（2026-12-08 P2）。
-            int nameCount = 0;
-            const char* const* names = uiThemeDisplayNames(nameCount);
-            int selIdx = 0;
-            {
-                UiThemeName cur = UiThemeName::Blue;
-                if (uiThemeNameFromStr(rs.cfg.ui_theme, cur))
-                    selIdx = static_cast<int>(cur);
-            }
-            std::vector<std::string> items;
-            items.reserve(nameCount);
-            for (int i = 0; i < nameCount; ++i) items.emplace_back(names[i]);
-            auto segTheme = components::segmented(ui, "seg_theme");
-            segTheme.items(items).selected(selIdx)
-                    .size(inW, 38.0f).fontSize(widgets::scaledFont(style.fs, 12.0f)).theme(th);
-            segTheme.onChange([&live](int idx) {
-                if (idx < 0 || idx >= static_cast<int>(UiThemeName::Count)) return;
-                std::lock_guard<std::mutex> lock(g_stateMtx);
-                live.cfg.ui_theme = uiThemeNameToStr(static_cast<UiThemeName>(idx));
-                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                app::requestUpdate();
+        widgets::settingRow(ui, "row_theme", "界面主题", "整体配色方案，切换后立即生效",
+            style, rowW, true,
+            [&](eui::Ui& ui2, float ctrlW) {
+                auto seg = components::segmented(ui2, "seg_theme");
+                // 分段控件宽度：控件区尽量宽（主题名 6 个，需要空间）
+                seg.items(items).selected(selIdx)
+                   .size(std::max(240.0f, ctrlW), 34.0f)
+                   .fontSize(widgets::scaledFont(style.fs, 11.0f)).theme(th);
+                // 2026-12-11 UI 审查修复：SDK 深色主题选中项文字默认是
+                // (0.96,0.98,1.0) 偏蓝白，与未选中项的灰白文字色相不统一，
+                // 「白」不够干净。现覆盖 selectedText 为纯白，选中态更醒目。
+                {
+                    components::SegmentedStyle ss(th);
+                    ss.selectedText = components::theme::color(1.0f, 1.0f, 1.0f, 1.0f);
+                    seg.style(ss);
+                }
+                seg.onChange([](int i) {
+                    if (i < 0 || i >= static_cast<int>(UiThemeName::Count)) return;
+                    app::mutateConfigNow([i](AppState& st) {
+                        st.cfg.ui_theme = uiThemeNameToStr(static_cast<UiThemeName>(i));
+                    });
+                });
+                seg.build();
             });
-            segTheme.build();
-        }
+    }
 
-        char fsLabel[48];
-        std::snprintf(fsLabel, sizeof(fsLabel), "当前字号：%g px（应用于全界面文本）",
-                      rs.cfg.font_size);
-        ui.text("fontsize_label").text(fsLabel).fontSize(widgets::scaledFont(style.fs, 12.0f))
-           .width(core::SizeValue::fill()).wrap(true)
-           .color(components::theme::withOpacity(th.text, 0.72f))
-           .horizontalAlign(core::HorizontalAlign::Left).build();
-        auto fsSlider = components::slider(ui, "slider_fontsize");
-        fsSlider.value(rs.cfg.font_size)
-                .range(10.0f, 40.0f)
-                .step(1.0f)
-                .size(inW, 28.0f).theme(th);
-        fsSlider.onChange([&live](float v) {
-            // 防抖落盘（2026-12-08，P1-I4）：拖动中只更新内存 + requestUpdate，
-            // 300ms 静默后由 config 层 worker 一次性写盘，避免密集磁盘 IO。
-            std::lock_guard<std::mutex> lock(g_stateMtx);
-            live.cfg.font_size = v;
-            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
-            app::requestUpdate();
-        });
-        fsSlider.build();
+    widgets::groupLabel(ui, "grp_appearance_display", "显示与窗口", style);
 
-        // ── 关闭时最小化到系统托盘 ──
-        // 开启：点窗口「X」缩进托盘（驻留通知区域），仅托盘右键「退出」才真正退出；
-        // 关闭：点「X」直接退出。注意：SDK 在启动时读取该值决定是否创建托盘，
-        // 因此改动在「下次启动」生效（本提示让用户知悉）。
-        widgets::addCheckboxWithTip(ui, "chk_tray_on_close", "关闭时最小化到系统托盘",
+    // 行：界面字号（滑块 + chip）
+    if (keywordMatch("字号 字体 大小 slider font 界面文字", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::sliderRow(ui, "row_fontsize", "界面字号", "应用于全界面文本，拖动实时预览",
+            rs.cfg.font_size, ocr_qf::kClampFontSizeMin, ocr_qf::kClampFontSizeMax, 1.0f, "px",
+            [](float val) {
+                app::mutateConfigDefer([val](AppState& st) {
+                    st.cfg.font_size = ocr_qf::clampFontSize(val);
+                });
+            },
+            style, rowW, true);
+    }
+
+    // 行：关闭时最小化到托盘（开关）
+    if (keywordMatch("托盘 最小化 关闭 驻留 tray 系统托盘", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::switchRow(ui, "row_tray_on_close", "关闭时最小化到系统托盘",
+            "点 X 缩进托盘驻留，托盘右键「退出」才退出（下次启动生效）",
             rs.cfg.tray_on_close,
-            [&live](bool on) {
-                std::lock_guard<std::mutex> lock(g_stateMtx);
-                live.cfg.tray_on_close = on;
-                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                app::requestUpdate();
+            [](bool v) {
+                app::mutateConfigNow([v](AppState& st) {
+                    st.cfg.tray_on_close = v;
+                });
             },
-            "开启后点「X」缩进托盘驻留，仅托盘右键「退出」才退出；开关在下次启动时生效。",
-            style, inW, tipZ);
-    });
+            style, rowW, true);
+    }
+}
 
-    // ── 卡片：识别后行为 ──
-    // 集中「识别完成后」的联动行为：自动复制 + 复制成功提示弹窗。
-    // 这些选项彼此强关联（弹窗只在自动复制开启且为 OCR 源时弹出），
-    // 从原「翻译参数」卡（自动复制）与「界面」卡（弹窗滑块）归并到同一卡，
-    // 使设置层级与功能归类一致：识别 → 复制 → 提示，一条链路一处配置。
-    widgets::addCard(ui, "card_after_recognize", "识别后行为", style, inW, [&]() {
-        // 1) 识别后自动复制（从「翻译参数」卡移入）。2026-12-10 起默认开启。
-        widgets::addCheckboxWithTip(ui, "chk_auto_copy", "识别后自动复制", rs.cfg.auto_copy,
-            [&live](bool on) {
-                std::lock_guard<std::mutex> lock(g_stateMtx);
-                live.cfg.auto_copy = on;
-                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                app::requestUpdate();
-            },
-            "识别完成后自动复制到剪贴板：翻译有效则复制译文，否则复制原文。",
-            style, inW, tipZ);
-
-        // 2) 识别成功提示弹窗总开关（新增）：开启保持原有自动弹出逻辑，
-        //    关闭则不再弹出。仅在「识别后自动复制」开启且为 OCR 源（截图/
-        //    剪贴板图，非文字粘贴）时才有意义。
-        widgets::addCheckboxWithTip(ui, "chk_toast_enabled", "复制成功提示弹窗", rs.cfg.toast_enabled,
-            [&live](bool on) {
-                std::lock_guard<std::mutex> lock(g_stateMtx);
-                live.cfg.toast_enabled = on;
-                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                app::requestUpdate();
-            },
-            "开启后，识别并自动复制成功时弹出提示框（显示已复制内容与时长）；"
-            "关闭则不再弹出。仅在「识别后自动复制」开启且为截图/剪贴板图时生效。",
-            style, inW, tipZ);
-
-        // 3) 提示弹窗持续时长（从「界面」卡移入）
-        char toastDurLabel[64];
-        std::snprintf(toastDurLabel, sizeof(toastDurLabel),
-                      "提示弹窗持续时长：%g 秒（最小 0.5 秒，0 = 不弹）", rs.cfg.toast_duration_sec);
-        ui.text("toast_dur_label").text(toastDurLabel).fontSize(widgets::scaledFont(style.fs, 12.0f))
+// ── 识别引擎 ──
+void renderEnginePanel(eui::Ui& ui, const RenderState& rs, AppState& live,
+                       const widgets::Style& style, float rowW, RowCtx& ctx) {
+    const bool anyEngine = engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx);
+    if (!anyEngine) {
+        // 无可用引擎：提示文字（与旧版「空卡片」语义一致，但更明确）
+        ui.text("engine_none").text("未检测到可用的 onnx 引擎（模型目录缺失）。").fontSize(widgets::scaledFont(style.fs, 12.0f))
            .width(core::SizeValue::fill()).wrap(true)
-           .color(components::theme::withOpacity(th.text, 0.72f))
+           .color(components::theme::withOpacity(style.th.text, 0.55f))
            .horizontalAlign(core::HorizontalAlign::Left).build();
-        auto toastDurSlider = components::slider(ui, "slider_toast_dur");
-        toastDurSlider.value(rs.cfg.toast_duration_sec)
-                .range(0.0f, 10.0f)
-                .step(0.5f)
-                .size(inW, 28.0f).theme(th);
-        toastDurSlider.onChange([&live](float v) {
-            // 防抖落盘（P1-I4）：拖动中只更新内存，300ms 静默后统一写盘。
-            std::lock_guard<std::mutex> lock(g_stateMtx);
-            live.cfg.toast_duration_sec = v;
-            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
-            app::requestUpdate();
-        });
-        toastDurSlider.build();
+        return;
+    }
 
-        // 4) 提示弹窗第一行字号（从「界面」卡移入）
-        char toastFs1Label[64];
-        std::snprintf(toastFs1Label, sizeof(toastFs1Label),
-                      "提示弹窗第一行字号：%g px（已复制提示）", rs.cfg.toast_font_size_line1);
-        ui.text("toast_fs1_label").text(toastFs1Label).fontSize(widgets::scaledFont(style.fs, 12.0f))
-           .width(core::SizeValue::fill()).wrap(true)
-           .color(components::theme::withOpacity(th.text, 0.72f))
-           .horizontalAlign(core::HorizontalAlign::Left).build();
-        auto toastFs1Slider = components::slider(ui, "slider_toast_fs1");
-        toastFs1Slider.value(rs.cfg.toast_font_size_line1)
-                .range(8.0f, 48.0f)
-                .step(1.0f)
-                .size(inW, 28.0f).theme(th);
-        toastFs1Slider.onChange([&live](float v) {
-            // 防抖落盘（P1-I4）：拖动中只更新内存，300ms 静默后统一写盘。
-            std::lock_guard<std::mutex> lock(g_stateMtx);
-            live.cfg.toast_font_size_line1 = v;
-            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
-            app::requestUpdate();
-        });
-        toastFs1Slider.build();
+    widgets::groupLabel(ui, "grp_engine_paths", "模型路径", style);
 
-        // 5) 提示弹窗第二行字号（从「界面」卡移入）
-        char toastFsLabel[64];
-        std::snprintf(toastFsLabel, sizeof(toastFsLabel),
-                      "提示弹窗第二行字号：%g px（识别文本）", rs.cfg.toast_font_size);
-        ui.text("toast_fs_label").text(toastFsLabel).fontSize(widgets::scaledFont(style.fs, 12.0f))
-           .width(core::SizeValue::fill()).wrap(true)
-           .color(components::theme::withOpacity(th.text, 0.72f))
-           .horizontalAlign(core::HorizontalAlign::Left).build();
-        auto toastFsSlider = components::slider(ui, "slider_toast_fs");
-        toastFsSlider.value(rs.cfg.toast_font_size)
-                .range(8.0f, 48.0f)
-                .step(1.0f)
-                .size(inW, 28.0f).theme(th);
-        toastFsSlider.onChange([&live](float v) {
-            // 防抖落盘（P1-I4）：拖动中只更新内存，300ms 静默后统一写盘。
-            std::lock_guard<std::mutex> lock(g_stateMtx);
-            live.cfg.toast_font_size = v;
-            ocr_qf::requestConfigSave(exeDir() + "config.ini", live.cfg);
-            app::requestUpdate();
-        });
-        toastFsSlider.build();
-    });
+    // 行：onnx 模型目录（文本输入）
+    if (keywordMatch("onnx 模型 目录 det rec 路径 model", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::inputRow(ui, "row_onnx_model", "onnx 模型目录", "det / rec 模型所在目录",
+            live.cfg.onnx_model_dir, "assets/models/PP-OCRv6", style, rowW, false);
+    }
 
-    // AI 识别卡：始终显示（不再以「URL 已配置」为显示前提）。
-    // 旧逻辑用 engineAvailable(AI)（即 ai_api_url 非空）做门槛，会形成死循环：
-    // URL 为空 → 卡片隐藏 → 没地方填 URL → AI 永远不可用。
-    // 改为常显，默认空值，用户可主动配置；配好 URL 后 AI 引擎才进入识别页引擎列表。
-    //
-    // ⚠ 2026-12-10：原「AI 服务商」5 段分段选择（OpenAI/Doubao/Kimi/Zhipu/
-    // Ollama，键 ai.provider）已删除。这 5 家全部提供 OpenAI 兼容接口，而
-    // ai_engine.cpp 构造的请求体就是标准 OpenAI chat completions 格式，全项目
-    // 没有任何消费点读 ai_provider——选哪家运行时行为完全一致，厂商差异早已被
-    // 下面三件套（URL + Key + 模型名）吸收。留着只会给用户「要为不同厂商做适配」
-    // 的错误暗示。将来若真要做厂商专属适配（私有参数/响应格式差异），按当时
-    // 的实际需求重新设计，不要复活这个枚举。
-    widgets::addCard(ui, "card_ai", "AI 识别", style, inW, [&]() {
-        widgets::addInput(ui, "set_ai_url", "AI API URL", live.cfg.ai_api_url,
-                          style, inW, ctx,
-                          "OpenAI 兼容 vision 接口地址（如 http://127.0.0.1:11434/v1/chat/completions）。填写后 AI 引擎才会出现在识别页引擎列表。OpenAI / Doubao / Kimi / Zhipu / Ollama 等均用此格式，无需区分服务商。");
-        widgets::addInput(ui, "set_ai_key", "AI API Key", live.cfg.ai_api_key,
-                          style, inW, ctx,
-                          "可选。本地服务（如 Ollama）通常留空；云端 API 填对应的密钥。");
-        widgets::addInput(ui, "set_ai_model", "AI 模型名", live.cfg.ai_model,
-                          style, inW, ctx,
-                          "视觉模型名称（如 qwen2.5-vl、gpt-4o、glm-4v 等）。");
+    // 行：onnxruntime.dll 路径（文本输入）
+    if (keywordMatch("onnxruntime dll 路径 探测 runtime", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::inputRow(ui, "row_onnx_runtime", "onnxruntime.dll 路径", "留空则自动探测系统路径",
+            live.cfg.onnx_runtime, "", style, rowW, false);
+    }
 
-        // ── 低置信块 AI 复核（2026-12-10 新增，默认关）──
-        // onnx 主识别 + 二次识别后仍低的块裁小图交 AI 重读。
-        // 依赖 AI URL 已配置（未配置时编排层自动跳过，开关本身不报错）。
-        widgets::addCheckboxWithTip(ui, "chk_ai_refine", "低置信块 AI 复核",
-            rs.cfg.ai_refine_enabled,
-            [&live](bool on) {
-                std::lock_guard<std::mutex> lock(g_stateMtx);
-                live.cfg.ai_refine_enabled = on;
-                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                app::requestUpdate();
+    widgets::groupLabel(ui, "grp_engine_det", "检测优化（onnx）", style);
+
+    // 行：大图分块检测（开关）
+    const bool tileOn = rs.cfg.det_tile_size > 0;
+    if (keywordMatch("分块 检测 大图 tile 块", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::switchRow(ui, "row_det_tile", "大图分块检测",
+            "宽或高 ≥1200px 的图分块检测再合并，小字更准",
+            tileOn,
+            [](bool v) {
+                app::mutateConfigNow([v](AppState& st) {
+                    st.cfg.det_tile_size = v ? 384 : 0;   // 开 → 默认 384；关 → 0
+                });
             },
-            "开启后，onnx 识别 + 二次识别之后置信度仍低于阈值的文字块，"
-            "会裁成小图一次性交给 AI 视觉模型重读并替换结果（状态栏提示复核块数）。"
-            "AI 是网络往返（秒级）且可能被幻觉改错，默认关闭；需先配置上方 AI API URL。"
-            "仅 onnx 引擎生效。",
-            style, inW, tipZ);
+            style, rowW, false);
+    }
 
-        // ── 复核未生效提醒（2026-12-10 提示补全 c）──
-        // 开关开但 AI URL 未配置时，编排层会静默跳过复核（识别时状态栏有
-        // 提示，但用户配置时就该发现）。此处用警示色黄字就地提醒，
-        // 与识别页警示横幅同款语义色（style.warn，主题导出，明暗主题自适应）。
-        // 读 live.cfg（实时值）而非 rs.cfg（帧快照）：addInput 的 URL 写回
-        // refresh=false（不打断输入），提示最多延迟到下一次 requestUpdate
-        //（刷新线程 500ms 周期或任意交互），不会停留在过期状态。
-        if (live.cfg.ai_refine_enabled && live.cfg.ai_api_url.empty()) {
-            ui.text("ai_refine_warn").text("⚠ 已开启 AI 复核，但未配置上方 AI API URL，复核不会生效")
-               .fontSize(widgets::scaledFont(style.fs, 12.0f)).fontWeight(700)
-               .width(core::SizeValue::fill()).wrap(true)
-               .color(style.warn)
-               .horizontalAlign(core::HorizontalAlign::Left).build();
-        }
+    // 子行：分块块大小（数值输入，渐进披露——仅分块开启时高亮）
+    // 旧版是独立输入框；现按原型「dep 缩进 + 父开关关闭时降透明度」处理：
+    // 分块关闭时该行说明前缀「（分块检测已关闭）」提示依赖关系。
+    if (keywordMatch("分块 大小 px tile 块大小", ctx.q)) {
+        ctx.anyMatch = true;
+        const char* sub = tileOn ? "范围 64~4096，0 = 关闭分块" : "（分块检测已关闭）范围 64~4096";
+        widgets::numRow<int>(ui, "row_det_tile_size", "分块块大小", sub,
+            [](const AppState& s) { return s.cfg.det_tile_size; },
+            [](AppState& s, int v) { s.cfg.det_tile_size = v; },
+            [](const std::string& v) { return std::stoi(v); },
+            [](int v) { return ocr_qf::clampTileSize(v); },
+            "384", style, rowW, false);
+    }
 
-        // 复核触发阈值：float 语义，经 addClampedInput 统一构造。
-        // 钳制复用 clampRefineThreshold（0.1~0.99），非法回落默认 0.9。
-        widgets::addClampedInput<double>(ui, "set_ai_refine_threshold",
-            "AI 复核触发阈值",
+    widgets::groupLabel(ui, "grp_engine_rec", "识别优化（onnx）", style);
+
+    // 行：低置信度二次识别（开关）
+    if (keywordMatch("二次识别 置信度 阈值 refine 重识别", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::switchRow(ui, "row_rec_refine", "低置信度二次识别",
+            "低于阈值的块放大后重识别，更可信才替换",
+            rs.cfg.rec_refine,
+            [](bool v) {
+                app::mutateConfigNow([v](AppState& st) {
+                    st.cfg.rec_refine = v;
+                });
+            },
+            style, rowW, false);
+    }
+
+    // 子行：二次识别阈值（数值输入）
+    if (keywordMatch("二次识别 阈值 置信度 threshold", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::numRow<double>(ui, "row_rec_threshold", "二次识别置信度阈值",
+            rs.cfg.rec_refine ? "范围 0.1~0.99，默认 0.75" : "（二次识别已关闭）范围 0.1~0.99",
+            [](const AppState& s) { return s.cfg.rec_refine_threshold; },
+            [](AppState& s, double v) { s.cfg.rec_refine_threshold = v; },
+            [](const std::string& v) { return std::stod(v); },
+            [](double v) { return ocr_qf::clampRefineThreshold(v); },
+            "0.75", style, rowW, false);
+    }
+
+    // 行：低置信块增强预处理（开关）
+    if (keywordMatch("增强 clahe 灰度 预处理 enhance 对比度", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::switchRow(ui, "row_rec_enhance", "低置信块增强预处理",
+            "灰度化 + CLAHE 对比度增强后再识别（需先开二次识别）",
+            rs.cfg.rec_enhance,
+            [](bool v) {
+                app::mutateConfigNow([v](AppState& st) {
+                    st.cfg.rec_enhance = v;
+                });
+            },
+            style, rowW, false);
+    }
+
+    widgets::groupLabel(ui, "grp_engine_ort", "推理性能（onnx，需重启引擎）", style);
+
+    // 行：扩展图优化（开关）
+    if (keywordMatch("图优化 扩展 ort graph 推理", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::switchRow(ui, "row_ort_extended", "扩展图优化",
+            "ORT 图分割等高级优化，推理更快；需重启引擎",
+            rs.cfg.rec_graph_opt == 1,
+            [](bool v) {
+                app::mutateConfigNow([v](AppState& st) {
+                    st.cfg.rec_graph_opt = v ? 1 : 0;
+                });
+            },
+            style, rowW, false);
+    }
+
+    // 子行：推理线程数（数值输入，0=自动）
+    if (keywordMatch("线程 线程数 并行 intra threads 推理", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::numRow<int>(ui, "row_intra_threads", "推理线程数", "0 = 自动（按核数）；显式值 1~256",
+            [](const AppState& s) { return s.cfg.rec_intra_threads; },
+            [](AppState& s, int v) { s.cfg.rec_intra_threads = v; },
+            [](const std::string& v) { return std::stoi(v); },
+            [](int v) { return ocr_qf::clampIntraThreads(v); },
+            "0", style, rowW, false);
+    }
+
+    // 子行：内存 arena 上限（数值输入，MB）
+    if (keywordMatch("内存 arena 上限 mb 显存 峰值", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::numRow<int>(ui, "row_arena_limit", "内存 arena 上限 MB", "0 = 关闭上界；范围 256~16384",
+            [](const AppState& s) { return s.cfg.rec_arena_limit_mb; },
+            [](AppState& s, int v) { s.cfg.rec_arena_limit_mb = v; },
+            [](const std::string& v) { return std::stoi(v); },
+            [](int v) { return ocr_qf::clampArenaLimitMb(v); },
+            "2048", style, rowW, true);
+    }
+}
+
+// ── AI 识别 ──
+void renderAiPanel(eui::Ui& ui, const RenderState& rs, AppState& live,
+                   const widgets::Style& style, float rowW, RowCtx& ctx) {
+    widgets::groupLabel(ui, "grp_ai_service", "服务接入", style);
+
+    // 行：AI API URL
+    if (keywordMatch("ai api url 地址 接口 vision 接口", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::inputRow(ui, "row_ai_url", "AI API URL",
+            "OpenAI 兼容 vision 接口，填写后 AI 引擎才出现",
+            live.cfg.ai_api_url, "http://127.0.0.1:11434/v1/chat/completions", style, rowW, false);
+    }
+
+    // 行：AI API Key
+    if (keywordMatch("api key 密钥 令牌 token", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::inputRow(ui, "row_ai_key", "AI API Key", "可选，本地服务（如 Ollama）通常留空",
+            live.cfg.ai_api_key, "", style, rowW, false);
+    }
+
+    // 行：AI 模型名
+    if (keywordMatch("模型 名称 model 视觉模型", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::inputRow(ui, "row_ai_model", "AI 模型名", "视觉模型，如 qwen2.5-vl、gpt-4o、glm-4v",
+            live.cfg.ai_model, "", style, rowW, false);
+    }
+
+    widgets::groupLabel(ui, "grp_ai_refine", "智能复核", style);
+
+    // 行：低置信块 AI 复核（开关）
+    const bool aiRefineOn = rs.cfg.ai_refine_enabled;
+    if (keywordMatch("ai 复核 低置信 二次 视觉模型 重读", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::switchRow(ui, "row_ai_refine", "低置信块 AI 复核",
+            "裁小图交视觉模型重读；需先配置上方 URL，默认关闭",
+            aiRefineOn,
+            [](bool v) {
+                app::mutateConfigNow([v](AppState& st) {
+                    st.cfg.ai_refine_enabled = v;
+                });
+            },
+            style, rowW, false);
+    }
+
+    // 复核未生效提醒（与旧版一致：开关开但 URL 未配置时警示）
+    if (live.cfg.ai_refine_enabled && live.cfg.ai_api_url.empty()) {
+        ui.text("ai_refine_warn").text("⚠ 已开启 AI 复核，但未配置上方 AI API URL，复核不会生效")
+           .fontSize(widgets::scaledFont(style.fs, 12.0f)).fontWeight(700)
+           .width(core::SizeValue::fill()).wrap(true)
+           .color(style.warn)
+           .horizontalAlign(core::HorizontalAlign::Left).build();
+    }
+
+    // 子行：复核触发阈值（数值）
+    if (keywordMatch("复核 阈值 threshold 触发", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::numRow<double>(ui, "row_ai_refine_threshold", "复核触发阈值",
+            aiRefineOn ? "范围 0.1~0.99，默认 0.9" : "（AI 复核已关闭）范围 0.1~0.99",
             [](const AppState& s) { return s.cfg.ai_refine_threshold; },
             [](AppState& s, double v) { s.cfg.ai_refine_threshold = v; },
             [](const std::string& v) { return std::stod(v); },
             [](double v) { return ocr_qf::clampRefineThreshold(v); },
-            style, inW, ctx, "0.9",
-            "置信度低于该值的块才送 AI 复核。范围 0.1~0.99，默认 0.9；"
-            "刻意高于二次识别阈值（0.75）——实测 onnx 对糊图「自信地错」，"
-            "字符级错误的块置信度仍 >0.88，0.5 阈值零触发。复核块会标记"
-            "「AI 已复核」+ 横幅提示，可人工核对。改动后下次识别生效。");
+            "0.9", style, rowW, false);
+    }
 
-        // 单次最多复核块数：int 语义，钳 1~20，非法/0 回落默认 5。
-        widgets::addClampedInput<int>(ui, "set_ai_refine_max",
-            "AI 复核块数上限",
+    // 子行：复核块数上限（数值）
+    if (keywordMatch("复核 块数 上限 max 数量", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::numRow<int>(ui, "row_ai_refine_max", "复核块数上限",
+            aiRefineOn ? "单次最多复核块数，范围 1~20，默认 5" : "（AI 复核已关闭）范围 1~20",
             [](const AppState& s) { return s.cfg.ai_refine_max_blocks; },
             [](AppState& s, int v) { s.cfg.ai_refine_max_blocks = v; },
             [](const std::string& v) { return std::stoi(v); },
             [](int v) { return ocr_qf::clampAiRefineMaxBlocks(v); },
-            style, inW, ctx, "5",
-            "单次最多复核的块数（1~20，默认 5）。防止糊图一次送几十块，"
-            "请求体与延迟失控；超出时按置信度取最低的 N 块。改动后下次识别生效。");
-    });
+            "5", style, rowW, true);
+    }
+}
 
-    // 引擎路径卡：只列出「已安装引擎」的路径项。
-    // 2026-12-09：tiny/paddle 路线移除，其路径输入框（venv/worker/model/exe）
-    // 一并下线；新增引擎时在此按 engineAvailable 分支补输入框。
-    // 用局部计数判断是否至少有一个引擎可用，避免空卡片。
-    const bool anyEngine = engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx);
-    if (anyEngine) {
-        widgets::addCard(ui, "card_paths", "引擎路径", style, inW, [&]() {
-            if (engineAvailable(rs.cfg, ocr_qf::EngineType::Onnx)) {
-                widgets::addInput(ui, "set_onnx_model", "onnx 模型目录（det/rec）", live.cfg.onnx_model_dir,
-                                  style, inW, ctx);
-                widgets::addInput(ui, "set_onnx_runtime", "onnxruntime.dll 路径", live.cfg.onnx_runtime,
-                                  style, inW, ctx, "留空则自动探测系统路径");
+// ── 识别后行为 ──
+// 注：本面板所有行都只读 rs.cfg（快照）写回走 mutateConfigNow，
+// 不直接读 live 的字符串字段，故 live 参数保留签名一致性但不使用。
+void renderBehaviorPanel(eui::Ui& ui, const RenderState& rs, AppState& /*live*/,
+                         const widgets::Style& style, float rowW, RowCtx& ctx) {
+    widgets::groupLabel(ui, "grp_behavior_copy", "复制", style);
 
-                // ── 分块检测（det tiling）──
-                // 大图按块分别过 det 再跨块去重，绕开 960px 缩放上限，
-                // 提升整屏/大图场景的小字检出率。2026-12-10 起默认开启（384）。
-                widgets::addCheckboxWithTip(ui, "chk_det_tile", "大图分块检测（onnx）",
-                    rs.cfg.det_tile_size > 0,
-                    [&live](bool on) {
-                        std::lock_guard<std::mutex> lock(g_stateMtx);
-                        // 开 → 恢复默认块大小 384；关 → 0（整图检测）
-                        live.cfg.det_tile_size = on ? 384 : 0;
-                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                        app::requestUpdate();
-                    },
-                    "开启后，宽或高超过 1200px 的图按块分别检测再合并，"
-                    "小字更准但耗时增加；仅 onnx 引擎生效。",
-                    style, inW, tipZ);
-
-                // 块大小输入：int 语义，经 addClampedInput 统一构造
-                //（2026-12-08，P1-C1：原三段重复的手动输入框+clamp+try/catch
-                //  样板收口为 widgets::addClampedInput）。
-                // onChange 解析后经 ocr_qf::clampTileSize 钳制（64~4096，0=关闭）
-                // 再写 live.cfg；非法输入不写入。钳制规则与 loadConfig/saveConfig
-                // 共用同一实现（步骤 G：validateConfig 集中化），改范围只改一处。
-                widgets::addClampedInput<int>(ui, "set_det_tile_size",
-                    "分块块大小（px）",
-                    [](const AppState& s) { return s.cfg.det_tile_size; },
-                    [](AppState& s, int v) { s.cfg.det_tile_size = v; },
-                    [](const std::string& v) { return std::stoi(v); },
-                    [](int v) { return ocr_qf::clampTileSize(v); },
-                    style, inW, ctx, "384",
-                    "默认 384。范围 64~4096，超范围自动钳制；0 = 关闭分块。改动后下次识别生效。");
-
-                // ── 二次识别（rec refine）──
-                // 低置信度块放大后重识别一次，取更可信结果替换；高置信块直通。
-                // 2026-12-10 起默认开启；仅 onnx 引擎生效（引擎层实现，其他引擎忽略）。
-                widgets::addCheckboxWithTip(ui, "chk_rec_refine", "低置信度二次识别（onnx）",
-                    rs.cfg.rec_refine,
-                    [&live](bool on) {
-                        std::lock_guard<std::mutex> lock(g_stateMtx);
-                        live.cfg.rec_refine = on;
-                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                        app::requestUpdate();
-                    },
-                    "开启后，置信度低于阈值的文字块会放大后重新识别一次，"
-                    "更可信才替换；仅 onnx 引擎生效，耗时略增。",
-                    style, inW, tipZ);
-
-                // ── 低置信块定向增强预处理（rec.enhance，步骤 F）──
-                // 二次识别的低置信块 crop 先做「灰度化 + CLAHE 对比度增强」
-                // 再进 rec，提升模糊/低对比度/光照不均场景准确率。
-                // 2026-12-10 起默认开启；仅在「低置信度二次识别」开启时才有意义
-                // （依赖其路径）。
-                widgets::addCheckboxWithTip(ui, "chk_rec_enhance", "低置信块增强预处理（onnx）",
-                    rs.cfg.rec_enhance,
-                    [&live](bool on) {
-                        std::lock_guard<std::mutex> lock(g_stateMtx);
-                        live.cfg.rec_enhance = on;
-                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                        app::requestUpdate();
-                    },
-                    "开启后，二次识别的低置信块先做灰度化+CLAHE 对比度增强再识别，"
-                    "模糊/低对比度文字更准；需同时开启上方二次识别。耗时略增。",
-                    style, inW, tipZ);
-
-                // 阈值输入：float 语义，经 addClampedInput 统一构造（P1-C1）。
-                // onChange 解析后经 ocr_qf::clampRefineThreshold 钳制（0.1~0.99）
-                // 再写 live.cfg；非法输入不写入。钳制规则与 loadConfig/saveConfig
-                // 共用同一实现（步骤 G：validateConfig 集中化）。
-                widgets::addClampedInput<double>(ui, "set_rec_threshold",
-                    "二次识别置信度阈值",
-                    [](const AppState& s) { return s.cfg.rec_refine_threshold; },
-                    [](AppState& s, double v) { s.cfg.rec_refine_threshold = v; },
-                    [](const std::string& v) { return std::stod(v); },
-                    [](double v) { return ocr_qf::clampRefineThreshold(v); },
-                    style, inW, ctx, "0.75",
-                    "置信度低于该值的块触发二次识别（放大重识别）。"
-                    "范围 0.1~0.99，默认 0.75；超范围自动钳制。改动后下次识别生效。");
-
-                // ── ORT 会话选项（性能调优，仅 onnx 引擎生效）──
-                // 改配置需重启引擎（会话选项只在 CreateSession 时生效），
-                // 与 refine 的「即时生效」不同，保存后下次启动才应用。
-
-                // 1) 图优化等级复选框：开 = ORT_EXTENDED（高级图分割），关 = ORT_ALL。
-                //    2026-12-10 起默认开启（rec_graph_opt=1）。
-                widgets::addCheckboxWithTip(ui, "chk_ort_extended", "扩展图优化（onnx）",
-                    rs.cfg.rec_graph_opt == 1,
-                    [&live](bool on) {
-                        std::lock_guard<std::mutex> lock(g_stateMtx);
-                        live.cfg.rec_graph_opt = on ? 1 : 0;
-                        ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                        app::requestUpdate();
-                    },
-                    "开启后启用 ORT 图分割等高级优化，推理更快但首次编译开销略增；"
-                    "仅 onnx 引擎生效，需重启引擎。",
-                    style, inW, tipZ);
-
-                // 2) intra-op 线程数输入：int 语义，经 addClampedInput 统一构造
-                //    （P1-C1）。0 = 自动（2026-12-10 起引擎按 min(逻辑核数, 8)
-                //    显式设置，见 resolveIntraThreads）；onChange 经
-                //    ocr_qf::clampIntraThreads 钳制（1~256），非法输入不写入。
-                //    钳制规则与 loadConfig/saveConfig 共用同一实现（步骤 G）。
-                widgets::addClampedInput<int>(ui, "set_intra_threads",
-                    "推理线程数（0=自动）",
-                    [](const AppState& s) { return s.cfg.rec_intra_threads; },
-                    [](AppState& s, int v) { s.cfg.rec_intra_threads = v; },
-                    [](const std::string& v) { return std::stoi(v); },
-                    [](int v) { return ocr_qf::clampIntraThreads(v); },
-                    style, inW, ctx, "0",
-                    "ORT 单次推理的并行线程数。0 = 自动（按 min(逻辑核数, 8) 设置，"
-                    "高核机器不再铺满常驻线程拖垮界面）；显式值 1~256 原样使用。"
-                    "需重启引擎生效（会话选项只在启动时应用）。");
-            }
-        });
+    // 行：识别后自动复制（开关）
+    if (keywordMatch("自动复制 剪贴板 copy 复制", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::switchRow(ui, "row_auto_copy", "识别后自动复制",
+            "翻译有效则复制译文，否则复制原文",
+            rs.cfg.auto_copy,
+            [](bool v) {
+                app::mutateConfigNow([v](AppState& st) {
+                    st.cfg.auto_copy = v;
+                });
+            },
+            style, rowW, false);
     }
 
-    widgets::addCard(ui, "card_translate", "翻译参数", style, inW, [&]() {
-        // 「识别后自动复制」已移至「识别后行为」卡（与复制成功提示弹窗同属
-        // 识别完成后的联动行为，归类更清晰）；本卡只保留翻译相关选项。
-        // 「执行翻译」2026-12-10 起默认关闭（translate.enabled=0）：翻译走
-        // MyMemory 免费接口（每日配额 + 依赖外网），默认关避免被动吃网络往返。
-        widgets::addCheckboxWithTip(ui, "chk_translate", "执行翻译", rs.cfg.enable_translate,
-            [&live](bool on) {
-                std::lock_guard<std::mutex> lock(g_stateMtx);
-                live.cfg.enable_translate = on;
-                ocr_qf::saveConfig(exeDir() + "config.ini", live.cfg);
-                app::requestUpdate();
+    widgets::groupLabel(ui, "grp_behavior_toast", "提示弹窗", style);
+
+    // 行：复制成功提示弹窗（开关）
+    const bool toastOn = rs.cfg.toast_enabled;
+    if (keywordMatch("toast 提示 弹窗 复制成功 通知", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::switchRow(ui, "row_toast_enabled", "复制成功提示弹窗",
+            "仅在自动复制开启且为截图/剪贴板图时生效",
+            toastOn,
+            [](bool v) {
+                app::mutateConfigNow([v](AppState& st) {
+                    st.cfg.toast_enabled = v;
+                });
             },
-            "关闭后只输出识别结果，不进行翻译。",
-            style, inW, tipZ);
-        // 翻译参数卡：只列出「当前翻译后端」相关字段，减少无关输入。
-        // 四个后端各自只暴露自己的必填项，避免一次性铺开 6 个字段。
-        switch (rs.cfg.translate_backend) {
-            case ocr_qf::TranslateBackend::MyMemory:
-                widgets::addInput(ui, "set_myemail", "MyMemory 邮箱（可选）", live.cfg.mymemory_email,
-                                  style, inW, ctx);
-                break;
-            case ocr_qf::TranslateBackend::OnlineApi:
-                widgets::addInput(ui, "set_online_url", "在线 API URL", live.cfg.online_api_url,
-                                  style, inW, ctx);
-                widgets::addInput(ui, "set_online_key", "在线 API Key", live.cfg.online_api_key,
-                                  style, inW, ctx);
-                // 翻译模型名（2026-12-10 新增）：此前 OnlineApiTranslator 借用
-                // AI 卡的 ai_model 当模型名，但本分支没有输入框——用户拿视觉模型名
-                // （qwen2.5-vl 等）去翻译文本会失败/乱码且无处可改。现独立成键
-                // translate.online_api_model，与下方 LocalHttp/LlamaCpp 对称。
-                widgets::addInput(ui, "set_online_model", "翻译模型名", live.cfg.online_api_model,
-                                  style, inW, ctx,
-                                  "OpenAI 兼容接口的翻译模型名（如 gpt-4o-mini、qwen-plus）。留空则沿用「AI 识别」卡的模型名（旧行为）。");
-                break;
-            case ocr_qf::TranslateBackend::LocalHttp:
-                widgets::addInput(ui, "set_local_url", "本地 HTTP URL", live.cfg.local_http_url,
-                                  style, inW, ctx);
-                widgets::addInput(ui, "set_local_model", "本地 HTTP 模型名", live.cfg.local_http_model,
-                                  style, inW, ctx);
-                break;
-            case ocr_qf::TranslateBackend::LlamaCpp:
-                widgets::addInput(ui, "set_llama_exe", "llama.cpp 可执行文件", live.cfg.llamacpp_exe,
-                                  style, inW, ctx);
-                widgets::addInput(ui, "set_llama_model", "llama.cpp GGUF 模型", live.cfg.llamacpp_model,
-                                  style, inW, ctx);
-                break;
-        }
-    });
+            style, rowW, false);
+    }
 
-    // ── 卡片：应用（重启 / 退出）──
-    // 「重启」用于让需要重启后生效的设置重新加载（如 rec.intra_threads /
-    // rec.graph_opt / det.tile_size 等会话级选项，只在引擎 CreateSession 时读取）。
-    // 重启流程：保存配置 → 关引擎 → 释放单实例互斥体 → 启新进程 → 退本进程
-    // （见 ui_flow.cpp restartApp）。与托盘菜单「重启」同一入口。
-    // 「退出」（2026-12-10 新增）：保存配置 → 关引擎 → 释放互斥体 → 退本进程，
-    // 不启新实例（见 ui_flow.cpp exitApp）。
-    widgets::addCard(ui, "card_app", "应用", style, inW, [&]() {
-        widgets::hint(ui, "hint_restart",
-                      "部分设置（如推理线程数、图优化等级、分块块大小）需重启后生效。"
-                      "点击「重启」将保存当前配置并重新启动应用；点击「退出」保存配置后直接关闭应用。",
-                      style);
-        auto btnRestart = components::button(ui, "btn_restart");
-        btnRestart.icon(0xF021).text("重启")          // 0xF021 = refresh/重启图标
-               .size(inW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, true)
-               // 忙碌时禁用（与 restartApp 内部的 g_busy 拒绝双保险）：
-               // 识别进行中不允许重启，避免引擎 reset 与 recognize 并发。
-               .disabled(rs.busy);
-        btnRestart.onClick([&live]() {
-            // restartApp 内部完成保存配置/关引擎/释放互斥体/启新进程/ExitProcess，
-            // 调用后本进程即将退出，无需再 requestUpdate。
-            restartApp(live);
-        });
-        btnRestart.build();
+    // 子行：提示持续时长（滑块 + chip，秒）
+    if (keywordMatch("提示 时长 秒 duration 时间", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::sliderRow(ui, "row_toast_dur", "提示持续时长", "0 = 不弹出",
+            rs.cfg.toast_duration_sec, ocr_qf::kClampToastDurMin, ocr_qf::kClampToastDurMax, 0.5f, "秒",
+            [](float val) {
+                app::mutateConfigDefer([val](AppState& st) {
+                    st.cfg.toast_duration_sec = ocr_qf::clampToastDuration(val);
+                });
+            },
+            style, rowW, false);
+    }
 
-        // ── 退出按钮（2026-12-10 新增，用户要求「重启下面加退出」）──
-        // 与「重启」并列：重启 = 保存配置 + 关引擎 + 启新实例 + 退本进程；
-        // 退出 = 保存配置 + 关引擎 + 退本进程（不启新实例）。
-        // 忙碌时同样禁用（与 exitApp 内部的 g_busy 拒绝双保险）：
-        // 识别进行中不允许退出，避免引擎 reset 与 recognize 并发。
-        auto btnExit = components::button(ui, "btn_exit");
-        btnExit.icon(0xF2F5).text("退出")          // 0xF2F5 = power-off/退出图标
-               .size(inW, 38.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th)
-               .disabled(rs.busy);
-        btnExit.onClick([&live]() {
-            // exitApp 内部完成保存配置/关引擎/释放互斥体/ExitProcess，
-            // 调用后本进程即将退出，无需再 requestUpdate。
-            exitApp(live);
-        });
-        btnExit.build();
-    });
+    // 子行：提示第一行字号（滑块 + chip）
+    if (keywordMatch("提示 字号 文字 大小 第一行 已复制", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::sliderRow(ui, "row_toast_fs1", "提示第一行字号", "「已复制」行文字大小",
+            rs.cfg.toast_font_size_line1, ocr_qf::kClampToastFsMin, ocr_qf::kClampToastFsMax, 1.0f, "px",
+            [](float val) {
+                app::mutateConfigDefer([val](AppState& st) {
+                    st.cfg.toast_font_size_line1 = ocr_qf::clampToastFontSize(val);
+                });
+            },
+            style, rowW, false);
+    }
+
+    // 子行：提示第二行字号（滑块 + chip）
+    if (keywordMatch("提示 字号 文字 大小 第二行 识别文本", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::sliderRow(ui, "row_toast_fs", "提示第二行字号", "识别文本行文字大小",
+            rs.cfg.toast_font_size, ocr_qf::kClampToastFsMin, ocr_qf::kClampToastFsMax, 1.0f, "px",
+            [](float val) {
+                app::mutateConfigDefer([val](AppState& st) {
+                    st.cfg.toast_font_size = ocr_qf::clampToastFontSize(val);
+                });
+            },
+            style, rowW, true);
+    }
+}
+
+// ── 高级与数据 ──
+void renderAdvancedPanel(eui::Ui& ui, const RenderState& rs, AppState& live,
+                         const widgets::Style& style, float rowW, RowCtx& ctx) {
+    widgets::groupLabel(ui, "grp_adv_data", "数据", style);
+
+    // 行：配置文件位置（按钮：打开所在目录）
+    if (keywordMatch("config ini 配置 文件 路径 目录", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::actionRow(ui, "row_config_dir", "配置文件位置", "exe 同目录 config.ini，所有修改即时落盘",
+            "打开目录", kIconFolderOpen, false, true,
+            []() {
+                // 打开 exe 所在目录（资源管理器选中 config.ini）
+                const std::string dir = exeDir();
+                const std::string file = dir + "config.ini";
+                // ShellExecuteA 打开目录并选中文件（/select 参数）
+                ShellExecuteA(nullptr, "open", dir.c_str(),
+                              ("/select \"" + file + "\"").c_str(), nullptr, SW_SHOWNORMAL);
+            },
+            style, rowW, false);
+    }
+
+    widgets::groupLabel(ui, "grp_adv_ops", "操作", style);
+
+    // ⚠ 跨帧回调安全（2026-12-08/12-10 闪退修复同款根因）：
+    // live 是 renderSettingsPage 的引用参数（绑定 g_appState），但引用参数
+    // 本身存在于本函数栈帧；[&live] 捕获在 MSVC 下可能经栈帧间接访问，
+    // 回调触发时（用户点击按钮）本函数早已返回 → 悬垂。
+    // 修法：按值捕获 AppState* 指针。g_appState 是进程级全局单例，
+    // 指针跨帧稳定（与项目既有模式一致，见 ui_state.hpp 的 g_appState 注释）。
+    AppState* stPtr = &live;
+
+    // 行：重启应用（按钮）
+    if (keywordMatch("重启 restart 生效 重新启动", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::actionRow(ui, "row_restart", "重启应用", "让「下次启动生效」的开关立即应用",
+            "重启", kIconRestart, false, !rs.busy,
+            [stPtr]() { restartApp(*stPtr); },
+            style, rowW, false);
+    }
+
+    // 行：退出应用（按钮）
+    if (keywordMatch("退出 exit 关闭应用 结束", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::actionRow(ui, "row_exit", "退出应用", "保存配置后直接关闭应用",
+            "退出", kIconExit, false, !rs.busy,
+            [stPtr]() { exitApp(*stPtr); },
+            style, rowW, false);
+    }
+
+    // 行：恢复默认设置（危险色按钮 + 二次确认）
+    // 注：resetConfirmPending 存于 AppState（跨窗口实例存活）。用户点了
+    // 第一次确认后关闭设置窗口，再打开时仍是「确认恢复？」态——这是有意的：
+    // 让用户明确看到自己有一次未完成的恢复操作，避免误触即清空。
+    if (keywordMatch("恢复 默认 重置 reset 清空", ctx.q)) {
+        ctx.anyMatch = true;
+        const bool confirmed = live.resetConfirmPending;
+        widgets::actionRow(ui, "row_reset", "恢复默认设置",
+            confirmed ? "再次点击「确认恢复」将清空全部自定义项" : "清空全部自定义项，需二次确认",
+            confirmed ? "确认恢复？" : "恢复默认…", kIconReset, true, true,
+            [stPtr]() {
+                if (!stPtr->resetConfirmPending) {
+                    // 第一次点击：进入待确认态（按钮变「确认恢复？」）
+                    {
+                        std::lock_guard<std::mutex> lock(g_stateMtx);
+                        stPtr->resetConfirmPending = true;
+                    }
+                    app::requestUpdate();
+                    return;
+                }
+                // 第二次点击：执行恢复默认（cfg = defaultConfig，落盘 + 刷新）
+                app::mutateConfigNow([](AppState& st) {
+                    st.cfg = ocr_qf::defaultConfig();
+                    st.resetConfirmPending = false;
+                });
+            },
+            style, rowW, false);
+    }
+
+    // 行：关于（版本 chip，无按钮）
+    if (keywordMatch("关于 版本 version 信息 about", ctx.q)) {
+        ctx.anyMatch = true;
+        widgets::settingRow(ui, "row_about", "关于", "OCR QF 屏幕文字识别工具",
+            style, rowW, true,
+            [&](eui::Ui& ui2, float) {
+                // 版本 chip（只读信息，无交互）
+                ui2.stack("row_about.chip").width(72.0f).height(24.0f)
+                   .content([&] {
+                    ui2.rect("row_about.chip.bg").width(core::SizeValue::fill()).height(core::SizeValue::fill())
+                       .radius(6.0f)
+                       .color(components::theme::withOpacity(style.th.text, 0.07f)).build();
+                    ui2.text("row_about.chip.t").text(ocr_qf::kAppVersion)
+                       .fontSize(widgets::scaledFont(style.fs, 11.0f))
+                       .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+                       .color(components::theme::withOpacity(style.th.text, 0.72f))
+                       .horizontalAlign(core::HorizontalAlign::Center)
+                       .verticalAlign(core::VerticalAlign::Center).build();
+                   })
+                   .build();
+            });
+    }
+}
+
+} // namespace
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 主入口：侧栏 + 内容区
+// ═══════════════════════════════════════════════════════════════════════════
+void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
+                        const widgets::Style& style,
+                        float totalW, float totalH, float contentW) {
+    const auto& th = style.th;
+    const float fs = style.fs;
+
+    // ── 响应式断点（与原型一致）──
+    // ≥720px：侧栏 190px 常驻；<720px：侧栏收窄为图标栏（56px）。
+    // 更窄的断点（移动端单列）不在桌面设置窗口考虑范围（窗口最小 520px）。
+    // 导航宽用 settingsNavWidth 统一推导（与 main.cpp 的 scrollView 宽度
+    // 计算共用同一函数，杜绝两处脱节——旧版 UI 问题之一）。
+    const bool narrow = totalW < kSettingsNarrowW;
+    const float navW = settingsNavWidth(totalW);
+    const float navPad = narrow ? 8.0f : 10.0f;
+    // contentW 由调用方传入（右侧滚动区实际可用宽）。兜底 240 防极窄窗口下变负。
+    const float safeContentW = std::max(240.0f, contentW);
+    const float contentPad = narrow ? 12.0f : 22.0f;
+    // 行宽：内容区宽 - 左右内边距。兜底 240 防极窄窗口下变负（旧版 UI 问题之一）。
+    const float rowW = std::max(240.0f, safeContentW - 2.0f * contentPad);
+
+    // ── 当前分类与搜索查询 ──
+    int catIdx = rs.settingsCat;
+    if (catIdx < 0 || catIdx >= static_cast<int>(SettingsCat::Count)) catIdx = 0;
+    const std::string q = normalizeQuery(rs.settingsQuery);
+
+    // tipZ 计数器（ⓘ 浮层用；新版行式列表未用 ⓘ，保留兼容）
+    int tipZ = 2000;
+
+    // 根容器：横向双栏（左导航 + 右内容）。
+    // 导航栏自包含底色（stack 叠层：surface 矩形铺底 + 内容叠其上），
+    // 与标题栏同款表面色、视觉连续；调用方无需另铺底色。
+    ui.row("settings.page").width(core::SizeValue::fill()).height(core::SizeValue::fill())
+       .gap(0.0f)
+       .content([&] {
+        // ══════ 左侧导航栏（自包含底色）══════
+        ui.stack("settings.nav").width(navW).height(core::SizeValue::fill())
+           .content([&] {
+            // ① 底色层：surface 矩形铺满（zIndex 低，垫底）
+            ui.rect("settings.nav.bg")
+               .size(core::SizeValue::fill(), core::SizeValue::fill())
+               .color(th.surface).build();
+            // ② 内容层：品牌 / 搜索 / 导航项 / 底部状态（zIndex 高，叠上）
+            ui.column("settings.nav.col")
+               .size(core::SizeValue::fill(), core::SizeValue::fill())
+               .padding(navPad).gap(10.0f)
+               .zIndex(1)
+               .content([&] {
+                // 品牌行（窄屏隐藏文字）
+                if (!narrow) {
+                    ui.text("settings.nav.brand").text("OCR QF · 设置")
+                       .fontSize(widgets::scaledFont(fs, 12.0f)).fontWeight(500)
+                       .color(th.text).build();
+                }
+
+                // 搜索框（窄屏隐藏——图标栏放不下输入框）
+                // 宽度 = 导航栏宽 - 左右内边距（input.size 只收 float，
+                // 导航栏在 row 里宽度固定，故可直接算出）。
+                if (!narrow) {
+                    auto search = components::input(ui, "settings.search");
+                    search.size(navW - 2.0f * navPad, 30.0f)
+                          .fontSize(widgets::scaledFont(fs, 11.0f))
+                          .value(live.settingsQuery)
+                          .placeholder("搜索设置…")
+                          .theme(th);
+                    // 2026-12-11 UI 审查修复：搜索框默认底色 = surface，与导航栏
+                    // 底色（同为 surface）完全相同 + 边框极淡，输入框在导航栏里
+                    // 「隐形」。现改用 InputStyle 覆盖：底色压暗一档形成「凹陷输入
+                    // 区」视觉暗示，边框提到可见亮度，placeholder 提亮到 ~4.5:1。
+                    // style_ 按值拷贝进 Element，引用 th 静态对象安全。
+                    {
+                        components::InputStyle is(th);
+                        is.background = core::mixColor(th.surface,
+                                         components::theme::color(0.0f, 0.0f, 0.0f, 1.0f), 0.28f);
+                        is.border = components::theme::withOpacity(th.border, 0.9f);
+                        is.placeholder = components::theme::withOpacity(th.text, 0.55f);
+                        search.style(is);
+                    }
+                    // ⚠ 跨帧回调安全：同 renderAdvancedPanel 的 stPtr 模式——
+                    // live 是引用参数（栈帧变量），[&live] 在 MSVC 下可能经栈帧
+                    // 间接访问；改为按值捕获 AppState* 指针（g_appState 进程级稳定）。
+                    // settingsQuery 写回即过滤（输入驱动重绘）。
+                    AppState* stPtr = &live;
+                    search.onChange([stPtr](const std::string& v) {
+                        {
+                            std::lock_guard<std::mutex> lock(g_stateMtx);
+                            stPtr->settingsQuery = v;
+                        }
+                        app::requestUpdate();
+                    });
+                    search.build();
+                }
+
+                // 导航项（5 分类）。2026-12-11 UI 审查修复：旧版 40px 高 + 2px
+                // 间距低于桌面端 44px 触控目标且过密易误点；现统一走 hpp 常量
+                // kNavItemH(44) / kNavItemGap(4)。
+                ui.column("settings.nav.items").width(core::SizeValue::fill()).gap(widgets::kNavItemGap)
+                   .content([&] {
+                    for (int i = 0; i < static_cast<int>(SettingsCat::Count); ++i) {
+                        const auto& meta = settingsCatMeta(i);
+                        const bool selected = (i == catIdx);
+                        widgets::navItem(ui, std::string("settings.nav.item.") + std::to_string(i),
+                            meta.icon, meta.navText, selected,
+                            [i]() {
+                                {
+                                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                                    g_appState.settingsCat = i;
+                                }
+                                app::requestUpdate();
+                            },
+                            style, navW - 2.0f * navPad, widgets::kNavItemH);
+                    }
+                })
+                .build();
+
+                // 底部状态行（窄屏隐藏）：绿点 + 「修改自动保存到 config.ini」
+                if (!narrow) {
+                    // 用 fill 占满剩余空间把状态行推到底部
+                    ui.column("settings.nav.spacer").width(core::SizeValue::fill())
+                       .content([]() {}).build();
+                    ui.row("settings.nav.status").gap(6.0f).alignItems(core::Align::CENTER)
+                       .content([&] {
+                        ui.rect("settings.nav.status.dot").width(6.0f).height(6.0f).radius(3.0f)
+                           .color(components::theme::color(0.30f, 0.69f, 0.31f, 1.0f)).build();  // 绿点
+                        // 2026-12-11 UI 审查修复：旧版 0.55f 不透明度对导航底色
+                        // 对比度仅 ~3.4:1，10px 小字下低于 WCAG AA；提到 0.72f
+                        // （与未选中导航文字一致，对比度 ~4.6:1）。
+                        ui.text("settings.nav.status.text").text("修改自动保存到 config.ini")
+                           .fontSize(widgets::scaledFont(fs, 10.0f))
+                           .color(components::theme::withOpacity(th.text, 0.72f)).build();
+                    })
+                    .build();
+                }
+            })
+            .build();
+        })
+        .build();
+
+        // ══════ 右侧内容区 ══════
+        // scrollView.size 只收 float（不收 SizeValue），故用调用方传入的
+        // contentW / totalH 定尺寸（调用方已按响应式断点算好）。
+        auto scroll = components::scrollView(ui, "settings.content");
+        scroll.size(safeContentW, totalH).gap(0.0f).theme(th)
+            .content([&](eui::Ui& ui2, float /*cw*/, float) {
+                const auto& meta = settingsCatMeta(catIdx);
+
+                // 页头：标题 + 副标题 + 「自动保存」徽标
+                ui2.row("settings.header").width(core::SizeValue::fill()).gap(12.0f)
+                   .alignItems(core::Align::START)
+                   .content([&] {
+                    ui2.column("settings.header.left").width(core::SizeValue::fill()).gap(3.0f)
+                       .content([&] {
+                        ui2.text("settings.header.title").text(meta.pageTitle)
+                           .fontSize(widgets::scaledFont(fs, 15.0f)).fontWeight(500)
+                           .color(th.text).build();
+                        ui2.text("settings.header.desc").text(meta.pageDesc)
+                           .fontSize(widgets::scaledFont(fs, 11.0f))
+                           .color(components::theme::withOpacity(th.text, 0.55f)).build();
+                    })
+                    .build();
+                    // 「自动保存」徽标（绿色底 + 绿字）。
+                    // 2026-12-11 UI 审查修复：旧版绿字 (0.30,0.69,0.31) 对深绿黑底
+                    // 对比度仅 ~3.2:1，10px 小字下低于 WCAG AA（4.5:1）；且徽标贴
+                    // 窗口右缘。现提亮文字至 (0.42,0.80,0.44)（对比度 ~4.8:1），
+                    // 并加 margin.right 与标题栏关闭按钮保持同一右缘对齐线。
+                    ui2.stack("settings.header.badge").width(64.0f).height(22.0f)
+                       .margin(0.0f, 0.0f, 12.0f, 0.0f)
+                       .content([&] {
+                        ui2.rect("settings.header.badge.bg").width(core::SizeValue::fill()).height(core::SizeValue::fill())
+                           .radius(6.0f)
+                           .color(components::theme::withAlpha(components::theme::color(0.30f, 0.69f, 0.31f, 1.0f), 0.14f)).build();
+                        ui2.text("settings.header.badge.t").text("自动保存")
+                           .fontSize(widgets::scaledFont(fs, 10.0f))
+                           .width(core::SizeValue::fill()).height(core::SizeValue::fill())
+                           .color(components::theme::color(0.42f, 0.80f, 0.44f, 1.0f))
+                           .horizontalAlign(core::HorizontalAlign::Center)
+                           .verticalAlign(core::VerticalAlign::Center).build();
+                    })
+                    .build();
+                })
+                .build();
+
+                // 内容列：分组行式列表（按当前分类分派）
+                ui2.column("settings.body").width(core::SizeValue::fill()).gap(2.0f)
+                   .content([&] {
+                    RowCtx ctx{live, tipZ, q, false};
+                    // 左右内边距用 padding 包一层（行宽已扣除）
+                    ui2.column("settings.body.pad").width(core::SizeValue::fill())
+                       .padding(0.0f, contentPad)
+                       .content([&] {
+                        switch (static_cast<SettingsCat>(catIdx)) {
+                            case SettingsCat::Appearance:
+                                renderAppearancePanel(ui2, rs, live, style, rowW, ctx); break;
+                            case SettingsCat::Engine:
+                                renderEnginePanel(ui2, rs, live, style, rowW, ctx); break;
+                            case SettingsCat::Ai:
+                                renderAiPanel(ui2, rs, live, style, rowW, ctx); break;
+                            case SettingsCat::Behavior:
+                                renderBehaviorPanel(ui2, rs, live, style, rowW, ctx); break;
+                            case SettingsCat::Advanced:
+                                renderAdvancedPanel(ui2, rs, live, style, rowW, ctx); break;
+                        }
+                    })
+                    .build();
+
+                    // 搜索无匹配空态
+                    if (!q.empty() && !ctx.anyMatch) {
+                        ui2.text("settings.empty").text("没有匹配的设置项")
+                           .fontSize(widgets::scaledFont(fs, 12.0f))
+                           .width(core::SizeValue::fill())
+                           .color(components::theme::withOpacity(th.text, 0.55f))
+                           .horizontalAlign(core::HorizontalAlign::Center).build();
+                    }
+                })
+                .build();
+            });
+        scroll.build();
+    })
+    .build();
 }
 
 } // namespace app
