@@ -11,7 +11,7 @@
 
 - [ ] **CI 已通过**：去 GitHub Actions 确认最新一次 run 是绿的。CI 挂了说明有编译或测试问题，**不要发布**。
 - [ ] 本地全量构建通过：零编译错误、零 `/W4` 警告。
-- [ ] `ctest` 全部通过（当前 14/14；数量随新增测试目标增长，以 `ctest` 实际输出为准）。
+- [ ] `ctest` 全部通过（当前 20/20；数量随新增测试目标增长，以 `ctest` 实际输出为准）。
 - [ ] 工作区干净（`git status` 无未提交改动），`kAppVersion` 与要发布的版本号一致。
 
 ---
@@ -36,6 +36,7 @@ OCR_qf-vX.Y.Z-win64/
 │   ├── msyh.ttc                  # 19MB，微软雅黑（GUI 默认字体）
 │   ├── Font Awesome 7 Free-Solid-900.otf   # 408KB，图标字体
 │   ├── icon.png                  # 窗口 + 托盘图标
+│   ├── icon.ico                  # exe/托盘图标源（与 assets/icons/icon.ico 同源，见 §6）
 │   └── models/
 │       └── PP-OCRv6_tiny/
 │           ├── det/det.onnx
@@ -50,6 +51,8 @@ OCR_qf-vX.Y.Z-win64/
 │   ├── ARCHITECTURE.md
 │   ├── API_REFERENCE.md
 │   ├── TESTING.md
+│   ├── DEVELOPMENT.md            # 开发指南：仓库布局/构建/测试/提交约定/已知坑
+│   ├── decisions-capture-capability.md  # 决策记录：无头抓屏能力接入
 │   ├── decisions-engine-path.md
 │   └── engines/onnx/README.md    # docs 内相对链接指向它
 └── LICENSE

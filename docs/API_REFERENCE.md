@@ -6,7 +6,7 @@
 >
 > 相关文档：[`ARCHITECTURE.md`](ARCHITECTURE.md)（分层架构）、[`USAGE_GUIDE.md`](USAGE_GUIDE.md)（使用指南）、[`TESTING.md`](TESTING.md)（测试）。
 >
-> **版本**：本文档对应 `kAppVersion = v1.0.5`（定义于 `config/app_config.hpp`，GUI / CLI / HTTP / DLL 四端同源）。
+> **版本**：本文档对应 `kAppVersion = v1.0.6`（定义于 `config/app_config.hpp`，GUI / CLI / HTTP / DLL 四端同源）。
 
 ---
 
@@ -596,7 +596,7 @@ int ocr_qf_version(char* out, size_t out_size);
 const char* ocr_qf_last_error(void);
 ```
 
-- `ocr_qf_version()` 输出版本 JSON：`{"tool":"ocr_qf_dll","version":"v1.0.5"}`。
+- `ocr_qf_version()` 输出版本 JSON：`{"tool":"ocr_qf_dll","version":"v1.0.6"}`。
   版本号来自 `kAppVersion`，与 GUI / CLI 同源。
   **该函数不要求先 `ocr_qf_init`**，也不校验 `out` 是否为空（传 `NULL` 时只写 `out_len`，不写内容），
   因此可在初始化失败时用它探测 DLL 版本。
@@ -701,7 +701,7 @@ ocr_qf_cli.exe [输入] [选项]
 stdout 输出**单行 JSON**（`toJson()` 格式）。`--version` 输出：
 
 ```json
-{"tool":"ocr_qf_cli","version":"v1.0.5"}
+{"tool":"ocr_qf_cli","version":"v1.0.6"}
 ```
 
 `input` 字段的取值随输入来源变化：
@@ -943,7 +943,7 @@ for (int k = 0; k < kEngineCount; ++k) { /* ... */ }
 
 ## 7. 版本与兼容性
 
-- 版本号单一来源：`config/app_config.hpp` 的 `kAppVersion`（当前 `v1.0.5`）。
+- 版本号单一来源：`config/app_config.hpp` 的 `kAppVersion`（当前 `v1.0.6`）。
   GUI 水印、CLI `--version`、DLL `ocr_qf_version()` 三处同源。
 - **向后兼容策略**：响应 JSON **只增字段、不改已有字段语义、不删除字段**。
   调用方应按键名解析，不要依赖字段顺序或字段总数。
