@@ -1,4 +1,4 @@
-// app/http_util_test.cpp
+// tests/unit/http_util_test.cpp
 // HTTP 纯函数工具集测试（T2，2026-12-08）。
 // 覆盖 http/http_util.cpp 的全部可单测函数：
 //   · base64Decode       标准解码 / 非法字符跳过 / 空输入 / S2 比例阈值

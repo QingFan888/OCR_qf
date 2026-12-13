@@ -296,11 +296,16 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 | `json_extract_test` | EXE | `core/json_extract.cpp` | 引擎 JSON 字段提取（52 断言，M1 收敛 + box 外接矩形修复） |
 | `session_json_test` | EXE | `core/session.cpp` | JSON 序列化字段与 has_confidence 语义 + 引擎名表一致性（44 断言，P2-6/D1） |
 | `screen_grab_test` | EXE | `core/screen_grab/screen_grab.cpp` | 无头抓屏（58 断言：clampRect 14 / regionToBmp 26 / findWindowRect 3 / grabFullScreen 3 / grabScreenRegion 12；实机用例无桌面会话时 SKIP 不计失败） |
-| `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑（2 场景） |
-| `capture_test` / `capture_phys_test` | EXE | `app/` | 截图管线独立测试 |
+| `settings_input_test` | EXE | `config/app_config.cpp` | 设置页数值输入解析/钳制纯函数 `applyClampedInput`（悬垂引用闪退修复回归；31 断言） |
+| `instance_control_test` | EXE | `app/instance_control.cpp` | 单实例判定路径（无互斥体 / 交信号接管 / 枚举窗口 / 事件语义；判定路径内联于测试、纯 Win32；19 断言） |
+| `status_layout_test` | EXE | `app/ui/status_layout.hpp` | 状态行布局纯函数：`statusFontSize` / `scrollHeightFor` / `estimateTextWidth` / `truncateToWidth`（32 断言） |
+| `compat_layer_test` | EXE | `http/compat_layer.cpp` | Umi-OCR / OpenAI 对外契约：data URI 剥前缀、base64 提取、JSON 字段名/类型/状态码（74 断言） |
+| `settings_nav_tier_test` | EXE | `app/ui/settings_nav_tier.hpp` | 设置标签带三档纯函数：档位边界 / 标签宽钳制 / 图标开关 / 行数断点 / 脚注位置（21 断言） |
+| `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑（2 场景；交互测试，不入 tests 聚合，手动跑） |
+| `capture_test` / `capture_phys_test` | EXE | `app/` | 截图管线独立测试（交互，不入 tests 聚合，手动跑） |
 | `make_lowcontrast_img` | EXE | `tools/make_lowcontrast_img.cpp` | 低对比度测试图生成（`rec.enhance` 端到端验证用） |
-| `tests` | 聚合目标 | 上述 17 个测试可执行文件 | `add_custom_target(tests DEPENDS ...)`，一次编译全部单测（只管编译，运行交给 `ctest`）。CI 与本地共用 |
+| `tests` | 聚合目标 | 18 个单元测试可执行文件（`tests/unit/`） | `add_custom_target(tests DEPENDS ...)`，一次编译全部单测（只管编译，运行交给 `ctest`）。CI 与本地共用 |
 
-> **GUI 构建开关 `OCRQF_BUILD_GUI`**（默认 `ON`）：`OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标，但 `find_package` 在 configure 阶段即生效——SDK 缺失时整个工程无法配置。开关为 `OFF` 时跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/17 个测试；为 `ON` 却找不到 SDK 时按 `REQUIRED` **显式失败**（静默跳过会产出「没有 GUI 的可执行文件」，更难排查）。CI runner 上拿不到私有 SDK，故传 `-DOCRQF_BUILD_GUI=OFF`——**代价是 GUI 代码不参与 CI 回归**，`app/` 下的编译错误须靠本地构建发现。
+> **GUI 构建开关 `OCRQF_BUILD_GUI`**（默认 `ON`）：`OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标，但 `find_package` 在 configure 阶段即生效——SDK 缺失时整个工程无法配置。开关为 `OFF` 时跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/18 个测试；为 `ON` 却找不到 SDK 时按 `REQUIRED` **显式失败**（静默跳过会产出「没有 GUI 的可执行文件」，更难排查）。CI runner 上拿不到私有 SDK，故传 `-DOCRQF_BUILD_GUI=OFF`——**代价是 GUI 代码不参与 CI 回归**，`app/` 下的编译错误须靠本地构建发现。
 
 > 所有目标均带 `/utf-8`（中文字面量编码）与 `NOMINMAX`（避免 `min/max` 宏冲突）。GUI 目标额外 `/MD`（对齐 EUI-NEO 静态库的 MD_DynamicRelease）。**全部目标启用 `/W4` 高警告等级**（P2-1），第三方头经 `/external:I` 抑制、`clipper.cpp` 单独禁用 C4828/C4456。CI 对全量编译做警告门禁（自有代码警告数 > 0 即失败）。构建方式见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §8，测试与 CI 见 [`TESTING.md`](TESTING.md) §3。

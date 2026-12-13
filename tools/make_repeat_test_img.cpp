@@ -1,4 +1,4 @@
-// app/make_repeat_test_img.cpp
+// tools/make_repeat_test_img.cpp
 // 生成「连续重复字符」测试图，用于验证 CTC 解码修复：
 //   · QingFan888（末尾三个 8）
 //   · 777777（六个 7）

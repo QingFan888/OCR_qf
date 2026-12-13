@@ -936,7 +936,7 @@ for (int k = 0; k < kEngineCount; ++k) { /* ... */ }
 > **历史教训（2026-12-08）**：HTTP 侧的引擎校验曾写死 `for (int k = 0; k < 3; ++k)`，
 > 而 `kEngineNames` 有 4 项，导致 `"onnx"` 永远匹配不上、被误报为「未知引擎」400——
 > 而 CLI 侧用的是 `k < 4`，两端行为不一致。
-> 现已全部改为 `sizeof` 推导，并在 `app/session_json_test.cpp` 的用例 6 中
+> 现已全部改为 `sizeof` 推导，并在 `tests/unit/session_json_test.cpp` 的用例 6 中
 > 把「名字表项数 == 枚举项数」钉成断言，增删引擎 / 后端时测试会立刻失败。
 
 ---

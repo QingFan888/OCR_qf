@@ -1,4 +1,4 @@
-// app/settings_input_test.cpp
+// tests/unit/settings_input_test.cpp
 // 设置页数值输入的核心逻辑回归测试（2026-12-08 闪退修复）。
 //
 // 背景：设置页三个数值输入框（分块块大小 / 二次识别阈值 / 推理线程数）曾出现

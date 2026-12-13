@@ -1,4 +1,4 @@
-// app/validate_config_test.cpp
+// tests/unit/validate_config_test.cpp
 // 配置校验集中化（步骤 G）的单元测试：clampTileSize / clampRefineThreshold /
 // clampIntraThreads / clampGraphOpt / validateConfig / loadConfig / saveConfig
 // 全链路。不依赖 ONNX Runtime 与 OpenCV，可独立构建运行。

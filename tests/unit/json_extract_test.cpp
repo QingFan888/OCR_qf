@@ -1,4 +1,4 @@
-// app/json_extract_test.cpp
+// tests/unit/json_extract_test.cpp
 // core/json_extract 的单元测试（M1，2026-12-08）：验证从四处引擎重复实现
 // 收敛后的单一提取逻辑，语义与旧实现（ai/translators/tiny/paddle）一致。
 //

@@ -825,10 +825,56 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
     int tipZ = 2000;
     widgets::SetCtx ctx{&live, tipZ, false};
 
-    // ── 卡片 1：识别配置与操作（原「识别配置」+「截图选项」两卡合并）──
-    // 配置（引擎/翻译后端/语言）与操作（截图/粘贴）同属「识别前准备」，
-    // 合并为单卡减少卡片数量与垂直留白；卡内用分组标题分隔两个功能区。
-    widgets::addCard(ui, "card_config", "识别配置与操作", style, inW, [&]() {
+    // ── 顶部操作条（2026-12-13 mockup A / commit D）：常显，与设置折叠解耦 ──
+    // 三个输入源（截图/粘贴图片/粘贴文本）从设置卡内「识别输入」分组提升到此：
+    // 设置卡经右侧开关独立折叠/展开，操作条始终可见（解掉 commit C 折叠
+    // 连带收起操作按钮的副作用）。窄屏（inW < 480）退化为纯图标钮保可点。
+    {
+        const float btnGap = 8.0f;
+        const bool compact = inW < 480.0f;
+        const float btnW = compact ? 36.0f : 160.0f;
+        ui.row("action_bar").width(inW).gap(btnGap).alignItems(core::Align::CENTER)
+           .content([&] {
+            // 三按钮各自直接触发对应输入源流程（runFlow）；忙碌禁用（rs.busy）
+            // 防识别期间重复触发（runFlow 内部 g_busy.exchange 去重作双保险）。
+            auto btnShot = components::button(ui, "btn_shot");
+            btnShot.icon(0xF061).text(compact ? "" : "截图")
+                   .size(btnW, 36.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, false)
+                   .disabled(rs.busy);
+            btnShot.onClick([&live]() { runFlow(live, 0); });
+            btnShot.build();
+
+            auto btnPasteImg = components::button(ui, "btn_paste_img");
+            btnPasteImg.icon(0xF03E).text(compact ? "" : "粘贴图片")
+                   .size(btnW, 36.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, false)
+                   .disabled(rs.busy);
+            btnPasteImg.onClick([&live]() { runFlow(live, 1); });
+            btnPasteImg.build();
+
+            auto btnPasteText = components::button(ui, "btn_paste_text");
+            btnPasteText.icon(0xF0F6).text(compact ? "" : "粘贴文本")
+                   .size(btnW, 36.0f).fontSize(widgets::scaledFont(style.fs, 13.0f)).theme(th, false)
+                   .disabled(rs.busy);
+            btnPasteText.onClick([&live]() { runFlow(live, 2); });
+            btnPasteText.build();
+
+            ui.row("action_bar.spacer").width(core::SizeValue::fill())
+               .content([]() {}).build();
+            auto btnFoldCfg = components::button(ui, "btn_fold_config");
+            btnFoldCfg.text(rs.collapseConfigCard ? "识别设置 ▾" : "收起设置 ▴")
+                      .size(96.0f, 28.0f).fontSize(widgets::scaledFont(style.fs, 11.0f))
+                      .theme(th, false);
+            btnFoldCfg.onClick([&live]() {
+                std::lock_guard<std::mutex> lock(g_stateMtx);
+                live.collapseConfigCard = !(live.collapseConfigCard);
+                app::requestUpdate();
+            });
+            btnFoldCfg.build();
+           }).build();
+    }
+
+    // ── 设置卡主体（分组 1/3）：提为 lambda，仅设置卡展开态渲染。──
+    auto cfgBody = [&]() {
         // ── 分组 1：引擎与翻译 ──
         widgets::hint(ui, "grp_engine", "引擎与翻译", style);
 
@@ -913,56 +959,47 @@ void renderRecognizePage(eui::Ui& ui, const RenderState& rs, AppState& live,
             }).build();
         }
 
-        // ── 分组 2：识别输入（原「截图选项」卡）──
-        widgets::hint(ui, "grp_input", "识别输入", style);
-        // 三个按钮各自直接触发对应输入源流程（runFlow）。
-        // 输入按钮统一用中性色（surface，theme(th,false)），
-        // 与下方蓝色（primary）复制按钮形成视觉对比。
-        // ── 忙碌禁用（2026-12-08）──
-        // 识别进行中（rs.busy）时三个按钮禁用：识别耗时可达数秒（引擎冷启动、
-        // 大图），期间禁用按钮给出明确视觉反馈，同时杜绝重复触发入口。
-        // runFlow 内部 g_busy.exchange 去重逻辑保留，作双保险。
-        // ── 一行三列（2026-12-10 方案 A）──
-        // 原三个全宽按钮纵向堆叠改为一行三列等宽：卡片更紧凑，与结果卡
-        // 按钮行风格统一。按钮文案语义化（粘贴 → 粘贴图片/粘贴文本），
-        // 消除两个「粘贴」的歧义。
-        {
-            const float btnGap = 8.0f;
-            const float triW = (inW - 2.0f * btnGap) / 3.0f;
-            ui.row("input_btn_row").width(inW).gap(btnGap)
-               .content([&] {
-                auto btnShot = components::button(ui, "btn_shot");
-                btnShot.icon(0xF061).text("截图")
-                       .size(triW, 48.0f).fontSize(widgets::scaledFont(style.fs, 16.0f)).theme(th, false)
-                       .disabled(rs.busy);
-                btnShot.onClick([&live]() { runFlow(live, 0); });
-                btnShot.build();
 
-                auto btnPasteImg = components::button(ui, "btn_paste_img");
-                btnPasteImg.icon(0xF03E).text("粘贴图片")
-                       .size(triW, 48.0f).fontSize(widgets::scaledFont(style.fs, 16.0f)).theme(th, false)
-                       .disabled(rs.busy);
-                btnPasteImg.onClick([&live]() { runFlow(live, 1); });
-                btnPasteImg.build();
-
-                auto btnPasteText = components::button(ui, "btn_paste_text");
-                btnPasteText.icon(0xF0F6).text("粘贴文本")
-                       .size(triW, 48.0f).fontSize(widgets::scaledFont(style.fs, 16.0f)).theme(th, false)
-                       .disabled(rs.busy);
-                btnPasteText.onClick([&live]() { runFlow(live, 2); });
-                btnPasteText.build();
-            }).build();
-        }
-
-        widgets::hint(ui, "hint_rec",
-                      "截图：弹出全屏选择层，左键单击取窗口/元素或长按拖拽框选，Esc/右键取消。粘贴图片：读取剪贴板图片。粘贴文本：读取剪贴板文字。",
-                      style);
-
-        // ── 分组 3：AI 快捷配置（2026-12-10 方案 A，可折叠）──
+        // ── AI 快捷配置（2026-12-10 方案 A，可折叠）──
         // 服务商预设（六家）选中回填 URL + 模型名；URL/Key/模型名与
         // 设置页 AI 卡共用 cfg 字段，两处互通。折叠状态 collapseAiQuick。
         renderAiQuickSection(ui, inW, live, rs, tipZ, style);
-    });
+    };
+
+    // ── 设置卡（2026-12-13 mockup A / commit D）：仅展开态渲染；
+    //    卡头 = chips 状态条（引擎/翻译/AI 复核），折叠开关在顶部操作条。──
+    if (!rs.collapseConfigCard) {
+        auto cfgCard = components::card(ui, "card_config");
+        cfgCard.width(inW).padding(widgets::kCardInset).theme(th);
+        cfgCard.content([&] {
+            auto col = ui.column("card_config.col")
+                .width(core::SizeValue::fill()).gap(8.0f)
+                .alignItems(core::Align::CENTER);
+            col.content([&] {
+                ui.row("cfg_head").width(inW).gap(12.0f).alignItems(core::Align::CENTER)
+                   .content([&] {
+                    const int curIdx = static_cast<int>(rs.cfg.engine);
+                    constexpr int kTransCount = 4;
+                    const char* kTransNames[kTransCount] = { "mymemory", "onlineapi", "localhttp", "llamacpp" };
+                    const int transIdx = static_cast<int>(rs.cfg.translate_backend);
+                    const char* transName = (transIdx >= 0 && transIdx < kTransCount)
+                        ? kTransNames[transIdx] : "mymemory";
+                    const auto chip = [&](const char* id, const std::string& txt) {
+                        ui.text(id).text(txt)
+                           .fontSize(widgets::scaledFont(style.fs, 12.0f)).fontWeight(600)
+                           .color(components::theme::withOpacity(th.text, 0.85f))
+                           .horizontalAlign(core::HorizontalAlign::Left).build();
+                    };
+                    chip("cfg_chip_engine", std::string("当前引擎 ") + kEngineNames[curIdx]);
+                    chip("cfg_chip_trans", std::string("翻译 ") + transName);
+                    chip("cfg_chip_ai", std::string("AI 复核 ") + (rs.cfg.ai_refine_enabled ? "开" : "关"));
+                   }).build();
+                cfgBody();
+            });
+            col.build();
+        });
+        cfgCard.build();
+    }
 
     // ── 卡片 2：识别结果 ──
     // 拆分为职责单元（警示判定/横幅、按钮行、原文、译文），本 lambda 仅编排。

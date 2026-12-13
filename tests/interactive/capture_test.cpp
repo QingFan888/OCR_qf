@@ -1,5 +1,5 @@
 // 独立测试：在独立线程上驱动 captureScreenRegion，并用 PostMessage 注入合成鼠标事件。
-#include "screen_capture.hpp"
+#include "app/screen_capture.hpp"
 
 #include <windows.h>
 #include <cstdio>

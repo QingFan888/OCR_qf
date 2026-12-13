@@ -120,7 +120,7 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 [`docs/USAGE
 ```bash
 cd build
 cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..   # 无 EUI-NEO SDK 时加 -DOCRQF_BUILD_GUI=OFF
-ninja tests && ctest --output-on-failure          # 17 个单元测试目标（ctest 18 项）
+ninja tests && ctest --output-on-failure          # 18 个单元测试目标（ctest 18 项）
 ```
 
 `OCRQF_BUILD_GUI=OFF` 会跳过 GUI 目标（`OCR_qf.exe` 不生成），其余 CLI/HTTP/DLL 与全部单元测试照常构建——CI 用的就是这个组合。
@@ -133,4 +133,5 @@ ninja tests && ctest --output-on-failure          # 17 个单元测试目标（c
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 架构文档：分层 / 模块 / 数据流 / 线程模型 / 关键常量 |
 | [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) | API 参考：HTTP 路由 / DLL C ABI / CLI 参数完整契约 |
 | [`docs/TESTING.md`](docs/TESTING.md) | 测试文档：单元测试清单、`ctest` 运行方式、CI 覆盖范围与缺口 |
+| [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | 开发指南：仓库布局与落位约定 / 构建 / 测试速览 / 提交约定 / 已知坑 |
 | [`README.md`](README.md) | 项目总览与文档索引 |

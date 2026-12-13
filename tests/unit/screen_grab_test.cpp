@@ -1,4 +1,4 @@
-// core/screen_grab/screen_grab_test.cpp
+// tests/unit/screen_grab_test.cpp
 // 无头抓屏模块单元测试（docs/decisions-capture-capability.md §4.6）。
 //
 // 覆盖范围：

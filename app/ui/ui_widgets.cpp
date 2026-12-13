@@ -344,7 +344,9 @@ void navItem(eui::Ui& ui, const std::string& id, unsigned int iconCode, const ch
     // 选中态：theme(th, true) → primary 底 + 白字；未选中：theme(th, false) → 透明底。
     // 透明底用 withOpacity(surface, 0) 而非纯透明黑，避免深色主题下出现黑块。
     auto btn = components::button(ui, id);
-    btn.icon(iconCode).text(text)
+    // iconCode==0 = 无图标（settingsNavTier 中/窄档：文字优先，2026-12-13 commit B）。
+    if (iconCode != 0) btn.icon(iconCode);
+    btn.text(text)
        .size(itemW, itemH)
        .fontSize(scaledFont(style.fs, 13.0f))
        .theme(th, selected);

@@ -1,4 +1,4 @@
-// app/ctc_decode_test.cpp
+// tests/unit/ctc_decode_test.cpp
 // CTC 解码纯逻辑单元测试：ctcDecodeProbs（core/ctc_decode.hpp）。
 // 不依赖 ONNX Runtime 与 OpenCV，可独立构建运行。
 //

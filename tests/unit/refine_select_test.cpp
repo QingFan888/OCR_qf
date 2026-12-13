@@ -1,4 +1,4 @@
-// app/refine_select_test.cpp
+// tests/unit/refine_select_test.cpp
 // 二次识别（rec refine）候选选择与合并的纯逻辑单元测试：
 // selectRefineBlocks / applyRefineBlocks（core/refine_select.hpp）。
 // 不依赖 ONNX Runtime 与 OpenCV，可独立构建运行。

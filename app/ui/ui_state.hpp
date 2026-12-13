@@ -133,6 +133,10 @@ struct AppState {
     // 「AI 快捷配置」折叠状态（2026-12-10 方案 A）：默认展开。清空结果
     // 不重置（配置偏好，同 collapsePreview 语义）。
     bool collapseAiQuick = false;
+    // 配置卡折叠（2026-12-13 mockup P1 ③）：默认折叠——首屏留给结果卡，
+    // 卡头常显状态条（当前引擎 / 翻译 / AI 复核 chip + 展开按钮）；
+    // 清空结果不重置（配置偏好，同 collapseAiQuick 语义）。
+    bool collapseConfigCard = true;
 
     // ── HTTP 服务进程控制（2026-12-09，外部入口页「启动/停止服务」按钮）──
     // 与 external.http.enabled（授权开关，只管 OCR_qf.exe --http 转发路径）语义
@@ -259,6 +263,7 @@ struct RenderState {
     bool hasEdits = false;
     bool collapsePreview = false; // 预览区折叠（快照自 AppState）
     bool collapseAiQuick = false; // AI 快捷配置折叠（快照自 AppState）
+    bool collapseConfigCard = true; // 配置卡折叠（快照自 AppState）
     // HTTP 服务进程控制状态（快照自 AppState，供外部入口页渲染启停按钮与提示）
     bool httpSvcStarting = false;
     std::string httpSvcMsg;

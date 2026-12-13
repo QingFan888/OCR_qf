@@ -13,24 +13,26 @@
 
 | 测试目标 | 源文件 | 依赖 | 用例数 | 覆盖内容 |
 |---|---|---|---|---|
-| `reading_order_test` | `app/reading_order_test.cpp` | 无（纯逻辑） | 19 断言 | `OcrResult::sortInReadingOrder` / `fullText` / 段落聚合 / 跨块行合并 / 幂等性 |
-| `text_fix_test` | `app/text_fix_test.cpp` | 无（纯逻辑） | 11 断言 | `looksLikeOneForEll`（l/1 混淆检测：触发/不触发边界） |
-| `tile_dedup_test` | `app/tile_dedup_test.cpp` | 无（纯几何） | 21 断言 | `det_tile::planTiles` / `polyIoU` / `dedupByIou`（分块规划、多边形 IoU、跨块去重） |
-| `refine_select_test` | `app/refine_select_test.cpp` | 无（纯逻辑） | 15 断言 | `selectRefineBlocks` / `applyRefineBlocks`（二次识别候选选择、阈值/尺寸筛选、更可信才替换） |
-| `block_dedup_test` | `app/block_dedup_test.cpp` | 无（纯逻辑） | 28 断言 | `normalizeBlockText` / `blocksGeomNear` / `dedupByText`（分块后文本级重复框去重：空白归一化、几何近似判定、高置信/长文本保留、空文本不参与） |
-| `validate_config_test` | `app/validate_config_test.cpp` | 无（纯逻辑） | 203 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `resolveIntraThreads` / `clampGraphOpt` / `clampFontSize` / `clampToastDuration` / `clampToastFontSize` / `validHttpPort` / `clampCaptureTimeout` / `readIniBoolEarlyDefault` / `readIniStringEarly` / `clampAiRefineMaxBlocks`（配置钳制：越界收敛、非法文本回落、NaN 防护、loadConfig 越界回落、saveConfig 落盘前兜底与 round-trip 一致性；2026-12-09 抓屏超时钳制 17 例；2026-12-10 新增默认值调整 8 例、`no_window`/`follow_ui` 默认与早期读取 12 例、`resolveIntraThreads` 归一 6 例、`ai.provider` 废弃静默忽略与 `online_api_model` 13 例、低置信块 AI 复核三键 22 例） |
-| `ctc_decode_test` | `app/ctc_decode_test.cpp` | 无（纯逻辑） | 18 断言 | `ctcDecodeProbs`（CTC 解码：空输入、全 blank、相邻重复合并、blank 断开、置信度均值、长序列、连续重复字符 888/777777 场景） |
-| `refine_crop_test` | `app/refine_crop_test.cpp` | 无（纯几何） | 11 断言 | `refineCropRect`（二次识别放大裁剪矩形：中心扩展、越界裁剪、超小块跳过、scale=1 与原外接矩形一致） |
-| `settings_input_test` | `app/settings_input_test.cpp` | 无（纯逻辑） | 24 断言 | `applyClampedInput`（设置页数值输入：解析失败不改动字段、越界钳制、NaN 防护、round-trip 落盘一致性） |
-| `instance_control_test` | `app/instance_control_test.cpp` | 无（Win32） | 19 断言 | 单实例控制判定路径（无互斥体/交信号接管/枚举活窗口、交信号事件置位复位与跨句柄存活） |
-| `status_layout_test` | `app/status_layout_test.cpp` | 无（纯逻辑） | 32 断言 | `statusFontSize`（跟随全局字号无上限钳制）/ `scrollHeightFor`（字号变大滚动区单调变小）/ `estimateTextWidth` / `truncateToWidth`（状态行布局纯函数） |
-| `cli_utils_test` | `app/cli_utils_test.cpp` | 无（纯逻辑） | 20 断言 | `cli::jsonStr` / `jsonEscape`（JSON 转义，P2-6） |
-| `http_util_test` | `app/http_util_test.cpp` | 无（纯逻辑） | 115 断言 | `http::base64Decode` / `base64LooksMalformed` / `parseBody` / `findHeaderLineStart` / `contentLength` 三态 / `headerValue` / `queryParam` / `tokenOk` / `parseRequest` / `jsonError` / `httpResponse`（HTTP 纯函数工具集，T2：含 P0-2/P0-3/S1 回归、S2 base64 阈值、C3 JSON 字面量校验） |
-| `json_extract_test` | `app/json_extract_test.cpp` | 无（纯逻辑） | 52 断言 | `jsonExtractString` / `jsonExtractNumber` / `jsonExtractArray` / `jsonParseBlocks`（引擎 JSON 字段提取，M1 收敛：转义还原、`\uXXXX`、引号数字、嵌套数组、块解析与 box 外接矩形修复） |
-| `session_json_test` | `app/session_json_test.cpp` | OpenCV | 44 断言 | `session` JSON 序列化字段与 `has_confidence` 语义（P2-6）；引擎名表项数与枚举项数一致性（D1 回归，用例 6） |
-| `enhance_crop_test` | `app/enhance_crop_test.cpp` | OpenCV | 8 断言 | `enhanceCrop`（低置信块定向增强：尺寸/通道保持、均匀图近似恒等、低对比度放大、确定性） |
-| `screen_grab_test` | `core/screen_grab/screen_grab_test.cpp` | 无头抓屏（Win32 user32/gdi32） | 58 断言 | `clampRect`（矩形钳制 14 例）/ `regionToBmp`（BMP 编码像素级校验 26 例）/ `findWindowRect`（窗口匹配 3 例）/ `grabFullScreen`（整屏抓取 3 例）/ `grabScreenRegion`（端到端 12 例）；实机用例只断言 `ok`+尺寸，不断言像素内容（CI runner 虚拟显卡可能抓空白桌面） |
-| `capture_cancel_test` | `app/capture_cancel_test.cpp` | Win32（user32/gdi32） | 2 场景 | 截图覆盖窗取消逻辑（拖拽中 Esc / 松开后右键） |
+| `reading_order_test` | `tests/unit/reading_order_test.cpp` | 无（纯逻辑） | 19 断言 | `OcrResult::sortInReadingOrder` / `fullText` / 段落聚合 / 跨块行合并 / 幂等性 |
+| `text_fix_test` | `tests/unit/text_fix_test.cpp` | 无（纯逻辑） | 11 断言 | `looksLikeOneForEll`（l/1 混淆检测：触发/不触发边界） |
+| `tile_dedup_test` | `tests/unit/tile_dedup_test.cpp` | 无（纯几何） | 21 断言 | `det_tile::planTiles` / `polyIoU` / `dedupByIou`（分块规划、多边形 IoU、跨块去重） |
+| `refine_select_test` | `tests/unit/refine_select_test.cpp` | 无（纯逻辑） | 15 断言 | `selectRefineBlocks` / `applyRefineBlocks`（二次识别候选选择、阈值/尺寸筛选、更可信才替换） |
+| `block_dedup_test` | `tests/unit/block_dedup_test.cpp` | 无（纯逻辑） | 28 断言 | `normalizeBlockText` / `blocksGeomNear` / `dedupByText`（分块后文本级重复框去重：空白归一化、几何近似判定、高置信/长文本保留、空文本不参与） |
+| `validate_config_test` | `tests/unit/validate_config_test.cpp` | 无（纯逻辑） | 203 断言 | `validateConfig` / `clampTileSize` / `clampRefineThreshold` / `clampIntraThreads` / `resolveIntraThreads` / `clampGraphOpt` / `clampFontSize` / `clampToastDuration` / `clampToastFontSize` / `validHttpPort` / `clampCaptureTimeout` / `readIniBoolEarlyDefault` / `readIniStringEarly` / `clampAiRefineMaxBlocks`（配置钳制：越界收敛、非法文本回落、NaN 防护、loadConfig 越界回落、saveConfig 落盘前兜底与 round-trip 一致性；2026-12-09 抓屏超时钳制 17 例；2026-12-10 新增默认值调整 8 例、`no_window`/`follow_ui` 默认与早期读取 12 例、`resolveIntraThreads` 归一 6 例、`ai.provider` 废弃静默忽略与 `online_api_model` 13 例、低置信块 AI 复核三键 22 例） |
+| `ctc_decode_test` | `tests/unit/ctc_decode_test.cpp` | 无（纯逻辑） | 18 断言 | `ctcDecodeProbs`（CTC 解码：空输入、全 blank、相邻重复合并、blank 断开、置信度均值、长序列、连续重复字符 888/777777 场景） |
+| `refine_crop_test` | `tests/unit/refine_crop_test.cpp` | 无（纯几何） | 11 断言 | `refineCropRect`（二次识别放大裁剪矩形：中心扩展、越界裁剪、超小块跳过、scale=1 与原外接矩形一致） |
+| `settings_input_test` | `tests/unit/settings_input_test.cpp` | 无（纯逻辑） | 24 断言 | `applyClampedInput`（设置页数值输入：解析失败不改动字段、越界钳制、NaN 防护、round-trip 落盘一致性） |
+| `instance_control_test` | `tests/unit/instance_control_test.cpp` | 无（Win32） | 19 断言 | 单实例控制判定路径（无互斥体/交信号接管/枚举活窗口、交信号事件置位复位与跨句柄存活） |
+| `status_layout_test` | `tests/unit/status_layout_test.cpp` | 无（纯逻辑） | 32 断言 | `statusFontSize`（跟随全局字号无上限钳制）/ `scrollHeightFor`（字号变大滚动区单调变小）/ `estimateTextWidth` / `truncateToWidth`（状态行布局纯函数） |
+| `settings_nav_tier_test` | `tests/unit/settings_nav_tier_test.cpp` | `app/ui/settings_nav_tier.hpp` | 21 断言 | `settingsNavTier` 三档边界（1000/760）/ 标签宽钳制 / 图标开关 / 行数 460 断点 / 脚注位置（设置标签带纯函数） |
+| `cli_utils_test` | `tests/unit/cli_utils_test.cpp` | 无（纯逻辑） | 20 断言 | `cli::jsonStr` / `jsonEscape`（JSON 转义，P2-6） |
+| `http_util_test` | `tests/unit/http_util_test.cpp` | 无（纯逻辑） | 115 断言 | `http::base64Decode` / `base64LooksMalformed` / `parseBody` / `findHeaderLineStart` / `contentLength` 三态 / `headerValue` / `queryParam` / `tokenOk` / `parseRequest` / `jsonError` / `httpResponse`（HTTP 纯函数工具集，T2：含 P0-2/P0-3/S1 回归、S2 base64 阈值、C3 JSON 字面量校验） |
+| `compat_layer_test` | `tests/unit/compat_layer_test.cpp` | 无（纯逻辑） | 74 断言 | `compat::stripDataUriPrefix` / `extractOpenAiImageBase64` / `extractOpenAiModel` / `toUmiJson` / `sessionToUmiJson` / `toOpenAiJson` / `toOpenAiErrorJson` / `makeChatCmplId`（Umi-OCR / OpenAI 对外契约：字段名、类型、状态码、ms→秒换算） |
+| `json_extract_test` | `tests/unit/json_extract_test.cpp` | 无（纯逻辑） | 52 断言 | `jsonExtractString` / `jsonExtractNumber` / `jsonExtractArray` / `jsonParseBlocks`（引擎 JSON 字段提取，M1 收敛：转义还原、`\uXXXX`、引号数字、嵌套数组、块解析与 box 外接矩形修复） |
+| `session_json_test` | `tests/unit/session_json_test.cpp` | OpenCV | 44 断言 | `session` JSON 序列化字段与 `has_confidence` 语义（P2-6）；引擎名表项数与枚举项数一致性（D1 回归，用例 6） |
+| `enhance_crop_test` | `tests/unit/enhance_crop_test.cpp` | OpenCV | 8 断言 | `enhanceCrop`（低置信块定向增强：尺寸/通道保持、均匀图近似恒等、低对比度放大、确定性） |
+| `screen_grab_test` | `tests/unit/screen_grab_test.cpp` | 无头抓屏（Win32 user32/gdi32） | 58 断言 | `clampRect`（矩形钳制 14 例）/ `regionToBmp`（BMP 编码像素级校验 26 例）/ `findWindowRect`（窗口匹配 3 例）/ `grabFullScreen`（整屏抓取 3 例）/ `grabScreenRegion`（端到端 12 例）；实机用例只断言 `ok`+尺寸，不断言像素内容（CI runner 虚拟显卡可能抓空白桌面） |
+| `capture_cancel_test` | `tests/interactive/capture_cancel_test.cpp` | Win32（user32/gdi32） | 2 场景 | 截图覆盖窗取消逻辑（拖拽中 Esc / 松开后右键） |
 | `ocr_qf_dll_test` | `dll/test_dll.cpp` | DLL 运行时 + 测试图 | 40 用例 | DLL 全流程（init/OCR/翻译/抓屏/错误码/热缓存/异常数据）；真实 OCR 用例需 `capture_phys_out.bmp`（见 §2.5） |
 | `ocr_qf_bench` | `bench/bench_main.cpp` | 引擎运行时 | — | 分段性能基准（start/recognize/stop 三段计时） |
 
@@ -117,6 +119,18 @@
 
 > **实机用例只断言 `ok` + 尺寸，不断言像素内容**：CI runner 的虚拟显卡可能抓到空白桌面，断言像素会产生假失败。纯函数部分（clampRect / regionToBmp）任意机器可跑，实机部分（findWindowRect / grabFullScreen / grabScreenRegion）在无桌面会话环境下打印 SKIP 不计失败，故可安全注册进 ctest。
 
+### 2.3g compat_layer_test（外部客户端兼容层契约）
+
+验证 `http/compat_layer.cpp` 的对外契约（74 断言，2026-12-09 方案 3「标准化」）：
+
+1. `stripDataUriPrefix` / `extractOpenAiImageBase64`：data URI 剥前缀、裸 base64 原样返回；标准 vision 对象 / 简化字符串 / content 纯字符串兜底 / 多图取最后 / 无图；
+2. `extractOpenAiModel`：有 model 取之、缺省回落；
+3. `toUmiJson` / `sessionToUmiJson`：text / dict 两形态、各状态码、成功 / 无文本 / 引擎失败、ms→s 换算；
+4. `toOpenAiJson` / `toOpenAiErrorJson`：字段齐全性与类型、usage 估算、中文折算、error 对象结构；
+5. `makeChatCmplId`：前缀 / 唯一性。
+
+第三方客户端（StarPie 等）按文档字段直连，字段名或类型一变即破坏兼容——契约测试把字段钉死防回归。零外部依赖（不链接引擎 / OpenCV / Winsock），任意机器可跑。
+
 ### 2.4 capture_cancel_test（截图取消逻辑）
 
 用 `PostMessage` 注入合成事件验证 `app/screen_capture.cpp` 的两种取消场景：
@@ -161,17 +175,17 @@
 ```bash
 cd build
 MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
-# 一次编译全部 17 个单元测试（聚合目标，CI 用同一目标）
+# 一次编译全部 18 个单元测试（聚合目标，CI 用同一目标）
 ninja tests
 # 截图类与 DLL 宿主测试不在聚合目标内，按需单独构建
 ninja capture_cancel_test ocr_qf_dll_test
 ```
 
-> **`tests` 聚合目标**（`CMakeLists.txt` 的 `add_custom_target(tests DEPENDS ...)`）：一次编译 `OCRQF_TEST_TARGETS` 列出的 17 个测试可执行文件，避免重复罗列 `-t` 参数。与 `ctest` 的分工——**目标只负责编译，ctest 负责运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。`screen_grab_test`（无头抓屏）已纳入聚合目标。
+> **`tests` 聚合目标**（`CMakeLists.txt` 的 `add_custom_target(tests DEPENDS ...)`）：一次编译 `OCRQF_TEST_TARGETS` 列出的 18 个测试可执行文件，避免重复罗列 `-t` 参数。与 `ctest` 的分工——**目标只负责编译，ctest 负责运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。`screen_grab_test`（无头抓屏）已纳入聚合目标。
 >
 > **无 EUI-NEO SDK 的环境**：configure 时加 `-DOCRQF_BUILD_GUI=OFF` 跳过 GUI 目标与 SDK 查找，测试照常构建运行（CI 就是这么跑的）。
 
-> **CMake 4.4 + Git Bash 注意**：`vs_link_exe --rc=rc` 在 Git Bash 下找不到 `rc.exe`（cmd 子进程 PATH 问题），`build/CMakeFiles/rules.ninja` 中的 rc 路径已改为完整路径；若重新 configure 需再改一次。详见工作日志。
+> **CMake 4.4 + Git Bash 注意**：`vs_link_exe --rc=rc` 在 Git Bash 下找不到 `rc.exe`（cmd 子进程 PATH 问题），`build/CMakeFiles/rules.ninja` 中的 rc 路径已改为完整路径；若重新 configure 需再改一次。详见 [`DEVELOPMENT.md`](DEVELOPMENT.md) §2。
 
 ### 3.2 运行
 
@@ -199,6 +213,10 @@ cd build
 ./ctc_decode_test.exe      # 期望：ALL PASS，退出码 0
 ./refine_crop_test.exe     # 期望：ALL PASS，退出码 0
 ./enhance_crop_test.exe    # 期望：ALL PASS，退出码 0
+./settings_input_test.exe   # 期望：全部断言通过，退出码 0
+./instance_control_test.exe # 期望：全部断言通过，退出码 0
+./status_layout_test.exe    # 期望：全部断言通过，退出码 0
+./compat_layer_test.exe     # 期望：74/74 通过，退出码 0
 ./screen_grab_test.exe     # 期望：58/58 PASS（无头抓屏，实机用例无桌面会话时 SKIP 不计失败），退出码 0
 ./capture_cancel_test.exe  # 期望：2 场景均 PASS，退出码 0
 ./ocr_qf_dll_test.exe      # 期望：40/40 PASS（需 capture_phys_out.bmp，见 §2.5）
@@ -214,7 +232,7 @@ cd build
 |---|---|---|
 | 环境 | `ilammy/msvc-dev-cmd@v1`（arch x64） | `windows-latest` 自带 MSVC + Windows SDK |
 | 配置 | `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOCRQF_BUILD_GUI=OFF` | 跳过 GUI 目标与 EUI-NEO 依赖 |
-| 编译 | `cmake --build build --config Release --target tests` | 17 个测试目标 |
+| 编译 | `cmake --build build --config Release --target tests` | 18 个测试目标 |
 | 运行 | `ctest --output-on-failure -C Release` | 任一失败即 job 失败 |
 | 警告检查 | 干净全量编译后 `grep -aE "warning C[0-9]+"`（排除 `clipper.cpp`） | **自有代码警告数 > 0 即失败** |
 
@@ -222,7 +240,7 @@ cd build
 
 - ✅ 覆盖：16 个纯逻辑 / 低依赖测试目标（CI 无运行时 dll，故 `session_json` / `enhance_crop` 两个 OpenCV 测试不注册；本地 dll 齐全时为 18 个），以及全量 `/W4` 警告门禁。
 - ❌ **不覆盖 GUI 目标 `OCR_qf`**：它依赖 EUI-NEO 二进制 SDK（约 28MB，仓库外、无公开下载地址），GitHub runner 上无法获取。故 `app/` 下（`main.cpp` / `ui_*.cpp` / `screen_capture.cpp` / `tray.cpp` / `launcher.cpp`）的编译错误 CI 抓不到，**须靠本地构建发现**；GUI 行为变更须手动冒烟（§3.4）。
-- ❌ 不覆盖 `capture_*`（依赖真实鼠标输入与桌面会话）与 `ocr_qf_dll_test` / `ocr_qf_bench`（需引擎运行时与测试图），这三项须手动运行（§3.2 逐个运行清单的后三行）。
+- ❌ 不覆盖 `capture_*`（依赖真实鼠标输入与桌面会话）与 `ocr_qf_dll_test` / `ocr_qf_bench`（需引擎运行时与测试图），须手动运行（见 §3.2 逐个运行清单）。
 - 核心逻辑（约 21k 行中的绝大部分）已被完整覆盖，日常改动的回归风险主要由 CI 承担。
 
 ### 3.4 回归建议

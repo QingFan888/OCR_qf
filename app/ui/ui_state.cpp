@@ -72,6 +72,7 @@ RenderState snapshotState(const AppState& st) {
     rs.hasEdits = st.hasEdits;
     rs.collapsePreview = st.collapsePreview;
     rs.collapseAiQuick = st.collapseAiQuick;
+    rs.collapseConfigCard = st.collapseConfigCard;
     rs.httpSvcStarting = st.httpSvcStarting;
     rs.httpSvcMsg = st.httpSvcMsg;
     rs.httpSvcMsgError = st.httpSvcMsgError;

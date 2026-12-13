@@ -2,7 +2,7 @@
 // 在独立线程上创建覆盖窗并泵送，验证物理输入能否到达覆盖窗并完成选择。
 // 与 PostMessage 的差异：SendInput 走 Windows 输入管理器 → 命中测试 → 最顶层窗口，
 // 这正是真实用户点击的路径，能暴露「覆盖窗收不到真实点击」的问题。
-#include "screen_capture.hpp"
+#include "app/screen_capture.hpp"
 
 #include <windows.h>
 #include <cstdio>

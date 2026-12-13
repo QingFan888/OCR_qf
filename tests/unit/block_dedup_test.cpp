@@ -1,4 +1,4 @@
-// app/block_dedup_test.cpp
+// tests/unit/block_dedup_test.cpp
 // 分块检测后「文本级重复框」去重的单元测试：normalizeBlockText /
 // blocksGeomNear / dedupByText。不依赖 ONNX Runtime 与 OpenCV，可独立构建运行。
 //

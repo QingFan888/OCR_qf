@@ -1,4 +1,4 @@
-// app/compat_layer_test.cpp
+// tests/unit/compat_layer_test.cpp
 // 外部客户端兼容层契约测试（2026-12-09，方案 3「标准化」）。
 //
 // 覆盖 http/compat_layer.cpp 的全部纯函数：

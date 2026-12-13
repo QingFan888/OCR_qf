@@ -50,7 +50,7 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 > **没有 EUI-NEO SDK 也能构建**：GUI 目标 `OCR_qf` 是全项目唯一依赖 EUI-NEO 的目标，
 > 但 `find_package` 在 configure 阶段就生效，SDK 缺失会导致整个工程无法配置。
 > 故提供开关 `OCRQF_BUILD_GUI`（默认 `ON`）：传 `-DOCRQF_BUILD_GUI=OFF` 即跳过
-> SDK 查找与 GUI 目标，只构建 CLI / HTTP / DLL / bench 与 17 个单元测试。
+> SDK 查找与 GUI 目标，只构建 CLI / HTTP / DLL / bench 与 18 个单元测试。
 > CI（GitHub Actions）就是这么跑的。开关为 `ON` 却找不到 SDK 时**显式报错**而非静默跳过。
 
 ### 构建步骤
@@ -77,7 +77,7 @@ ninja ocr_qf_http     # HTTP 服务
 ninja ocr_qf_api      # DLL
 ninja ocr_qf_dll_test # DLL 验证宿主
 ninja ocr_qf_bench    # 分段性能基准（start/recognize/stop 三段计时）
-ninja tests           # 一次编译全部 17 个单元测试（CI 用同一目标）
+ninja tests           # 一次编译全部 18 个单元测试（CI 用同一目标）
 ```
 
 ### 测试
@@ -88,7 +88,7 @@ ctest --output-on-failure        # 18 个测试（本地 dll 齐全），全部�
 # 或逐个运行：./validate_config_test.exe 等，详见 docs/TESTING.md
 ```
 
-CI 覆盖 17 个测试目标 + 全量 `/W4` 警告检查（自有代码警告数 > 0 即失败）；
+CI 覆盖 18 个测试目标 + 全量 `/W4` 警告检查（自有代码警告数 > 0 即失败）；
 **GUI 目标不参与 CI 回归**（runner 上拿不到私有 SDK），`app/` 下的编译错误须靠本地构建发现。
 
 ### 部署目录结构
@@ -267,8 +267,8 @@ OCR_qf/
 │   │   └── ui_external_page.*   # 外部入口页（CLI / HTTP / DLL 开关）
 │   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗
 │   ├── tray.cpp            # 自写 Win32 系统托盘（中文菜单「显示/重启/退出」、左键恢复）
-│   ├── diag_log.hpp        # 诊断日志
-│   └── capture_test.cpp 等   # 截图管线独立测试
+│   ├── instance_control.cpp/.hpp  # 单实例控制（互斥体/窗口激活/重启交接）
+│   └── diag_log.hpp        # 诊断日志
 ├── core/             # 核心逻辑（CLI/HTTP/DLL 共用）
 │   ├── session.cpp/.hpp    # 门面：统一 runOcr / runTranslate / JSON / OcrSession（引擎常驻 + 互斥锁）
 │   ├── ocr_engine.cpp/.hpp  # OCR 引擎调度
@@ -279,8 +279,7 @@ OCR_qf/
 │   ├── block_dedup.hpp     # 分块后文本级重复框去重纯逻辑（文本归一化 / 几何近似 / 合并策略）
 │   ├── cli_utils.cpp/.hpp   # 共享工具函数
 │   └── screen_grab/        # 无头抓屏模块（2026-12-09 新增，CLI/HTTP/DLL 共用）
-│       ├── screen_grab.hpp/.cpp  # grabScreenRegion / clampRect / regionToBmp / findWindowRect / grabFullScreen
-│       └── screen_grab_test.cpp  # 无头抓屏单元测试（58 断言）
+│       └── screen_grab.hpp/.cpp  # grabScreenRegion / clampRect / regionToBmp / findWindowRect / grabFullScreen
 ├── engines/          # OCR + 翻译引擎实现（注册表模式，见 core/ocr_engine.hpp）
 │   ├── ai/             # AI 大模型（多服务商）
 │   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）
@@ -304,14 +303,23 @@ OCR_qf/
 │   ├── ocr_qf_dll.cpp   # DLL 实现
 │   └── test_dll.cpp     # 验证宿主
 ├── assets/           # 模型文件、字体
-├── tools/
-│   └── make_lowcontrast_img.cpp  # 生成低对比度测试图（rec.enhance 端到端验证用）
+├── tools/            # 测试图生成器与辅助工具
+│   ├── test_ai_refine.cpp     # AI 复核无人值守实测（CMake 目标 test_ai_refine）
+│   ├── make_big_test.cpp / make_blur_test.cpp / make_hard_test.cpp  # 各类测试图生成器
+│   ├── make_lowcontrast_img.cpp  # 生成低对比度测试图（rec.enhance 端到端验证用）
+│   ├── make_repeat_test_img.cpp  # 连续重复字符测试图（CTC 解码回归验证；2026-12-13 自 app/ 迁入）
+│   └── make_ico.py / palette_check.py / probe_vlm.py  # 辅助脚本
+├── tests/            # 测试（2026-12-13 起不再混居 app/）
+│   ├── unit/              # 18 个纯逻辑单元测试（ctest 回归；tests 聚合目标一次编译）
+│   └── interactive/       # 3 个截图管线交互测试（capture / capture_cancel / capture_phys，需桌面会话，手动跑）
 ├── docs/             # 文档
 │   ├── USAGE_GUIDE.md       # 主使用文档：四形态完整指南
 │   ├── ARCHITECTURE.md      # 架构文档：分层 / 模块 / 数据流 / 关键常量
 │   ├── TESTING.md           # 测试文档：单元测试清单、ctest 运行方式、CI 覆盖范围
-│   └── decisions-engine-path.md  # 决策记录：引擎路径存原始相对值
-├── .github/workflows/ci.yml  # CI：13 个单测 + /W4 警告门禁（GUI 目标不参与）
+│   ├── DEVELOPMENT.md       # 开发指南：仓库布局 / 构建 / 测试 / 提交约定 / 已知坑
+│   ├── decisions-engine-path.md  # 决策记录：引擎路径存原始相对值
+│   └── decisions-capture-capability.md  # 决策记录：无头抓屏能力接入
+├── .github/workflows/ci.yml  # CI：18 个测试目标 + /W4 警告门禁（GUI 目标不参与）
 ├── config.ini        # 默认配置（逐行注释）
 └── CMakeLists.txt    # 构建配置（含 OCRQF_BUILD_GUI 开关与 tests 聚合目标）
 ```

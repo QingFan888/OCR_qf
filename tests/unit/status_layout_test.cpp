@@ -1,4 +1,4 @@
-// app/status_layout_test.cpp
+// tests/unit/status_layout_test.cpp
 // 状态行布局纯逻辑回归测试（2026-12-09 状态栏文字显示 bug 修复，第二版）。
 //
 // 背景：状态栏文字显示不全、模糊。第一版把字号钳死在 [11,16]，方向错了——

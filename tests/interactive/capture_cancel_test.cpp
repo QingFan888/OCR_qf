@@ -2,7 +2,7 @@
 //   场景 1：拖动选框【过程中】按 Esc 取消 → 期望返回空。
 //   场景 2：松开鼠标【之后】按右键取消   → 期望返回空。
 // 判定标准：captureScreenRegion 返回空 vector（size==0）即代表「无选区、不识别」。
-#include "screen_capture.hpp"
+#include "app/screen_capture.hpp"
 
 #include <windows.h>
 #include <cstdio>

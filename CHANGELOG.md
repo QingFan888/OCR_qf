@@ -82,6 +82,7 @@
 - **程序出现错误后点击「设置」按钮设置窗口不再弹出**（`app/main.cpp`）：用户反馈——程序出错后点「设置」再也弹不出窗口。根因：单例判据完全依赖「物理句柄实时探测」，但窗口从「用户点关闭」到「SDK `pruneClosedWindows` 真正销毁」之间存在异步窗口期；若程序此时出错（主循环停止推进/异常），销毁永远不会发生，残留句柄让单例探测永久判定「已存活」→ 此后每次点「设置」都静默跳过。修法：点击自绘关闭按钮的那一刻即置位 `g_settingsCloseRequested` 标记，单例探测升级为「物理存活 **且** 未标记逻辑关闭」——逻辑关闭立即生效，不再等待物理销毁；标记只在窗口确认创建（compose 首帧）后复位，避免误伤重开。
 - **设置窗口「关闭后重开又冒出系统标题栏」**（`app/main.cpp`）：用户反馈——关闭设置窗口后重新打开，原生系统标题栏又出现了。根因：旧实现在剥样式处放了 `static bool frameStripped`，首次剥样式成功即置真且**永不复位**；该静态量是进程级的，与窗口实例无关——用户关掉设置窗口后下次点「设置」会创建**全新的** GLFW 窗口（带原生标题栏），而静态标记仍为 true → 剥样式分支被整个跳过 → 系统「—□×」标题栏与 compose 自绘标题栏上下叠加显示。修法：改为每帧无条件探测——`stripWindowFrame` 内部先 `GetWindowLongPtr` 比对，样式已是目标值就直接返回 false，不做任何系统调用副作用。「已剥好」时每帧只是一次 `GetWindowLongPtr` + 位比较，开销可忽略，换来对任意窗口实例（首开/重开/未来多开）都成立。
 - **裸 `FindWindowW` 命中其它进程同名窗口导致设置窗口永远弹不出**（`app/main.cpp`）：实测 Windows「设置」应用的宿主进程 `ApplicationFrameHost.exe` 主窗口标题恰为「设置」，裸 `::FindWindowW(nullptr, L"设置")` 全局匹配会命中它 → 设置窗口单例探测永久误判「已打开」→ 点侧边栏「设置」再也弹不出窗口。修法：改用 `EnumWindows` 回调，逐窗口取所属进程 ID，只保留与当前进程相同且标题完全相等的窗口。主窗口 "OCR QF" 与设置窗口「设置」都在本进程内，进程过滤后标题唯一性恢复成立。
+- **侧栏品牌区与标题栏重复（用户反馈）**（`app/main.cpp`）：侧栏顶部的放大镜图标 + "OCR QF" 与自绘标题栏 `titlebar.brand` 同一组重复显示。按用户指示只留标题栏一份——删除侧栏 `sidebar.brand` 整行（图标 + 标题，含窄屏只留图标的变体）；副标题「识别 · 翻译工作台」与三个导航按钮不受影响。影响面：仅 GUI 侧栏布局；识别逻辑、引擎层、CLI/HTTP/DLL 未触及。
 
 ### 新增
 
@@ -147,6 +148,7 @@
 
 ### 修复
 
+- **POST_BUILD 补拷默认 ONNX 模型到 `build/assets/`（clean 构建后设置页报「模型目录缺失」）**（`CMakeLists.txt`、`PACKAGING.md`）：OCR_qf 的 POST_BUILD 此前只拷字体与图标，漏掉 `assets/models/`（PP-OCRv6_tiny 的 det.onnx / rec.onnx）——GUI 按 exe 目录相对解析 `onnx_model_dir`（`app/ui/ui_state.cpp` 的 resolvePath / engineAvailable），旧 build/ 里是早前手工拷贝的模型掩盖了缺口，clean 重建后设置页显示「未检测到可用的 onnx 引擎（模型目录缺失）」。POST_BUILD 增加 `copy_directory` 一步整目录拷 `assets/models/`（递归、新模型文件自动跟进）到产物目录 `assets/models/`；在 build/ 下运行的 CLI/HTTP/DLL 同样受益。
 - **ORT arena 内存上界：大区域识别不再把私有字节撑到数 GB**（`config/app_config.{hpp,cpp}`、`engines/onnx/ort_lifecycle.cpp`、`engines/onnx/ort_engine.hpp`）：承接上一条「内存增长排查」——排查确认应用无泄漏，但 ORT `EnableMemPattern` 的默认 arena 按「历史最大输入形状」扩容并驻留，单次大区域截图可把私有字节一次性撑到 6~15GB 且**不回落**（重启才清）。新增配置键 `rec.arena_limit_mb`（0=关闭上界，默认；>0=arena 上限 MB，钳 256~16384）：开启时引擎在 `CreateEnv` 后经 `CreateArenaCfg`（**kSameAsRequested 精确扩容**，避免 kNextPowerOfTwo 的 2 倍预留提前吃掉上限内空间）+ `CreateAndRegisterAllocator` 注册 det/rec 共用的带上限 arena。
   - **关键教训（A/B 实测定理）**：仅注册 env 级 allocator **拦不住**暴涨——mem_pattern 的分配规划走 **session 默认 arena**，env 注册的 allocator 并不接管它（实测 limit=2048 下大区域识别仍冲 5.5GB，与 limit=0 无差别）。必须同时 `DisableCpuMemArena(options)` 关掉 session 默认 arena，分配才落到带上限 allocator，上限才真正生效。第一版只注册不关 arena，用户实测「结果没变化」即此因。
   - **可观测性**：注册/关闭失败不再静默（上一版静默失败导致排查绕弯），经 `diag::logFormat` 写诊断日志（受 `diag.enabled` 控制）。
@@ -158,6 +160,35 @@
   - **实测**：keepalive 15 轮私有字节第 2→15 轮仅涨 **36KB**（平台期，引擎层无泄漏）；stop/start 12 轮 stop 后回落正常。相对基线 ~131MB 增量但不再增长，属 ORT `EnableMemPattern` arena 按历史最大输入形状预留的**环境性高水位，非泄漏**。验证：GUI 全量构建零 error / 零 `/W4` 警告，ctest 19/19。
 - **全项目回调悬垂引用排查 + 清理一处隐患捕获**（`app/ui/ui_external_page.cpp`）：承接上一条 `addInput` 闪退修复，对全部跨帧事件回调（`onClick`/`onChange` 等 27 处）与 `std::thread` 捕获（6 处）逐一核实捕获列表的 `&` 前缀与被捕获对象来源。结论：`&live`/`&st`/`&field` 均为 `ui.state<AppState>` 引用或 `AppState` 成员（跨帧稳定，安全）；`clampFn`/`onToggle`/`avail`/`stPtr`/`doRefresh` 均为**值捕获**（安全）。唯一问题：`ui_external_page.cpp` 的 `btnStart.onClick` 捕获了 `&ext`，而 `ext` 是本页 `detectExternal()` 返回的**栈上局部值**——回调体当前未使用 `ext`（不崩），但捕获栈对象引用属隐患（将来若有人往回调里加 `ext.xxx` 即悬垂，编译器不提醒）。已移除该无用捕获并加注释说明。验证：GUI 全量构建零 error / 零 `/W4` 警告，ctest 19/19，`OCRQF_SELFTEST=1` 自检退出码 0。
 - **设置页所有文本输入框「输入即闪退」**（`app/ui/ui_widgets.cpp` `addInput`）：用户在 AI 识别卡片（或 onnx 模型目录、MyMemory 邮箱等任一文本框）里输入内容立刻闪退，弹出 Windows 错误对话框。根因是 **`ctx` 悬垂引用**——`addInput` 的 `onChange` lambda 按引用捕获了 `const SetCtx& ctx`，而 `ctx` 是 `renderSettingsPage` 栈上的局部对象；EUI-NEO 是 retained-mode，`onChange` 存进 Element 后跨帧存活，用户真正敲键盘时 `ctx` 早已析构，回调读写释放的栈内存（`ctx.refresh` / `ctx.st`）→ 闪退。这与 2026-12-08 修复的数值框闪退（`settings_input.hpp` 记录的悬垂引用）是**同一类根因**，但当时只修了 `addClampedInput`（改用 `ctx.st` 指针），漏掉了 `addInput`。修复：compose 期把回调真正用到的两个值取出按值捕获——`AppState* stPtr = ctx.st`（活在 `Ui::StateStore`，跨帧稳定）与 `bool doRefresh = ctx.refresh`；`field` 本身是 `AppState` 成员（`std::string&`），引用跨帧有效，维持引用捕获。**影响范围**：设置页/识别页共 14 个 `addInput` 输入框全部存在此缺陷（AI URL/Key/模型名、onnx 模型目录/runtime、MyMemory 邮箱、在线/本地 API、llama.cpp 等），一次修复全部治好。验证：GUI 全量构建零 error / 零 `/W4` 警告，ctest 19/19，`OCRQF_SELFTEST=1` 启动自检退出码 0 无崩溃。
+
+### 变更
+
+- **侧栏图标钮圆角改方弧（用户反馈「太圆」）**（`app/main.cpp`）：新增 `kNavRadius = 6.0f`，三个导航钮（识别/设置/外部入口）以 `.radius()` 覆盖按钮默认 overlay 圆角（32px 宽钮上近胶囊），选中态绿底改为方弧；构建零新增警告。
+- **识别页顶部操作条与设置折叠解耦（mockup A · commit D：操作按钮常显）**（`app/ui/ui_recognize_page.cpp`）：
+  - **操作条提升**：三个输入源（截图/粘贴图片/粘贴文本）自设置卡内「识别输入」分组提升为常显顶部操作条（带图标 160×36；`inW < 480` 退化为 36px 纯图标钮保可点）；右缘「识别设置 ▾ / 收起设置 ▴」开关独立控制设置卡折叠——解掉 commit C 折叠卡连带收起操作按钮的副作用。
+  - **设置卡瘦身**：仅展开态渲染（`if (!rs.collapseConfigCard)`）；卡头只留 chips 状态条（当前引擎/翻译/AI 复核），折叠按钮迁至操作条；「识别输入」分组（三按钮 + 提示文案）整块删除；引擎与翻译、AI 快捷配置两组不变；卡体提为 `cfgBody` lambda，卡片改 `components::card` 手动编排。
+  - **验证**：零新增警告；ctest 20/20；识别页折叠/展开双态实机截图——折叠态仅操作条 + 结果卡，展开态 chips 卡头 + 两分组完整。
+- **识别页配置卡默认折叠（mockup P1 ③ · commit C：首屏留给结果卡）**（`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_recognize_page.cpp`、`CMakeLists.txt`、`tests/unit/ui_state_defaults_test.cpp`）：
+  - **卡头状态条常显**：`collapseConfigCard`（默认 true，清空结果不重置，配置偏好）控制卡 1 折叠——折叠时卡头保留「当前引擎 / 翻译后端 / AI 复核」chips 一行 + 右缘「展开配置 ▾」按钮；展开后显示原三分组（引擎与翻译 / 识别输入 / AI 快捷配置）。
+  - **守护测试**：`tests/unit/ui_state_defaults_test.cpp` 8 断言（AppState/RenderState 折叠默认值），`ocr_qf_add_test` 自动注册（ctest 19→20）。
+  - **验证**：零新增警告；ctest 20/20；识别页首屏（折叠）与展开态实机截图双态确认。
+- **设置标签带三档（settings2 · commit B：settingsNavTier 纯函数 + 窗内设置页档位驱动）**（`app/ui/settings_nav_tier.hpp`、`app/ui/ui_settings_page.cpp`、`app/ui/ui_widgets.cpp`、`CMakeLists.txt`、`tests/unit/settings_nav_tier_test.cpp`）：
+  - **档位纯函数**：`settingsNavTier(contentW)`——Wide ≥1000 / Medium ≥760 / Narrow <760；图标开关（Wide 带图标、中/窄仅文字）、标签宽钳制（Wide [96,192]、中/窄 [84,112]，字号 24px 下图标+5 字需 ≥192 才不截断）、内容内边距（22/14/10）、标签行数（≥460 一行、否则两行 3+2）、脚注位置（Narrow 退内容下）——全部单一来源纯函数；主入口几何（tabW/tabRows/tabStripH/scrollH/contentPad）改由档位派生，替换 commit A 的定值。
+  - **navItem 图标可选**：`iconCode==0` 跳过 `btn.icon`（中/窄档仅文字）；标签循环改 `tabLoop` lambda，rows==2 时追加第二行 `settings.tabs2`（EUI row 无 wrap API，换行以两行实现）。
+  - **守护测试**：`tests/unit/settings_nav_tier_test.cpp` 21 断言（档位边界 1000/999/760/759/0、图标开关、宽钳制含 @800 落区间与 @2000 上限、内边距、行数 460/459、脚注位置），`ocr_qf_add_test` 自动注册 ctest（18→19）。
+  - **验证**：`ninja OCR_qf tests` 零新增警告；`ctest` 19/19；1200/900/520 三档实机截图——宽档图标+全标签不截断、中档仅文字+脚注在头行右、窄档两行标签+脚注退内容下。
+- **设置页窗内化（settings2 · commit A：图标栏侧栏 + 窗内切页 + 横排标签带）**（`app/main.cpp`、`app/ui/ui_settings_page.{hpp,cpp}`）：
+  - **侧栏升格**：窄屏变体（48px 图标栏）升为唯一形态——识别/设置/外部入口三个纯图标按钮，选中态 = `currentTab` 高亮；宽屏不再显示文字侧栏。
+  - **窗内切页**：`rs.currentTab==1` 把设置页挂进主内容区（设置页自绘头行 + 标签带 + 滚动区）；设置子窗口机器整组删除（settingsWindowCompose / openSettingsWindow / settingsWindowAlive / g_settingsCloseRequested / 僵死壳判定 / 子窗口定位与剥样式）——窗内页没有窗口生命周期，「关窗→重开」竞态整类消失。
+  - **设置页本体**：头行（品牌 + 搜索框 + 自动保存脚注）+ 5 分区横排标签带（`widgets::navItem`，宽夹 [96,132]）+ 内容滚动区；5 分类分组、行式列表与搜索语义不变。
+  - **验证**：`ninja OCR_qf` 零新增警告；`ctest` 18/18；实机截图识别/设置/外部入口三标签切换正确、设置页头行 + 标签带 + 内容渲染正常。
+- **P0 结构重构：CMake 样板收敛 + 测试迁 `tests/` + 新增 `docs/DEVELOPMENT.md`**（`CMakeLists.txt`、`tests/`、`docs/DEVELOPMENT.md`、`README.md`、`docs/TESTING.md`、`docs/USAGE_GUIDE.md`、`docs/API_REFERENCE.md`、`.github/workflows/ci.yml`、`tools/make_repeat_test_img.cpp`）：结构评审后的 P0 三条，行为口径不变、纯结构收敛。
+  - **CMakeLists 收敛（649 → 514 行）**：新增 `ocr_qf_common` INTERFACE 库——include root + deps/include、`/utf-8`、`NOMINMAX` 只写一次，所有非 GUI 目标链接（GUI 目标不链接、保持显式标志，避免重编 GUI）；抽出 `OCRQF_CORE_SOURCES` / `OCRQF_SHELL_SOURCES` 共用源集合（GUI 与四外壳 / session_json_test 不再分别罗列同一组源）；新增 `ocr_qf_add_test()` / `ocr_qf_add_interactive_test()` 助手——测试源缺省 `tests/unit/<name>_test.cpp`、ctest 名自动去 `_test` 后缀、`RUNTIME_DLL` 选项保留条件注册。
+  - **ctest 去重与命名统一**：`instance_control` 不再双重注册（旧版 CTest 块与内联各注册一次，ctest 19 项）；`status_layout` 旧内联注册名带 `_test` 后缀、与块内命名不一致——现统一为去后缀命名。本地 ctest 18 项 / CI 16 项，与文档口径一致。
+  - **tests/ 迁移（22 个文件）**：18 个单元测试入 `tests/unit/`（17 个自 `app/`、`screen_grab_test` 自 `core/screen_grab/`）；3 个截图交互测试（capture / capture_cancel / capture_phys）入 `tests/interactive/`；`make_repeat_test_img.cpp` 自 `app/` 迁 `tools/`（`app/` 只保留 GUI 源）。include 全为根相对路径，除 3 个 capture 测试的 screen_capture.hpp include 加 app/ 前缀外零改动；14 个文件头注释路径同步。
+  - **新增 `docs/DEVELOPMENT.md`**：仓库布局与新文件落位约定、构建目标与 rc.exe 坑、测试速览、提交约定、已知坑；`CMakeLists.txt` 中原悬空引用（指向当时不存在的本文件）变为可达。ADR 中旧测试路径按历史记录保留不回改。
+  - **文档口径统一（13/17/18/19 漂移）**：README / TESTING / USAGE_GUIDE / ci.yml 统一为「tests 聚合 18 个测试可执行文件；ctest 本地 18、CI 16」；TESTING 表补 `compat_layer_test` 行（74 断言）与 §2.3g 小节、§3.2 清单补 4 个 exe；`docs/API_REFERENCE.md` 的 session_json_test 路径更新。
+  - **验证**：本机重 configure + 构建零 error、自有代码零 `/W4` 警告（存量 D9007/D9025 命令行提示不计）；`ctest` 18/18 通过（28.76s）；compat_layer_test 直跑 74/74。
 
 ## [v1.0.5] - 2026-12-09
 

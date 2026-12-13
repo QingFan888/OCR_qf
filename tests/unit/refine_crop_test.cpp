@@ -1,4 +1,4 @@
-// app/refine_crop_test.cpp
+// tests/unit/refine_crop_test.cpp
 // refine 放大裁剪矩形几何的纯逻辑单元测试：refineCropRect（core/refine_crop.hpp）。
 // 不依赖 ONNX Runtime 与 OpenCV，可独立构建运行。
 //

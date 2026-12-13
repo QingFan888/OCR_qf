@@ -99,19 +99,6 @@ static HWND findWindowByTitle(const wchar_t* title) {
     return ctx.found;
 }
 
-// 剥掉窗口的原生标题栏与可调边框样式（无边框化）。
-// 只动 GWL_STYLE，不动 GWL_EXSTYLE；WS_POPUP 不需要——保留 WS_OVERLAPPED 的
-// 父窗口关系，GLFW 的输入桥接与消息泵不受影响。
-// 返回是否成功改动样式。
-static bool stripWindowFrame(HWND hwnd) {
-    if (!hwnd) return false;
-    const LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
-    const LONG_PTR want = style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX |
-                                     WS_MAXIMIZEBOX | WS_SYSMENU);
-    if (want == style) return false;   // 已是无边框
-    return ::SetWindowLongPtrW(hwnd, GWL_STYLE, want) != 0;
-}
-
 // 让窗口进入「可拖拽」状态：释放鼠标捕获 + 注入 WM_NCLBUTTONDOWN/HTCAPTION，
 // 由 Windows 的 MoveLoop 接管后续拖拽直到鼠标松开。这是无边框窗口拖拽的标准
 // Win32 手法（SDK 的 beginWindowMove 在 Windows 无实现）。
@@ -140,8 +127,8 @@ static void closeWindowByPostMessage(HWND hwnd) {
 //
 // 背景（实测根因）：主窗口 cfg.decorated(false) 后，GLFW 创建出的窗口样式为
 // WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU——**没有 WS_THICKFRAME**（可缩放边框），
-// 也没有任何补回机制，故窗口完全无法调整大小。设置窗口同理（stripWindowFrame
-// 主动剥掉了 WS_THICKFRAME）。SDK 的 GLFW 后端未暴露缩放相关 API。
+// 也没有任何补回机制，故窗口完全无法调整大小。
+// SDK 的 GLFW 后端未暴露缩放相关 API。
 //
 // 方案 B 两步（零 SDK 改动，业界无边框窗口通用做法，Electron/Tauri 底层同此）：
 //   ① SetWindowLongPtr 补回 WS_THICKFRAME（样式恢复）；
@@ -229,35 +216,8 @@ static bool enableBorderlessResize(HWND hwnd) {
     return styleChanged;
 }
 
-// 判断按标题找到的窗口句柄是否「真实存活」。
-// 背景：PostMessage(WM_CLOSE) 是异步的——消息入队后要等下一帧事件泵才由 GLFW
-// 置 shouldClose，SDK 的 pruneClosedWindows 再销毁窗口（DestroyWindow）。这期间
-// FindWindowW 仍能找到句柄，但窗口逻辑上已死。
-// 注意：GLFW 公共 API 只有 glfwGetWin32Window（GLFWwindow*→HWND），**没有**
-// HWND→GLFWwindow* 反向查询，应用层无法经 GLFW 读 shouldClose（2026-12-10 托盘
-// 修复时已实锤）。故这里改用纯 Win32 判定，不依赖 GLFW：
-//   · IsWindow(hwnd)         → 句柄是否仍有效（DestroyWindow 后即失效）；
-//   · 两者皆真               → 窗口存活，不重复打开；
-//   · 任一为假               → 窗口已销毁/关闭途中，放行重开。
-static bool isWindowAlive(HWND hwnd) {
-    if (!hwnd) return false;
-    return ::IsWindow(hwnd) != FALSE;
-}
-
-// ── 设置窗口「逻辑关闭」标记（2026-12-11 加固）──
-// 背景：单例判据此前完全依赖「物理句柄实时探测」（FindWindowW + IsWindow）。
-// 但窗口从「用户点关闭」到「SDK pruneClosedWindows 真正销毁」之间存在异步
-// 窗口期（PostMessage 入队 → 下一帧事件泵 → DestroyWindow）。若程序此时
-// 出错（主循环停止推进/异常），销毁永远不会发生，残留句柄让单例探测永久
-// 判定「已存活」→ 此后每次点「设置」都静默跳过，窗口再也弹不出来
-//（用户报告的「程序出现错误后点设置不再弹出」的根因）。
-// 修法：点击自绘关闭按钮的那一刻即置位本标记，单例探测升级为
-// 「物理存活 且 未标记逻辑关闭」——逻辑关闭立即生效，不再等待物理销毁。
-// 标记只在窗口确认创建（compose 首帧）后复位，避免误伤重开。
-static std::atomic<bool> g_settingsCloseRequested{false};
-
 // ═══════════════════════════════════════════════════════════════════════════
-// 窗口首开定位（2026-12-11）：主窗口 + 设置子窗口的默认位置。
+// 窗口首开定位（2026-12-11）：主窗口的默认位置。
 //
 // 背景（SDK 实测结论）：
 //   · SDK 的 GLFW 版 createWindow（window_backend.cpp:540）只调
@@ -320,53 +280,9 @@ static bool centerWindowInWorkArea(HWND hwnd, float vBias = 0.33f) {
                           SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
 }
 
-// 把 child 窗口定位到「工作区水平居中、垂直偏上」——标准次级窗口行为。
-// 注意：不用 parent 尺寸做基准——设置窗口可能比主窗口还大（逻辑 760×560
-// 经 DPI 缩放后 776×599 > 主窗口 900×560 的垂直方向），用 parent 尺寸会
-// 算出负偏移被钳到 0，且主窗口被用户拖动后每帧位置都会变。工作区是稳定
-// 基准，定位一次即收敛。parent 仅用于「多显示器时跟随主窗口所在屏」。
-static bool centerChildInWorkArea(HWND child, HWND parent, float vBias = 0.33f) {
-    if (!child) return false;
-    // 多显示器：取 parent 所在屏的工作区；parent 不可用则用主屏。
-    HMONITOR mon = (parent && ::IsWindow(parent))
-                     ? ::MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST)
-                     : ::MonitorFromPoint({0, 0}, MONITOR_DEFAULTTONEAREST);
-    RECT wa{};
-    if (mon) {
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (::GetMonitorInfoW(mon, &mi)) wa = mi.rcWork;
-    }
-    if (wa.right <= wa.left || wa.bottom <= wa.top) {
-        if (!getMonitorWorkArea(nullptr, wa)) return false;
-    }
-    RECT cr{};
-    if (!::GetWindowRect(child, &cr)) return false;
-    const int winW = cr.right - cr.left;
-    const int winH = cr.bottom - cr.top;
-    const int areaW = wa.right - wa.left;
-    const int areaH = wa.bottom - wa.top;
-    int x = wa.left + std::max(0, (areaW - winW) / 2);
-    int y = wa.top  + std::max(0, int((areaH - winH) * vBias));
-    if (winW > areaW) x = wa.left;
-    if (winH > areaH) y = wa.top;
-    return ::SetWindowPos(child, nullptr, x, y, 0, 0,
-                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) != FALSE;
-}
-
 // 首帧定位标记（进程级 atomic）。compose 每帧都会跑，只在第一次拿到 HWND
 // 时定位一次；之后用户拖动/系统重排都不再覆盖（尊重用户意图，OS 原生行为）。
 static std::atomic<bool> g_mainWindowPlaced{false};
-
-// 判断窗口是否「可见且有有效尺寸」。僵死判定用：窗口虽存活但既不可见
-// 又是 0 尺寸，说明它已无法承载任何交互，必须允许重开覆盖。
-static bool windowHasVisibleArea(HWND hwnd) {
-    if (!hwnd) return false;
-    if (::IsWindowVisible(hwnd) == FALSE) return false;
-    RECT r{};
-    if (::GetWindowRect(hwnd, &r) == FALSE) return false;
-    return (r.right - r.left) > 0 && (r.bottom - r.top) > 0;
-}
 
 // ── 托盘重启/退出请求消费（C 桥接，定义在 app/tray.cpp）──
 // 托盘采用「符号遮蔽」方案：app/tray.cpp 导出与 eui_neo.lib 同名的 eui_tray_*，
@@ -404,301 +320,13 @@ tokensFromPalette(const app::UiPalette& p) {
     return tok;
 }
 
-// ── 设置窗口（2026-12-10 原型：设置从主窗口内切页改为独立子窗口）──
-// 设计要点（方案 C + 用户决策）：
-//   · 单例：以「设置窗口句柄是否真实存在」为准防重复弹出（见 openSettingsWindow）；
-//   · 非模态：modal(false)，用户可边改设置边看识别页；
-//   · 关窗保存配置：设置页 onChange 本就走 saveConfig/requestConfigSave 落盘，
-//     配置在改动当时即写入内存 + 排队落盘，点 X 关窗不丢配置（见 compose 内说明）；
-//   · 子窗口点 X 直接销毁、不进托盘（SDK 对子窗口无托盘拦截，符合预期）。
-//
-// 2026-12-11 修复「第一次点设置不显示、关闭后第二次才显示」的竞态：
-//   旧实现用 g_settingsOpen 标志做单例，且只在自绘关闭按钮 onClick 里复位。
-//   但 PostMessage(WM_CLOSE) 是异步的——标志复位时窗口句柄还没被 SDK 销毁
-//   （pruneClosedWindows 要等下一帧事件泵）。于是「标志已复位、窗口仍残留」
-//   的窗口期内再点「设置」，openWindow 提交的新请求会撞上残留窗口，导致新窗口
-//   内容/边框渲染异常（第一次点击框不显示）。
-//   修复：彻底移除该标志，单例以窗口句柄实时探测为准（见 settingsWindowAlive
-//   与 openSettingsWindow）。句柄由 Windows 在窗口销毁时即刻失效，探测天然与
-//   SDK 生命周期同步，不存在「标志复位早于窗口销毁」的竞态窗口期。无论窗口
-//   以何种方式关闭（自绘按钮 / Alt+F4 / 系统菜单），都能正确判定。
-//
-// 2026-12-11 二次加固（「程序出错后点设置不再弹出」修复）：
-//   纯句柄探测仍有盲区——若程序出错导致主循环停止推进，关窗后的异步销毁
-//   （pruneClosedWindows）永远执行不到，残留句柄让探测永久判定「存活」，
-//   每次点击都静默跳过。现叠加「逻辑关闭标记」（点关闭按钮即刻置位，
-//   compose 首帧复位）+「僵死壳判定」（存活但无可见区域视为死亡）两层
-//   自愈，详见 g_settingsCloseRequested 与 settingsWindowAlive 注释。
-
-// 设置窗口 compose：共享 g_appState，渲染设置页。签名与 DslWindowCompose 一致
-// （std::function<void(Ui&, const Screen&)>），由 openWindow 在子窗口 UI 更新
-// 阶段调用。screen 是该子窗口自己的逻辑尺寸，布局按新窗口宽度自适应。
-//
-// 2026-12-10 路 1：顶部加自绘标题栏（拖拽 + 关闭），并在首帧用 Win32 剥掉
-// 原生标题栏样式（见文件头「无边框窗口支持」说明）。
-static void settingsWindowCompose(eui::Ui& ui, const eui::Screen& screen) {
-    AppState& st = g_appState;
-    ensureConfigLoaded();   // 幂等：主窗口已加载则直接跳过
-
-    RenderState rs = snapshotState(st);
-
-    // ── 剥掉原生标题栏（无边框化）——每帧幂等，不用静态标记 ──
-    // 子窗口由 SDK 创建时始终带原生标题栏（app_main.cpp 的 createManagedWindow
-    // 不设 decorated，取默认 true），需在 compose 里拿到本窗口 HWND 后
-    // SetWindowLongPtr 剥掉 WS_CAPTION 等样式。
-    //
-    // 2026-12-11 修复「关闭后重开又冒出系统标题栏」：
-    //   旧实现在此放了 `static bool frameStripped`，首次剥样式成功即置真且
-    //   **永不复位**。该静态量是进程级的，与窗口实例无关——用户点自绘关闭
-    //   按钮关掉设置窗口后，下次点侧边栏「设置」会创建一个**全新的** GLFW
-    //   窗口（带原生标题栏），而静态标记仍为 true → 剥样式分支被整个跳过 →
-    //   系统「—□×」标题栏与 compose 自绘标题栏上下叠加显示。
-    //   （SDK 无 per-window 的 decorated 开关，子窗口只能靠这条 Win32 路径。）
-    //
-    //   现改为每帧无条件探测：stripWindowFrame 内部先 GetWindowLongPtr 比对，
-    //   样式已是目标值就直接返回 false，不做任何系统调用副作用。因此
-    //   「已剥好」时每帧只是一次 GetWindowLongPtr + 一次位比较，开销可忽略，
-    //   换来的是对任意窗口实例（首开/重开/未来多开）都成立。
-    {
-        HWND hwnd = findWindowByTitle(L"设置");
-        if (hwnd && stripWindowFrame(hwnd)) {
-            // 只在「本帧真的改了样式」时落日志：正常一次开窗口只会出现一条。
-            // 重开窗口时这条会再次出现，正是「新窗口已重新剥样式」的验证信号。
-            diag::log("settings window: native frame stripped (borderless)");
-        }
-        // ── 缩放支持（2026-12-11 方案 B）──
-        // stripWindowFrame 剥掉了 WS_THICKFRAME（连同 WS_CAPTION），窗口无法
-        // 缩放。这里在剥样式**之后**补回 WS_THICKFRAME + 挂载 WM_NCHITTEST
-        // 子类化（幂等，见 enableBorderlessResize）。顺序不可颠倒：先剥样式
-        // 再补回，避免 GLFW 重建样式时与补回的样式冲突。
-        if (hwnd && enableBorderlessResize(hwnd)) {
-            diag::log("settings window: resize enabled (WS_THICKFRAME restored + NCHITTEST)");
-        }
-        // ── 设置窗口定位（2026-12-11）──
-        // 子窗口 SDK 无位置 API（见「窗口首开定位」段注释），默认落 (0,0)。
-        // 把它定位到「工作区水平居中、垂直偏上」——标准次级窗口行为。
-        //
-        // 2026-12-11 修复「第二次打开跑到左上角」：
-        //   旧实现用 static 的 lastW/lastH 做「连续两帧尺寸一致才定位」的
-        //   稳定判定，且**关闭时不复位**。第二次打开新窗口时，compose 首帧
-        //   GetWindowRect 返回逻辑尺寸（760×560），与残留的物理尺寸（776×599）
-        //   不一致；若窗口此后尺寸一直稳定，就再也不会出现「两帧相同」，
-        //   placed 永不置位 → 定位代码永不执行 → 窗口停在 (0,0)。
-        //
-        //   现改为**窗口句柄身份**判定：每帧检测设置窗口句柄，发现是「新句柄」
-        //   （新开的窗口）即重置 placed 并立即定位（compose 首帧窗口已创建、
-        //   尺寸有效，居中计算天然正确）。同一窗口生命周期内只定位一次，
-        //   尊重用户拖动/系统重排。句柄变化即新窗口，天然覆盖「关→重开」场景。
-        static HWND placedHwnd = nullptr;
-        static bool placed = false;
-        if (hwnd && hwnd != placedHwnd) {
-            // 新窗口（句柄变化）→ 重置状态并立即定位
-            placed = false;
-            placedHwnd = hwnd;
-        }
-        if (hwnd && !placed) {
-            if (centerChildInWorkArea(hwnd, findWindowByTitle(L"OCR QF"))) {
-                placed = true;
-                diag::log("settings window: placed in work area (center-top)");
-            }
-        }
-    }
-
-    // ── 首帧复位「逻辑关闭」标记（2026-12-11 加固）──
-    // 窗口确认创建成功（compose 已被 SDK 调用）→ 复位标记，本窗口进入
-    // 「可被单例探测认作存活」状态。复位放在 compose 而非 openWindow：
-    // openWindow 只是把请求入队，真正创建要等主循环消费，此时若窗口创建
-    // 失败（createManagedWindow 返回空），标记保持置位，下次点击仍可重开。
-    g_settingsCloseRequested.store(false, std::memory_order_relaxed);
-    diag::log("settings window: compose entered (window created & first frame)");
-
-    // 主题/字号/样式与主窗口同一套（保证设置窗口与主界面视觉一致）。
-    app::UiThemeName themeName = app::UiThemeName::Blue;
-    if (!app::uiThemeNameFromStr(rs.cfg.ui_theme, themeName))
-        themeName = app::UiThemeName::Blue;
-    const app::UiTheme theme = app::resolveUiTheme(themeName);
-    const components::theme::ThemeColorTokens& th = tokensFromPalette(theme.palette);
-    const core::Color thAccent = toSdkColor(theme.accent);
-    const core::Color thWarn = toSdkColor(theme.warn);
-    const float fs = rs.cfg.font_size;
-    widgets::Style style{th, thAccent, thWarn, fs};
-
-    // ── 自绘标题栏常量 ──
-    // 高度用文件级 kTitleBarH（与 WM_NCHITTEST 命中测试共用，单一来源）；
-    // 按钮 32x28，关闭按钮 hover 红底。
-    constexpr float kTitleBtnW = 32.0f;
-    constexpr float kTitleBtnH = 28.0f;
-    const float titleFont = widgets::scaledFont(fs, 13.0f);
-
-    // ── 内容区几何（2026-12-11 桌面端改版）──
-    // 设置页 = 左侧分类导航 + 右侧分组行式列表（renderSettingsPage 内部自绘）。
-    // 导航宽按响应式断点推导（settingsNavWidth，与页面内部共用同一函数）；
-    // 右侧 scrollView 只收 float，故内容区宽度在这里算好传给页面。
-    // 兜底：totalW - navW 最小 240，防极窄窗口下内容区变负（旧版 UI 问题）。
-    const float totalH = screen.height - kTitleBarH;
-    const float navW = settingsNavWidth(screen.width);
-    const float contentW = std::max(240.0f, screen.width - navW);
-
-    auto root = ui.stack("settings.root")
-                  .size(screen.width, screen.height)
-                  .content([&] {
-        // ── 整页背景 ──
-        ui.rect("settings.bg")
-           .size(core::SizeValue::fill(), core::SizeValue::fill())
-           .color(th.background).build();
-
-        // ── 纵向：标题栏 + 内容区（导航 + 滚动列表）──
-        ui.column("settings.col")
-           .size(core::SizeValue::fill(), core::SizeValue::fill())
-           .gap(0.0f)
-           .content([&] {
-            // ══════ 自绘标题栏（拖拽区 + 关闭按钮）══════
-            // 用 stack 叠层而非 row：拖拽区/标题文字/关闭按钮三者需要各自定位
-            // （position 只在 stack 中覆盖自动对齐，row 里不可靠），且关闭按钮
-            // 必须压在拖拽区之上才能接收点击。
-            ui.stack("settings.titlebar")
-               .width(core::SizeValue::fill()).height(kTitleBarH)
-               .content([&] {
-                // ① 标题栏底色：与侧边栏同款 surface，形成视觉分隔。
-                ui.rect("settings.titlebar.bg")
-                   .size(core::SizeValue::fill(), core::SizeValue::fill())
-                   .color(th.surface).build();
-
-                // ② 拖拽区：占满整栏宽，onPress 触发 Win32 标题栏拖拽。
-                //    整栏宽即可——关闭按钮 zIndex 更高，点击命中按钮而非拖拽区。
-                ui.rect("settings.titlebar.drag")
-                   .size(core::SizeValue::fill(), core::SizeValue::fill())
-                   .color(components::theme::withOpacity(th.background, 0.0f))
-                   .zIndex(1)
-                   .onPress([](const eui::PointerEvent&, const eui::Rect&) {
-                       HWND hwnd = findWindowByTitle(L"设置");
-                       beginTitleBarDrag(hwnd);
-                   }).build();
-
-                // ③ 标题文字（靠左，zIndex 高于拖拽区保证可读，但不拦截点击：
-                //    text 非 interactive，指针事件穿透到下层拖拽区）。
-                ui.text("settings.titlebar.title")
-                   .text("设置").fontSize(titleFont).fontWeight(600)
-                   .color(th.text)
-                   .zIndex(2)
-                   .position(12.0f, (kTitleBarH - titleFont) * 0.5f)
-                   .build();
-
-                // ④ 关闭按钮（靠右，zIndex 最高）：Win32 PostMessage WM_CLOSE 关窗。
-                //    注意：这里**不再**复位 g_settingsOpen——PostMessage 是异步的，
-                //    此刻窗口句柄还没被 SDK 销毁，立即复位标志会造成「标志已清、
-                //    窗口残留」的竞态窗口期（正是旧版重开不显示的根因）。标志复位
-                //    统一交给主窗口 compose 的句柄探测（见 compose 内说明）。
-                auto btnClose = components::button(ui, "settings.titlebar.close");
-                btnClose.icon(0xF00D).text("")
-                        .size(kTitleBtnW, kTitleBtnH)
-                        .fontSize(widgets::scaledFont(fs, 13.0f)).theme(th, false);
-                btnClose.onClick([]() {
-                    // 先置「逻辑关闭」标记再发 WM_CLOSE：标记立即生效，
-                    // 单例探测不再依赖物理销毁时机（见 g_settingsCloseRequested
-                    // 注释）。即使 WM_CLOSE 因出错未能送达/销毁延迟，标记也已
-                    // 让下次点击可以重开，杜绝「错误后设置窗口永不再弹」。
-                    g_settingsCloseRequested.store(true, std::memory_order_relaxed);
-                    HWND hwnd = findWindowByTitle(L"设置");
-                    closeWindowByPostMessage(hwnd);
-                    diag::log("settings window: closed via titlebar button");
-                });
-                btnClose.zIndex(3).position(screen.width - kTitleBtnW - 8.0f,
-                                            (kTitleBarH - kTitleBtnH) * 0.5f)
-                         .build();
-            });
-
-            // ══════ 内容区：左侧导航 + 右侧分组行式列表 ══════
-            // 2026-12-11 桌面端改版：旧版是「纯卡片流 scrollView」，现改为
-            // renderSettingsPage 内部自绘「侧栏导航（含底色）+ 内容滚动区」。
-            // 导航宽与内容区宽按响应式断点在此算好（settingsNavWidth 与页面
-            // 内部共用同一函数，杜绝两处脱节），页面内部只负责渲染。
-            renderSettingsPage(ui, rs, st, style, screen.width, totalH, contentW);
-        });
-    });
-    root.build();
-}
-
-// 探测设置窗口当前是否「真实存活且可用」：句柄存在且有效。
-// 这是设置窗口单例的判据——取代旧的 g_settingsOpen 标志（标志会在
-// PostMessage 异步关窗的窗口期内与 SDK 实际销毁状态脱节，引发重开竞态）。
-//
-// 2026-12-11 加固（「程序出错后点设置不再弹出」修复）：
-//   纯句柄探测有个盲区——若窗口句柄因异常残留（出错导致主循环停止推进，
-//   pruneClosedWindows 永远没机会销毁；或窗口被隐藏/尺寸归零成僵死壳），
-//   IsWindow 仍为真 → 单例判定「存活」→ 每次点击都静默跳过，永不再弹。
-//   现在叠加两层自愈判定，任一命中即视为「不可用」，放行重开：
-//     ① 逻辑关闭标记已置位（用户点过关闭，无论物理销毁是否完成）；
-//     ② 窗口存活但无可见区域（不可见或 0 尺寸 = 僵死壳，无法承载交互）。
-//   两种情况都只放行重开 + 落日志，不越界裸 DestroyWindow（物理销毁交给
-//   SDK 正常路径，避免 GLFW 内部状态与 SDK 生命周期脱节）。
-static bool settingsWindowAlive() {
-    // 2026-12-11 关键修复：findWindowByTitle 已改为「进程过滤」版（见函数定义），
-    // 只匹配本进程窗口，不会再被系统「设置」应用（ApplicationFrameHost）干扰。
-    HWND hwnd = findWindowByTitle(L"设置");
-    // ① 逻辑关闭标记置位 → 一律视为不存活（关窗即刻生效，不等物理销毁）。
-    //    标记已足够让单例放行重开；物理销毁交给 SDK 正常路径（pruneClosed
-    //    检测到 shouldClose 后自行销毁），应用层不越界裸 DestroyWindow——
-    //    那会让 GLFW 内部状态与 SDK 生命周期脱节。
-    if (g_settingsCloseRequested.load(std::memory_order_relaxed)) {
-        diag::log("settings window: close flag set, treat as not alive (self-heal)");
-        return false;
-    }
-    if (!isWindowAlive(hwnd)) return false;   // 句柄不存在或已失效 → 可重开
-    // ② 僵死壳判定：存活但无可见区域（隐藏/0 尺寸）→ 无法承载交互，
-    //    视为不存活放行重开。残留句柄由 SDK 或新窗口创建后自然覆盖。
-    if (!windowHasVisibleArea(hwnd)) {
-        diag::log("settings window: alive but no visible area (zombie), treat as dead");
-        return false;
-    }
-    return true;
-}
-
-// 弹出设置窗口（单例 + 非模态）。在侧边栏「设置」按钮 onClick 里调用。
-// 注：DslWindowConfig / openWindow 均在 namespace app（eui/app.h、eui/dsl_app.h），
-// 与 OCR_qf 自身的 app 命名空间同名——本文件就在 namespace app 内，直接限定名引用。
-//
-// 单例判据 = 窗口句柄实时探测 + 逻辑关闭标记（settingsWindowAlive）：
-//   · 窗口存活且未标记逻辑关闭 → 直接返回，不叠加；
-//   · 逻辑关闭标记已置位（关窗即刻生效，不等物理销毁）→ 放行重开；
-//   · 句柄在但已标记关闭/僵死（关窗途中或异常残留）→ 放行重开，
-//     新窗口创建后旧残留由 SDK pruneClosed 或标题匹配自然覆盖；
-//   · 句柄不存在 → 放行创建。
-// 标记复位时机 = 新窗口 compose 首帧（窗口确认创建成功后），复位早于任何
-// 下一次点击，不存在「标志复位早于窗口销毁」的竞态窗口期。
-static void openSettingsWindow() {
-    diag::log("settings window: nav button clicked, probing singleton");
-    if (settingsWindowAlive()) {         // 单例：窗口真实存活则不叠加
-        diag::log("settings window: already alive, skip reopen");
-        return;
-    }
-    // ── 2026-12-11 根因 4 加固（修订版）：放行重开前只回收「明确死亡」的残留 ──
-    // 上一版无条件对残留句柄补发 WM_CLOSE，存在严重误伤：
-    //   ① settingsWindowAlive() 返回 false 的常见情形是「逻辑关闭标记置位」
-    //      ——它由 compose 首帧复位，而 compose 要到主循环消费开窗请求时才执行。
-    //      此刻旧窗口可能完全健康，只是标记还没轮到复位；
-    //   ② PostMessage(WM_CLOSE) 是异步的，新窗口创建前旧窗口已收到关闭消息，
-    //      新旧窗口生命周期交叠（DslWindowManager::createPending 无去重），
-    //      表现即「点设置后窗口闪一下/不显示」。
-    // 现改为只在「窗口句柄存在但已不可见（僵死壳）」时才补发 WM_CLOSE；
-    // 标记置位而窗口仍可见时一律不动它——新窗口创建后 SDK 的
-    // pruneClosedWindows 会自然完成销毁。
-    {
-        HWND residual = findWindowByTitle(L"设置");
-        if (isWindowAlive(residual) && !windowHasVisibleArea(residual)) {
-            diag::log("settings window: zombie residual found, sending WM_CLOSE to recycle");
-            closeWindowByPostMessage(residual);
-        }
-    }
-    DslWindowConfig cfg;
-    cfg.title("设置")
-       .pageId("settings_window")
-       .logicalWindowSize(760, 560)   // 逻辑单位，继承主应用 uiScale（字号缩放跟随）
-       .modal(false);                 // 非模态：可边改设置边看识别页
-    app::openWindow(cfg, settingsWindowCompose);
-    app::requestUpdate();
-    diag::log("settings window: open request submitted");
-}
+// ── 设置页窗内化（2026-12-13 settings2）──
+// 设置从独立子窗口改为主窗口内切页（rs.currentTab==1）：子窗口机器
+//（settingsWindowCompose / openSettingsWindow / settingsWindowAlive /
+// g_settingsCloseRequested / 僵死壳判定 / 子窗口定位与剥样式）整组删除——
+// 窗内页没有窗口生命周期，「关窗→重开」竞态整类消失。
+// 设置页本体 = app/ui/ui_settings_page.cpp（头行 + 分区标签带 + 滚动区），
+// 由主内容区分派挂载；窄屏分档见 settingsNavTier（commit B）。
 
 // 注：wideToUtf8（UTF-16 → UTF-8）复用 app/ui/ui_external_page.hpp 的声明
 //（定义在 ui_external_page.cpp），避免与既有 app::wideToUtf8 重复定义（LNK2005）。
@@ -856,8 +484,8 @@ const DslAppConfig& dslAppConfig() {
     cfg.title("OCR QF");
     // ── 无边框（2026-12-10 路 1）──
     // 关掉系统标题栏，改由 compose 里的自绘标题栏提供拖拽/最小化/关闭。
-    // 注意 decorated 是 app 级全局，子窗口（设置窗口）不受此影响——它由
-    // settingsWindowCompose 首帧用 Win32 SetWindowLongPtr 单独剥样式。
+    // 注：decorated 是 app 级全局；2026-12-13 设置页窗内化后主窗口是
+    // 唯一窗口，不再存在子窗口剥样式路径。
     cfg.decorated(false);
     // 布局优化：窗口高度由 640 降至 560。
     // 原 640 时卡片内容只占约 560，底部出现大片留白、视觉重心偏下。
@@ -945,10 +573,6 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
     // 唯一的边缘场景：滑块拖到一半立刻点 X，防抖 worker 可能还在 300ms 静默期。
     // 但防抖 worker 是进程级常驻线程，静默期一到必落盘（最后一次请求必落盘是
     // 其语义保证），关窗不会丢失它。故此处不需要每帧 flush 兜底。
-    //
-    // 设置窗口单例不再依赖任何应用层标志（2026-12-11）：openSettingsWindow
-    // 每次用 FindWindowW + IsWindow 实时探测窗口句柄（见 settingsWindowAlive），
-    // 句柄即唯一真相源，无需跨帧复位，也就没有「标志与窗口销毁脱节」的竞态。
 
     // ── 托盘「重启 / 退出」请求消费（UI 线程）──
     // 托盘菜单点「重启」/「退出」→ tray.cpp 置位 atomic 标志 → 本处消费。
@@ -988,12 +612,16 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
     // 页面渲染上下文：主题 token + 强调色 + 警示色 + 基准字号 + 真实 AppState（写回用）
     widgets::Style style{th, thAccent, thWarn, fs};
 
-    // ── 布局常量：左侧导航栏 + 右侧卡片化内容区（窄屏自适应）──
-    // 窄屏（窗口宽 < 860px，如移动端/小窗）：侧边栏收窄、主区限宽居中，
-    // 避免内容被拉得过宽或侧边栏挤占过多空间；宽屏保持原布局。
+    // ── 布局常量：图标导航栏（48px）+ 右侧卡片化内容区 ──
+    // 2026-12-13 settings2：侧栏升格为图标栏——原窄屏变体成为唯一形态
+    //（48px 宽、纯图标按钮），宽屏不再显示文字侧栏。导航状态 = rs.currentTab
+    // 窗内分派（见右侧内容区分派），设置页挂进主内容区（currentTab=1），
+    // 不再开子窗口。
     const bool narrow = screen.width < 860.0f;
-    const float SB_W = narrow ? 64.0f : 168.0f;   // 侧边栏宽度（窄屏收窄为图标栏）
-    const float SB_PAD = narrow ? 8.0f : 12.0f;   // 侧边栏内边距
+    const float SB_W = 48.0f;      // 图标栏宽度（唯一形态，不随宽度变化）
+    const float SB_PAD = 8.0f;     // 图标栏内边距
+const float kNavRadius = 6.0f; // 图标钮圆角：用户反馈「太圆」→ 更方但保留弧度
+                               // （button 默认 overlay 圆角在 32px 宽钮上近胶囊）
     const float MAIN_PAD = narrow ? 10.0f : 16.0f; // 主区外边距（窄屏再收紧）
     const float mainW = std::max(320.0f, screen.width - SB_W);
     // 主区内容宽度：随窗口增长（2026-12-10 用户反馈「拉长窗口出现大量空白」）。
@@ -1114,29 +742,14 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                    .width(core::SizeValue::fill()).height(core::SizeValue::fill())
                    .padding(SB_PAD).gap(10.0f).alignItems(core::Align::CENTER)
                    .content([&] {
-                    // ── 品牌区 ──
-                    ui.row("sidebar.brand").gap(8.0f).alignItems(core::Align::CENTER)
-                       .content([&] {
-                        ui.text("sidebar.brand.icon")
-                           .icon(0xF002).fontSize(widgets::scaledFont(fs, 18.0f)).color(thAccent).build();
-                        // 窄屏（图标栏）隐藏品牌标题与副标题，只留图标
-                        if (!narrow) {
-                            ui.text("sidebar.brand.title")
-                               .text("OCR QF").fontSize(widgets::scaledFont(fs, 17.0f)).fontWeight(700)
-                               .color(th.text).build();
-                        }
-                    });
-                    if (!narrow) {
-                        ui.text("sidebar.sub")
-                           .text("识别 · 翻译工作台").fontSize(widgets::scaledFont(fs, 11.0f))
-                           .color(components::theme::withOpacity(th.text, 0.55f)).build();
-                    }
-
-                    // ── 导航项：识别 / 设置 / 外部入口 ──
+                    // ── 导航项：识别 / 设置 / 外部入口（图标栏，唯一形态）──
+                    // 2026-12-13 settings2：纯图标按钮（48px 栏）；选中态 =
+                    // currentTab 高亮；设置 = 窗内切页（currentTab=1）。
                     auto navRec = components::button(ui, "nav_rec");
-                    navRec.icon(0xF002).text("识别")
-                          .size(SB_W - 2.0f * SB_PAD, 44.0f)
-                          .fontSize(widgets::scaledFont(fs, 14.0f)).theme(th, rs.currentTab == 0);
+                    navRec.icon(0xF002).text("")
+                          .size(SB_W - 2.0f * SB_PAD, 36.0f)
+                          .fontSize(widgets::scaledFont(fs, 14.0f)).theme(th, rs.currentTab == 0)
+                          .radius(kNavRadius);
                     navRec.onClick([&st]() {
                         st.currentTab = 0;
                         app::requestUpdate();
@@ -1144,20 +757,21 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                     navRec.build();
 
                     auto navSet = components::button(ui, "nav_set");
-                    navSet.icon(0xF013).text("设置")
-                          .size(SB_W - 2.0f * SB_PAD, 44.0f)
-                          .fontSize(widgets::scaledFont(fs, 14.0f)).theme(th, false);
-                    // 2026-12-10：设置改为独立子窗口（不再主窗口内切页）。
-                    // 按钮不再高亮（设置窗口有自己的标题栏，无需侧边栏选中态）。
-                    navSet.onClick([]() {
-                        openSettingsWindow();
+                    navSet.icon(0xF013).text("")
+                          .size(SB_W - 2.0f * SB_PAD, 36.0f)
+                          .fontSize(widgets::scaledFont(fs, 14.0f)).theme(th, rs.currentTab == 1)
+                          .radius(kNavRadius);
+                    navSet.onClick([&st]() {
+                        st.currentTab = 1;
+                        app::requestUpdate();
                     });
                     navSet.build();
 
                     auto navExt = components::button(ui, "nav_ext");
-                    navExt.icon(0xF0C1).text("外部入口")
-                          .size(SB_W - 2.0f * SB_PAD, 44.0f)
-                          .fontSize(widgets::scaledFont(fs, 14.0f)).theme(th, rs.currentTab == 2);
+                    navExt.icon(0xF0C1).text("")
+                          .size(SB_W - 2.0f * SB_PAD, 36.0f)
+                          .fontSize(widgets::scaledFont(fs, 14.0f)).theme(th, rs.currentTab == 2)
+                          .radius(kNavRadius);
                     navExt.onClick([&st]() {
                         st.currentTab = 2;
                         app::requestUpdate();
@@ -1192,35 +806,36 @@ void compose(eui::Ui& ui, const eui::Screen& screen) {
                .width(core::SizeValue::fill()).height(core::SizeValue::fill())
                .padding(MAIN_PAD).gap(10.0f).alignItems(core::Align::CENTER)
                .content([&] {
-                // 2026-12-11：设置页已改独立窗口，主窗口标题只剩识别/外部入口。
-                const char* pageTitle = rs.currentTab == 0 ? "识别工作台" : "外部入口";
-                // 主标题降调（18px/600）：原 20px/700 加粗配合艺术字体观感过重，
-                // 收敛后与卡片标题形成一致的层级节奏。
-                ui.text("main.title")
-                   .text(pageTitle).fontSize(titleFont).fontWeight(600)
-                   .color(th.text).build();
+                // ── 窗内分派（2026-12-13 settings2）：0 识别 / 1 设置 / 2 外部入口 ──
+                // 设置页自带头行 + 分区标签带 + 滚动区，直接挂进主内容区
+                //（不再包 main.title / main_scroll），设置页因此拿满宽度、
+                // 标签带可横排一行。
+                if (rs.currentTab == 1) {
+                    renderSettingsPage(ui, rs, st, style, scrollW, scrollH, scrollW);
+                } else {
+                    // 2026-12-11：设置页已改窗内，主窗口标题只剩识别/外部入口。
+                    const char* pageTitle = rs.currentTab == 0 ? "识别工作台" : "外部入口";
+                    // 主标题降调（18px/600）：原 20px/700 加粗配合艺术字体观感过重，
+                    // 收敛后与卡片标题形成一致的层级节奏。
+                    ui.text("main.title")
+                       .text(pageTitle).fontSize(titleFont).fontWeight(600)
+                       .color(th.text).build();
 
-                auto scroll = components::scrollView(ui, "main_scroll");
-                scroll.size(scrollW, scrollH).gap(14.0f).theme(th)
-                    .content([&](eui::Ui& ui2, float contentW, float) {
-                    // 卡片内可用宽度：与 addCard 的 padding 共用 widgets::kCardInset
-                    // 单一来源（ui_widgets.hpp），二者永不脱节——旧代码两处各自写死
-                    // 数值（padding 12 / inW 扣 20），导致内容比卡片宽、贴边溢出。
-                    const float inW = contentW - 2.0f * widgets::kCardInset;
+                    auto scroll = components::scrollView(ui, "main_scroll");
+                    scroll.size(scrollW, scrollH).gap(14.0f).theme(th)
+                        .content([&](eui::Ui& ui2, float contentW, float) {
+                        // 卡片内可用宽度：与 addCard 的 padding 共用 widgets::kCardInset
+                        // 单一来源（ui_widgets.hpp），二者永不脱节。
+                        const float inW = contentW - 2.0f * widgets::kCardInset;
 
-                    // ── 页面分派：识别 / 外部入口 ──
-                    // 2026-12-11：设置页已改为独立子窗口（openSettingsWindow），
-                    // 主窗口 currentTab 只会是 0（识别）或 2（外部入口），
-                    // 旧的 currentTab==1「设置」分支成为死代码，一并移除
-                    // （侧边栏「设置」按钮 onClick 直接 openSettingsWindow，
-                    // 不再切 currentTab）。
-                    if (rs.currentTab == 0) {
-                        renderRecognizePage(ui2, rs, st, style, inW);
-                    } else {
-                        renderExternalPage(ui2, rs, st, style, inW);
-                    }
-                });
-                scroll.build();
+                        if (rs.currentTab == 0) {
+                            renderRecognizePage(ui2, rs, st, style, inW);
+                        } else {
+                            renderExternalPage(ui2, rs, st, style, inW);
+                        }
+                    });
+                    scroll.build();
+                }
 
                 // ── 状态行（忙碌反馈，2026-12-08；布局预算修正，2026-12-09）──
                 // 忙碌时：前置 FA spinner 图标（0xF110）+ 强调色，配合 doWork 的

@@ -756,18 +756,18 @@ ninja ocr_qf_http     # HTTP 服务
 ninja ocr_qf_api      # DLL
 ninja ocr_qf_dll_test # DLL 验证宿主
 ninja ocr_qf_bench    # 分段性能基准（start/recognize/stop 三段计时）
-ninja tests           # 一次编译全部 17 个单元测试（CI 用同一目标）
+ninja tests           # 一次编译全部 18 个单元测试（CI 用同一目标）
 
 # 4. 跑测试
 ctest --output-on-failure        # 本地 dll 齐全 18/18；CI（无 dll）16/16，详见 docs/TESTING.md §3
 ```
 
 **CMake 目标要点**（`CMakeLists.txt`）：
-- **`OCR_qf`（GUI）**：`target_compile_options(OCR_qf PRIVATE /MD)` 对齐 EUI-NEO 静态库（MD_DynamicRelease），消除 LNK2038 RuntimeLibrary 不匹配（MT vs MD）；`eui_neo_configure_app(OCR_qf)` 注入 SDK（`app_main.cpp`、`eui::neo`、资源拷贝、MSVC 子系统）；链接 `winhttp shell32 ${OCRQF_OPENCV_LIB}`。
-- **`ocr_qf_cli` / `ocr_qf_http` / `ocr_qf_api`（SHARED）/ `ocr_qf_bench`**：均只含 `core + engines`（不链接 EUI-NEO），外加 `winhttp`（HTTP 另加 `ws2_32`）与 `${OCRQF_OPENCV_LIB}`（`engines/onnx/runtime/opencv_world455.lib`，静态链接，运行期依赖 `opencv_world455.dll`）。
+- **`OCR_qf`（GUI）**：`target_compile_options(OCR_qf PRIVATE /MD)` 对齐 EUI-NEO 静态库（MD_DynamicRelease），消除 LNK2038 RuntimeLibrary 不匹配（MT vs MD）；`eui_neo_configure_app(OCR_qf)` 注入 SDK（`app_main.cpp`、`eui::neo`、资源拷贝、MSVC 子系统）；链接 `winhttp shell32 gdiplus psapi ocr_qf_screen_grab ${OCRQF_OPENCV_LIB}`。
+- **`ocr_qf_cli` / `ocr_qf_http` / `ocr_qf_api`（SHARED）/ `ocr_qf_bench`**：均只含 `core + engines`（不链接 EUI-NEO），并链接 `ocr_qf_common`（公共编译面）与 `ocr_qf_screen_grab`（无头抓屏静态库），外加 `winhttp`（HTTP 另加 `ws2_32`；bench 另加 `psapi`）与 `${OCRQF_OPENCV_LIB}`（`engines/onnx/runtime/opencv_world455.lib`，静态链接，运行期依赖 `opencv_world455.dll`）。
 - **OnnxEngine 源码**：`engines/onnx/ort_engine.cpp` + `engines/onnx/deps/src/pyclipper/clipper.cpp`（ORT C API 动态加载 + pyclipper 多边形裁剪）。
-- **`/utf-8`**：CLI/HTTP/DLL/bench 加 `target_compile_options(... /utf-8)` + `NOMINMAX`，保证中文字符串编码与 `min/max` 宏冲突。
-- **`tests`（聚合目标）**：`add_custom_target(tests DEPENDS ${OCRQF_TEST_TARGETS})`，一次编译 17 个测试可执行文件。与 `ctest` 分工——**目标只管编译，ctest 只管运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。`screen_grab_test`（无头抓屏）已纳入聚合目标。
+- **`ocr_qf_common`（INTERFACE 库，2026-12-13 收敛）**：include root + deps/include、`/utf-8`、`NOMINMAX` 只写一次，所有非 GUI 目标（外壳 / 测试 / 生成器）链接它，保证中文字符串编码与 `min/max` 宏冲突；GUI 目标不链接、保持显式标志。
+- **`tests`（聚合目标）**：`add_custom_target(tests DEPENDS ${OCRQF_TEST_TARGETS})`，一次编译 18 个测试可执行文件。与 `ctest` 分工——**目标只管编译，ctest 只管运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。`screen_grab_test`（无头抓屏）已纳入聚合目标。
 - **`OCRQF_BUILD_GUI`（开关，默认 `ON`）**：见 §8.5。
 
 ### 8.3 部署目录结构（扁平布局）
@@ -805,12 +805,12 @@ build/
 
 ### 8.5 GUI 构建开关 `OCRQF_BUILD_GUI`
 
-GUI 目标 `OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标（`eui_neo_configure_app`），其余目标（cli / http / dll / bench / 17 个测试）都不链接它。但 `find_package(EuiNeo ...)` 在 **configure 阶段**就生效——SDK 缺失时整个工程无法配置，连测试都跑不起来。
+GUI 目标 `OCR_qf` 是全项目**唯一**依赖 EUI-NEO 的目标（`eui_neo_configure_app`），其余目标（cli / http / dll / bench / 18 个测试）都不链接它。但 `find_package(EuiNeo ...)` 在 **configure 阶段**就生效——SDK 缺失时整个工程无法配置，连测试都跑不起来。
 
 | 取值 | 行为 |
 |---|---|
 | `ON`（默认） | 本机构建行为不变：查找 SDK 并构建 `OCR_qf.exe` |
-| `OFF` | 跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/17 个测试。**不生成 `OCR_qf.exe`** |
+| `OFF` | 跳过 `find_package` 与整个 GUI 目标块，只构建 `core` + `engines` 相关的 cli/http/dll/bench/18 个测试。**不生成 `OCR_qf.exe`** |
 
 ```bash
 cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" -DOCRQF_BUILD_GUI=OFF ..
@@ -845,8 +845,8 @@ OCR_qf/
 │   ├── ui/                 # GUI 页面与构件（ui_state / ui_flow / ui_widgets / 三个页面）
 │   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗（选区外暗化 kDim=150）
 │   ├── tray.cpp            # 自写 Win32 系统托盘（中文菜单「显示/重启/退出」、左键恢复）
-│   ├── diag_log.hpp        # 诊断日志
-│   └── capture_test.cpp 等   # 截图管线独立测试
+│   ├── instance_control.cpp/.hpp  # 单实例控制（互斥体/窗口激活/重启交接）
+│   └── diag_log.hpp        # 诊断日志
 ├── core/             # 核心逻辑（CLI/HTTP/DLL 共用）
 │   ├── session.cpp/.hpp    # 门面：统一 runOcr / runTranslate / JSON / OcrSession（引擎常驻 + 互斥锁）
 │   ├── ocr_engine.cpp/.hpp  # OCR 引擎调度（createOcrEngine 工厂）
@@ -859,8 +859,7 @@ OCR_qf/
 │   ├── refine_crop.hpp     # 二次识别放大裁剪矩形几何（中心扩展 / 越界裁剪）
 │   ├── cli_utils.cpp/.hpp   # 共享工具函数（resolvePath / fileExists）
 │   └── screen_grab/        # 无头抓屏模块（2026-12-09 新增，CLI/HTTP/DLL 共用）
-│       ├── screen_grab.hpp/.cpp  # grabScreenRegion / clampRect / regionToBmp / findWindowRect / grabFullScreen
-│       └── screen_grab_test.cpp  # 无头抓屏单元测试（58 断言：clampRect 14 / regionToBmp 26 / findWindowRect 3 / grabFullScreen 3 / grabScreenRegion 12）
+│       └── screen_grab.hpp/.cpp  # grabScreenRegion / clampRect / regionToBmp / findWindowRect / grabFullScreen
 ├── engines/          # OCR + 翻译引擎实现（注册表模式）
 │   ├── ai/             # AI 大模型（多服务商）
 │   ├── onnx/           # Onnx OCR（原生 C++ ORT，无 Python 子进程）
@@ -885,13 +884,21 @@ OCR_qf/
 │   ├── ocr_qf_dll.cpp   # DLL 实现
 │   └── test_dll.cpp     # 验证宿主
 ├── assets/           # 模型文件、字体
-├── tools/
-│   └── make_lowcontrast_img.cpp  # 低对比度测试图生成（rec.enhance 端到端验证用）
+├── tools/            # 测试图生成器与辅助工具
+│   ├── test_ai_refine.cpp     # AI 复核无人值守实测（CMake 目标 test_ai_refine）
+│   ├── make_big_test.cpp / make_blur_test.cpp / make_hard_test.cpp  # 各类测试图生成器
+│   ├── make_lowcontrast_img.cpp  # 低对比度测试图生成（rec.enhance 端到端验证用）
+│   ├── make_repeat_test_img.cpp  # 连续重复字符测试图（CTC 解码回归验证；2026-12-13 自 app/ 迁入）
+│   └── make_ico.py / palette_check.py / probe_vlm.py  # 辅助脚本
+├── tests/            # 测试（2026-12-13 起不再混居 app/）
+│   ├── unit/              # 18 个纯逻辑单元测试（ctest 回归；tests 聚合目标一次编译）
+│   └── interactive/       # 3 个截图管线交互测试（capture / capture_cancel / capture_phys，需桌面会话，手动跑）
 ├── docs/             # 文档
 │   ├── USAGE_GUIDE.md    # 本文：四种形态完整使用指南（主使用文档）
 │   ├── ARCHITECTURE.md   # 架构文档：分层 / 模块 / 数据流 / 关键常量
 │   ├── API_REFERENCE.md  # API 参考：HTTP 路由 / DLL 纯 C ABI / CLI 参数完整契约
 │   ├── TESTING.md        # 测试文档：单元测试清单、ctest 运行方式、CI 覆盖范围
+│   ├── DEVELOPMENT.md    # 开发指南：仓库布局 / 构建 / 测试 / 提交约定 / 已知坑
 │   ├── decisions-engine-path.md  # 决策记录：引擎路径存原始相对值
 │   └── decisions-capture-capability.md  # 决策记录：无头抓屏能力接入（第一步/第二步方案）
 ├── config.ini        # 默认配置

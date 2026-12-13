@@ -1,4 +1,4 @@
-// app/tile_dedup_test.cpp
+// tests/unit/tile_dedup_test.cpp
 // det 分块滑窗纯几何辅助的单元测试：planTiles / polyIoU / dedupByIou。
 // 不依赖 ONNX Runtime 与 OpenCV，可独立构建运行。
 //

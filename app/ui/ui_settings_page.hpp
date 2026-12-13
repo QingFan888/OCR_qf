@@ -1,10 +1,10 @@
 #pragma once
 // ─────────────────────────────────────────────────────────────────────────────
-// ui_settings_page.hpp — 设置页（2026-12-11 桌面端改版）：
-// 左侧分类导航（5 类）+ 顶部搜索 + 右侧分组行式列表。
-// 旧版为「4 张大卡片流」（界面/识别后行为/AI 识别/引擎路径/翻译参数/应用），
-// 现重组为 5 个导航分类，每类内部按意图细分组（groupLabel + 行式列表）。
-// 从原 app/main.cpp compose 的 currentTab==1 分支拆出（2026-12-07 重构）。
+// ui_settings_page.hpp — 设置页（2026-12-13 settings2 窗内化）：
+// 头行（品牌 + 搜索 + 自动保存脚注）+ 分区标签带（5 类横排）+ 内容滚动区。
+// 旧版为独立设置子窗口（左分类导航列 + 右内容）；现由 main.cpp 的
+// rs.currentTab==1 分派挂进主窗口内容区（窗内切页，不再开子窗口）。
+// 5 分类分组与行式列表不变；从原 app/main.cpp compose 拆出（2026-12-07 重构）。
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "eui_neo.h"
@@ -36,29 +36,18 @@ struct SettingsCatMeta {
 // 取分类元数据（idx 越界回落 Appearance）。
 const SettingsCatMeta& settingsCatMeta(int idx);
 
-// 渲染设置页完整内容（侧栏 + 内容区）。调用方（main.cpp settingsWindowCompose）
-// 负责提供：
-//   · totalW/totalH —— 整块可用区域宽高（标题栏以下）；
-//   · contentW —— 右侧内容滚动区的**实际可用宽度**（调用方按响应式断点
-//     算好传入；scrollView 的 size 只收 float，故由调用方计算）。
+// 渲染设置页完整内容（头行 + 分区标签带 + 内容滚动区）。
+// 调用方（main.cpp 窗内分派）提供：
+//   · totalW/totalH —— 整块可用区域宽高（scrollW/scrollH）；
+//   · contentW —— 内容滚动区的**实际可用宽度**（scrollView 的 size
+//     只收 float，故由调用方计算传入）。
 // 本函数内部自绘：
-//   · 左侧导航栏（宽 kSettingsNavW，窄屏收窄为图标栏）；
-//   · 顶部搜索框（过滤当前分类的行，关键字匹配）；
-//   · 右侧内容滚动区（页标题 + 分组行式列表）。
+//   · 头行：品牌 + 搜索框（过滤当前分类的行，关键字匹配）+ 自动保存脚注；
+//   · 分区标签带：5 分类按钮横排一行（窄屏换行分档见 settingsNavTier，commit B）；
+//   · 内容滚动区：页标题 + 分组行式列表。
 // rs 为渲染快照（渲染只读）；live 为真实 AppState（onChange 写回 cfg 用）。
 void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                         const widgets::Style& style,
                         float totalW, float totalH, float contentW);
-
-// 导航栏宽度（逻辑单位）。窄屏（totalW < kSettingsNarrowW）时收窄为图标栏。
-constexpr float kSettingsNavW    = 190.0f;
-constexpr float kSettingsNavIconW = 56.0f;   // 窄屏图标栏宽
-constexpr float kSettingsNarrowW = 720.0f;   // 窄屏断点（与原型响应式断点一致）
-
-// 按窗口宽算导航栏宽（窄屏图标栏）。调用方与 renderSettingsPage 共用，
-// 保证两侧对「导航占多宽」的推导一致（旧版 UI 问题：多处各自写死导致脱节）。
-inline float settingsNavWidth(float totalW) {
-    return totalW < kSettingsNarrowW ? kSettingsNavIconW : kSettingsNavW;
-}
 
 } // namespace app

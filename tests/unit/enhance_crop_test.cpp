@@ -1,4 +1,4 @@
-// app/enhance_crop_test.cpp
+// tests/unit/enhance_crop_test.cpp
 // 低置信块定向增强预处理（灰度化 + CLAHE）的单元测试：enhanceCrop
 // （engines/onnx/enhance_crop.hpp）。仅依赖 OpenCV，不依赖 ORT。
 //

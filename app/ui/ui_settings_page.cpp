@@ -17,6 +17,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "app/ui/ui_settings_page.hpp"
+#include "app/ui/settings_nav_tier.hpp"
 #include "app/ui/ui_flow.hpp"     // restartApp / exitApp（高级分类的操作行）
 #include "app/ui/ui_theme.hpp"    // 主题系统（外观分类的主题切换）
 #include "config/app_config.hpp"
@@ -616,27 +617,27 @@ void renderAdvancedPanel(eui::Ui& ui, const RenderState& rs, AppState& live,
 } // namespace
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 主入口：侧栏 + 内容区
+// 主入口：头行 + 分区标签带 + 内容滚动区（2026-12-13 settings2 窗内化）
 // ═══════════════════════════════════════════════════════════════════════════
 void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                         const widgets::Style& style,
                         float totalW, float totalH, float contentW) {
     const auto& th = style.th;
     const float fs = style.fs;
+    (void)totalW;   // 预留给 commit B 的 settingsNavTier 分档（当前由调用方传 scrollW）
 
-    // ── 响应式断点（与原型一致）──
-    // ≥720px：侧栏 190px 常驻；<720px：侧栏收窄为图标栏（56px）。
-    // 更窄的断点（移动端单列）不在桌面设置窗口考虑范围（窗口最小 520px）。
-    // 导航宽用 settingsNavWidth 统一推导（与 main.cpp 的 scrollView 宽度
-    // 计算共用同一函数，杜绝两处脱节——旧版 UI 问题之一）。
-    const bool narrow = totalW < kSettingsNarrowW;
-    const float navW = settingsNavWidth(totalW);
-    const float navPad = narrow ? 8.0f : 10.0f;
-    // contentW 由调用方传入（右侧滚动区实际可用宽）。兜底 240 防极窄窗口下变负。
+    // ── 几何（settings2 · commit B：settingsNavTier 三档驱动）──
     const float safeContentW = std::max(240.0f, contentW);
-    const float contentPad = narrow ? 12.0f : 22.0f;
-    // 行宽：内容区宽 - 左右内边距。兜底 240 防极窄窗口下变负（旧版 UI 问题之一）。
+    const SettingsNavTier tier = settingsNavTier(safeContentW);
+    const float contentPad = settingsContentPad(tier);
     const float rowW = std::max(240.0f, safeContentW - 2.0f * contentPad);
+    const float tabW = settingsTabWidth(tier, safeContentW);
+    const int tabRows = settingsTabRows(safeContentW);
+    const bool footnoteBelow = settingsFootnoteBelow(tier);
+    // 滚动区高 = 总高 − 头行 ~34 − 标签带(行×36 + 行间 8) − 列间距 (行+1)×8 − (脚注行在下方时 ~28)。兜底 120。
+    const float tabStripH = tabRows * 36.0f + (tabRows - 1) * 8.0f;
+    const float scrollH = std::max(120.0f,
+        totalH - 34.0f - tabStripH - (tabRows + 1) * 8.0f - (footnoteBelow ? 28.0f : 0.0f));
 
     // ── 当前分类与搜索查询 ──
     int catIdx = rs.settingsCat;
@@ -646,120 +647,98 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
     // tipZ 计数器（ⓘ 浮层用；新版行式列表未用 ⓘ，保留兼容）
     int tipZ = 2000;
 
-    // 根容器：横向双栏（左导航 + 右内容）。
-    // 导航栏自包含底色（stack 叠层：surface 矩形铺底 + 内容叠其上），
-    // 与标题栏同款表面色、视觉连续；调用方无需另铺底色。
-    ui.row("settings.page").width(core::SizeValue::fill()).height(core::SizeValue::fill())
-       .gap(0.0f)
+    // 根容器：纵向三段（头行 + 分区标签带 + 内容滚动区）。
+    ui.column("settings.page").width(core::SizeValue::fill()).height(core::SizeValue::fill())
+       .gap(8.0f)
        .content([&] {
-        // ══════ 左侧导航栏（自包含底色）══════
-        ui.stack("settings.nav").width(navW).height(core::SizeValue::fill())
+        // ══════ 头行：品牌 + 搜索框 + 自动保存脚注 ══════
+        ui.row("settings.head").width(core::SizeValue::fill()).gap(10.0f)
+           .alignItems(core::Align::CENTER)
            .content([&] {
-            // ① 底色层：surface 矩形铺满（zIndex 低，垫底）
-            ui.rect("settings.nav.bg")
-               .size(core::SizeValue::fill(), core::SizeValue::fill())
-               .color(th.surface).build();
-            // ② 内容层：品牌 / 搜索 / 导航项 / 底部状态（zIndex 高，叠上）
-            ui.column("settings.nav.col")
-               .size(core::SizeValue::fill(), core::SizeValue::fill())
-               .padding(navPad).gap(10.0f)
-               .zIndex(1)
+            ui.text("settings.head.brand").text("OCR QF · 设置")
+               .fontSize(widgets::scaledFont(fs, 12.0f)).fontWeight(500)
+               .color(th.text).build();
+
+            // 搜索框（settings2：定宽 220，不再随导航列宽——左导航列已取消）。
+            auto search = components::input(ui, "settings.search");
+            search.size(220.0f, 28.0f)
+                  .fontSize(widgets::scaledFont(fs, 11.0f))
+                  .value(live.settingsQuery)
+                  .placeholder("搜索设置…")
+                  .theme(th);
+            // InputStyle 覆盖：底色压暗一档形成「凹陷输入区」视觉暗示，
+            // 边框提到可见亮度，placeholder 提亮到 ~4.5:1（2026-12-11 UI 审查修复）。
+            {
+                components::InputStyle is(th);
+                is.background = core::mixColor(th.surface,
+                                 components::theme::color(0.0f, 0.0f, 0.0f, 1.0f), 0.28f);
+                is.border = components::theme::withOpacity(th.border, 0.9f);
+                is.placeholder = components::theme::withOpacity(th.text, 0.55f);
+                search.style(is);
+            }
+            // ⚠ 跨帧回调安全：同 renderAdvancedPanel 的 stPtr 模式——
+            // live 是引用参数（栈帧变量），改为按值捕获 AppState* 指针（进程级稳定）。
+            AppState* stPtr = &live;
+            search.onChange([stPtr](const std::string& v) {
+                {
+                    std::lock_guard<std::mutex> lock(g_stateMtx);
+                    stPtr->settingsQuery = v;
+                }
+                app::requestUpdate();
+            });
+            search.build();
+
+            // fill spacer：把脚注推到右缘。
+            ui.row("settings.head.spacer").width(core::SizeValue::fill())
+               .content([]() {}).build();
+
+            if (!footnoteBelow) {
+            // 绿点脚注：修改自动保存到 config.ini（对比度 ~4.6:1，2026-12-11 修复）。
+            ui.row("settings.head.status").gap(6.0f).alignItems(core::Align::CENTER)
                .content([&] {
-                // 品牌行（窄屏隐藏文字）
-                if (!narrow) {
-                    ui.text("settings.nav.brand").text("OCR QF · 设置")
-                       .fontSize(widgets::scaledFont(fs, 12.0f)).fontWeight(500)
-                       .color(th.text).build();
-                }
-
-                // 搜索框（窄屏隐藏——图标栏放不下输入框）
-                // 宽度 = 导航栏宽 - 左右内边距（input.size 只收 float，
-                // 导航栏在 row 里宽度固定，故可直接算出）。
-                if (!narrow) {
-                    auto search = components::input(ui, "settings.search");
-                    search.size(navW - 2.0f * navPad, 30.0f)
-                          .fontSize(widgets::scaledFont(fs, 11.0f))
-                          .value(live.settingsQuery)
-                          .placeholder("搜索设置…")
-                          .theme(th);
-                    // 2026-12-11 UI 审查修复：搜索框默认底色 = surface，与导航栏
-                    // 底色（同为 surface）完全相同 + 边框极淡，输入框在导航栏里
-                    // 「隐形」。现改用 InputStyle 覆盖：底色压暗一档形成「凹陷输入
-                    // 区」视觉暗示，边框提到可见亮度，placeholder 提亮到 ~4.5:1。
-                    // style_ 按值拷贝进 Element，引用 th 静态对象安全。
-                    {
-                        components::InputStyle is(th);
-                        is.background = core::mixColor(th.surface,
-                                         components::theme::color(0.0f, 0.0f, 0.0f, 1.0f), 0.28f);
-                        is.border = components::theme::withOpacity(th.border, 0.9f);
-                        is.placeholder = components::theme::withOpacity(th.text, 0.55f);
-                        search.style(is);
-                    }
-                    // ⚠ 跨帧回调安全：同 renderAdvancedPanel 的 stPtr 模式——
-                    // live 是引用参数（栈帧变量），[&live] 在 MSVC 下可能经栈帧
-                    // 间接访问；改为按值捕获 AppState* 指针（g_appState 进程级稳定）。
-                    // settingsQuery 写回即过滤（输入驱动重绘）。
-                    AppState* stPtr = &live;
-                    search.onChange([stPtr](const std::string& v) {
-                        {
-                            std::lock_guard<std::mutex> lock(g_stateMtx);
-                            stPtr->settingsQuery = v;
-                        }
-                        app::requestUpdate();
-                    });
-                    search.build();
-                }
-
-                // 导航项（5 分类）。2026-12-11 UI 审查修复：旧版 40px 高 + 2px
-                // 间距低于桌面端 44px 触控目标且过密易误点；现统一走 hpp 常量
-                // kNavItemH(44) / kNavItemGap(4)。
-                ui.column("settings.nav.items").width(core::SizeValue::fill()).gap(widgets::kNavItemGap)
-                   .content([&] {
-                    for (int i = 0; i < static_cast<int>(SettingsCat::Count); ++i) {
-                        const auto& meta = settingsCatMeta(i);
-                        const bool selected = (i == catIdx);
-                        widgets::navItem(ui, std::string("settings.nav.item.") + std::to_string(i),
-                            meta.icon, meta.navText, selected,
-                            [i]() {
-                                {
-                                    std::lock_guard<std::mutex> lock(g_stateMtx);
-                                    g_appState.settingsCat = i;
-                                }
-                                app::requestUpdate();
-                            },
-                            style, navW - 2.0f * navPad, widgets::kNavItemH);
-                    }
-                })
-                .build();
-
-                // 底部状态行（窄屏隐藏）：绿点 + 「修改自动保存到 config.ini」
-                if (!narrow) {
-                    // 用 fill 占满剩余空间把状态行推到底部
-                    ui.column("settings.nav.spacer").width(core::SizeValue::fill())
-                       .content([]() {}).build();
-                    ui.row("settings.nav.status").gap(6.0f).alignItems(core::Align::CENTER)
-                       .content([&] {
-                        ui.rect("settings.nav.status.dot").width(6.0f).height(6.0f).radius(3.0f)
-                           .color(components::theme::color(0.30f, 0.69f, 0.31f, 1.0f)).build();  // 绿点
-                        // 2026-12-11 UI 审查修复：旧版 0.55f 不透明度对导航底色
-                        // 对比度仅 ~3.4:1，10px 小字下低于 WCAG AA；提到 0.72f
-                        // （与未选中导航文字一致，对比度 ~4.6:1）。
-                        ui.text("settings.nav.status.text").text("修改自动保存到 config.ini")
-                           .fontSize(widgets::scaledFont(fs, 10.0f))
-                           .color(components::theme::withOpacity(th.text, 0.72f)).build();
-                    })
-                    .build();
-                }
+                ui.rect("settings.head.status.dot").width(6.0f).height(6.0f).radius(3.0f)
+                   .color(components::theme::color(0.30f, 0.69f, 0.31f, 1.0f)).build();
+                ui.text("settings.head.status.text").text("修改自动保存到 config.ini")
+                   .fontSize(widgets::scaledFont(fs, 10.0f))
+                   .color(components::theme::withOpacity(th.text, 0.72f)).build();
             })
             .build();
+            }
         })
         .build();
 
-        // ══════ 右侧内容区 ══════
-        // scrollView.size 只收 float（不收 SizeValue），故用调用方传入的
-        // contentW / totalH 定尺寸（调用方已按响应式断点算好）。
+        // ══════ 分区标签带：5 分类按钮（commit B：档位驱动）══════
+        // 宽档带图标；中/窄档仅文字；内容宽 <460 拆两行（3+2）保可见（EUI row 无 wrap）。
+        const auto tabLoop = [&](int from, int to) {
+            for (int i = from; i < to; ++i) {
+                const auto& meta = settingsCatMeta(i);
+                const bool selected = (i == catIdx);
+                const unsigned int icon = settingsShowIcons(tier) ? meta.icon : 0u;
+                widgets::navItem(ui, std::string("settings.tab.") + std::to_string(i),
+                    icon, meta.navText, selected,
+                    [i]() {
+                        {
+                            std::lock_guard<std::mutex> lock(g_stateMtx);
+                            g_appState.settingsCat = i;
+                        }
+                        app::requestUpdate();
+                    },
+                    style, tabW, 36.0f);
+            }
+        };
+        ui.row("settings.tabs").width(core::SizeValue::fill()).gap(6.0f)
+           .content([&] { tabLoop(0, tabRows == 2 ? 3 : static_cast<int>(SettingsCat::Count)); })
+           .build();
+        if (tabRows == 2) {
+            ui.row("settings.tabs2").width(core::SizeValue::fill()).gap(6.0f)
+               .content([&] { tabLoop(3, static_cast<int>(SettingsCat::Count)); })
+               .build();
+        }
+
+        // ══════ 内容滚动区 ══════
+        // scrollView.size 只收 float（不收 SizeValue），故用 safeContentW/scrollH 定尺寸。
         auto scroll = components::scrollView(ui, "settings.content");
-        scroll.size(safeContentW, totalH).gap(0.0f).theme(th)
+        scroll.size(safeContentW, scrollH).gap(0.0f).theme(th)
             .content([&](eui::Ui& ui2, float /*cw*/, float) {
                 const auto& meta = settingsCatMeta(catIdx);
 
@@ -834,6 +813,19 @@ void renderSettingsPage(eui::Ui& ui, const RenderState& rs, AppState& live,
                 .build();
             });
         scroll.build();
+
+        // 脚注退到内容下方（窄档）：头行已挤，绿点脚注让位标签带（commit B）。
+        if (footnoteBelow) {
+            ui.row("settings.footnote").gap(6.0f).alignItems(core::Align::CENTER)
+               .content([&] {
+                ui.rect("settings.footnote.dot").width(6.0f).height(6.0f).radius(3.0f)
+                   .color(components::theme::color(0.30f, 0.69f, 0.31f, 1.0f)).build();
+                ui.text("settings.footnote.text").text("修改自动保存到 config.ini")
+                   .fontSize(widgets::scaledFont(fs, 10.0f))
+                   .color(components::theme::withOpacity(th.text, 0.72f)).build();
+            })
+            .build();
+        }
     })
     .build();
 }

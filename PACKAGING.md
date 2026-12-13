@@ -163,7 +163,7 @@ MSYS2_ARG_CONV_EXCL="*" ctest --output-on-failure               # 跑测试
 MSYS2_ARG_CONV_EXCL="*" cmake --build . --target OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_bench
 ```
 
-> 注意：`OCR_qf.exe` 的 POST_BUILD 会自动把 `assets/fonts/msyh.ttc` 拷到 `build/assets/`。
+> 注意：`OCR_qf.exe` 的 POST_BUILD 会自动把 `assets/fonts/msyh.ttc` 与 `assets/models/`（默认 ONNX 模型）拷到 `build/assets/`。
 > `assets/` 下其余文件（Font Awesome、icon.png 等）由 SDK 的 `eui_neo_copy_assets` 自动拷贝。
 
 ---
