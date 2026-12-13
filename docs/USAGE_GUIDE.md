@@ -625,7 +625,7 @@ int  ocr_qf_translate(const char* text, const char* src_lang, const char* tgt_la
 
 // ── 杂项 ──
 int  ocr_qf_version(char* out, size_t out_size);
-// 版本 JSON，如 {"tool":"ocr_qf_dll","version":"v1.0.3"}。
+// 版本 JSON，如 {"tool":"ocr_qf_dll","version":"v1.0.6"}。
 // 版本号来自 kAppVersion（config/app_config.hpp），与 GUI/CLI 同源。
 
 const char* ocr_qf_last_error(void);
