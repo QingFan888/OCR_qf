@@ -31,7 +31,7 @@
   - **源/目标语言并排**：两个输入框从纵向堆叠改为一行两列（卡片更矮、减少滚动）。
   - **影响面**：仅 GUI 识别页配置卡渲染与 `AppState` 新增字段；识别逻辑、引擎层、CLI/HTTP/DLL 未触及。ctest 19/19 通过。
 - **识别结果窗口：图文对照预览 + 轻量编辑**（`app/ui/ui_flow_work.cpp`、`app/ui/ui_state.{hpp,cpp}`、`app/ui/ui_recognize_page.cpp`、`docs/USAGE_GUIDE.md`）：
-  - **图文对照双栏（方案 B）**：结果卡重构为「左图右文」——宽屏（inW ≥ 620）左栏原图预览（40% 宽）+ 右栏结果（60% 宽）；窄屏自动回退为上下堆叠（预览在上）。**原图保存**：doWork 识别前把输入图（BMP/剪贴板图）imencode 成 PNG 存临时目录（`%TEMP%/ocr_qf_last_shot.png`，每次覆盖），渲染层经 `ui.image` 文件源显示（`fit=Contain` 保持纵横比）。
+  - **图文对照双栏（方案 B）**：结果卡重构为「左图右文」——宽屏（inW ≥ 620）左栏原图预览（40% 宽）+ 右栏结果（60% 宽）；窄屏自动回退为上下堆叠（预览在上）。**原图保存**：doWork 识别前把输入图（BMP/剪贴板图）imencode 成 PNG 存临时目录（`%TEMP%/ocr_qf_last_shot_<tick>.png` 序号文件名，写前删旧原图、恒留一张——2026-12-13 修复第二次截图预览停留第一张），渲染层经 `ui.image` 文件源显示（`fit=Contain` 保持纵横比）。
   - **bbox 叠加渲染**：按原图宽高与预览容器尺寸换算（Contain 公式），**问题块黄框、AI 复核块蓝框、选中块加粗**；正常块默认不画框（避免糊成一片）。点击框可高亮对应原文段（`selectedBlockIdx` 联动）。
   - **缩放交互**：预览区下方「− / + / 适应 / 复位」按钮 + 尺寸提示（`2559x1425 · 125%`）；缩放范围 0.5~4.0，以容器中心为锚点。缩放值为会话级（不持久化，重启回 1.0）。
   - **图文联动**：点击原文问题段 → 左图对应 bbox 高亮加粗；再次点击取消。点图上 bbox 同样联动。
@@ -149,6 +149,7 @@
 ### 修复
 
 - **POST_BUILD 补拷默认 ONNX 模型到 `build/assets/`（clean 构建后设置页报「模型目录缺失」）**（`CMakeLists.txt`、`PACKAGING.md`）：OCR_qf 的 POST_BUILD 此前只拷字体与图标，漏掉 `assets/models/`（PP-OCRv6_tiny 的 det.onnx / rec.onnx）——GUI 按 exe 目录相对解析 `onnx_model_dir`（`app/ui/ui_state.cpp` 的 resolvePath / engineAvailable），旧 build/ 里是早前手工拷贝的模型掩盖了缺口，clean 重建后设置页显示「未检测到可用的 onnx 引擎（模型目录缺失）」。POST_BUILD 增加 `copy_directory` 一步整目录拷 `assets/models/`（递归、新模型文件自动跟进）到产物目录 `assets/models/`；在 build/ 下运行的 CLI/HTTP/DLL 同样受益。
+- **第二次截图预览停留第一张（连续识别不刷新原图预览）**（`app/ui/ui_flow_work.cpp`）：结果卡原图预览经 `ui.image` 文件源加载，EUI-NEO 按 source 路径变化重载图片——原图此前以固定名 `ocr_qf_last_shot.png` 保存、每次覆盖，source 串不变致第二次截图的预览仍停第一张；清除记录后正常是因清除销毁预览元素、下次捕获重建才加载新文件。改序号文件名 `ocr_qf_last_shot_<GetTickCount64>.png`，写前以 FindFirstFileA/DeleteFileA 清掉旧 `ocr_qf_last_shot*.png`（临时目录恒留一张、不累积）。用户真机复测确认：连续截图各自显示最新一张。
 - **ORT arena 内存上界：大区域识别不再把私有字节撑到数 GB**（`config/app_config.{hpp,cpp}`、`engines/onnx/ort_lifecycle.cpp`、`engines/onnx/ort_engine.hpp`）：承接上一条「内存增长排查」——排查确认应用无泄漏，但 ORT `EnableMemPattern` 的默认 arena 按「历史最大输入形状」扩容并驻留，单次大区域截图可把私有字节一次性撑到 6~15GB 且**不回落**（重启才清）。新增配置键 `rec.arena_limit_mb`（0=关闭上界，默认；>0=arena 上限 MB，钳 256~16384）：开启时引擎在 `CreateEnv` 后经 `CreateArenaCfg`（**kSameAsRequested 精确扩容**，避免 kNextPowerOfTwo 的 2 倍预留提前吃掉上限内空间）+ `CreateAndRegisterAllocator` 注册 det/rec 共用的带上限 arena。
   - **关键教训（A/B 实测定理）**：仅注册 env 级 allocator **拦不住**暴涨——mem_pattern 的分配规划走 **session 默认 arena**，env 注册的 allocator 并不接管它（实测 limit=2048 下大区域识别仍冲 5.5GB，与 limit=0 无差别）。必须同时 `DisableCpuMemArena(options)` 关掉 session 默认 arena，分配才落到带上限 allocator，上限才真正生效。第一版只注册不关 arena，用户实测「结果没变化」即此因。
   - **可观测性**：注册/关闭失败不再静默（上一版静默失败导致排查绕弯），经 `diag::logFormat` 写诊断日志（受 `diag.enabled` 控制）。

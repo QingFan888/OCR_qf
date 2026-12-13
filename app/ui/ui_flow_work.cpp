@@ -295,9 +295,13 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
             // 随即释放；相对 OCR 本身开销可忽略）。解码失败（非图片数据）时降级为 0x0，
             // 不影响识别主流程。
             // ── 原图保存（2026-12-10 方案 B 图文对照）──
-            // probe 成功时把输入图 imencode 成 PNG 存临时目录（固定文件名，
-            // 每次识别覆盖），供结果卡左栏预览。识别本身用原始 img（BMP），
-            // 不受影响；保存失败只影响预览，不影响识别（diag 记录）。
+            // probe 成功时把输入图 imencode 成 PNG 存临时目录，供结果卡左栏
+            // 预览。识别本身用原始 img（BMP），不受影响；保存失败只影响预览，
+            // 不影响识别（diag 记录）。
+            // 2026-12-13 修复（第二次截图预览停留第一张）：EUI image 元素按
+            // source 路径重载，固定文件名每次覆盖使 source 串不变、预览不重载；
+            // 清除记录后正常是因为清除销毁预览元素、下次捕获重建才加载新文件。
+            // 改序号文件名 + 写前删旧原图（临时目录恒留一张）。
             {
                 int inW = 0, inH = 0;
                 const cv::Mat probe = cv::imdecode(img, cv::IMREAD_COLOR);
@@ -308,7 +312,18 @@ void doWork(AppState& st, std::vector<unsigned char> shot) {
                 if (!probe.empty()) {
                     char tmpPath[MAX_PATH] = {};
                     GetTempPathA(MAX_PATH, tmpPath);
-                    const std::string shotPng = std::string(tmpPath) + "ocr_qf_last_shot.png";
+                    const std::string tmpDir(tmpPath);
+                    WIN32_FIND_DATAA fd = {};
+                    HANDLE hf = FindFirstFileA((tmpDir + "ocr_qf_last_shot*.png").c_str(), &fd);
+                    if (hf != INVALID_HANDLE_VALUE) {
+                        do {
+                            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                                DeleteFileA((tmpDir + fd.cFileName).c_str());
+                        } while (FindNextFileA(hf, &fd));
+                        FindClose(hf);
+                    }
+                    const std::string shotPng = tmpDir + "ocr_qf_last_shot_" +
+                        std::to_string(GetTickCount64()) + ".png";
                     std::vector<unsigned char> png;
                     if (cv::imencode(".png", probe, png) && !png.empty()) {
                         FILE* f = nullptr;
