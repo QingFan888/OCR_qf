@@ -65,3 +65,4 @@
 - `clipper.cpp`（pyclipper 第三方）单独设了 `/wd4828;/wd4456`（非 UTF-8 注释 + C4456），勿删；
 - 接入新引擎两步：见 `CMakeLists.txt` 顶部「引擎注册表说明」与 `core/ocr_engine.hpp` 头注——含 `kEngineNames` 名字表（`core/session.hpp` 与 `app/ui/ui_names.hpp` 两处）与 `session_json_test` 用例 6 的「名字表项数 == 枚举项数」契约断言守护；
 - 设置页 / 单实例等「逻辑从头文件抽出」的纯函数（`app/ui/settings_input.hpp`、`app/instance_control.hpp`、`app/ui/status_layout.hpp`）是为脱离 EUI-NEO 测试而存在——改这些头文件时记得对应测试。
+- 中文 locale 下 ninja **不跟踪头文件依赖**：CMake 写入 `build/CMakeFiles/rules.ninja` 的 `msvc_deps_prefix` 是 cl `/showIncludes` 前缀（`注意: 包含文件:`）的乱码捕获，永不匹配 → `.ninja.deps` 全仓为零；只改头文件（如 `kAppVersion`）后 `cmake --build` 报 `ninja: no work to do`，exe/dll 留旧常量（2026-12-13 v1.0.6 发版时 UI 仍显示 1.0.5 即此因）。对策：touch 包含该头的源文件，或删 `build/` 重配；重编后用 `ocr_qf_cli.exe --version` 等验证常量确实进二进制。

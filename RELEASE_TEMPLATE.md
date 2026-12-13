@@ -15,8 +15,8 @@ GUI / CLI / HTTP / DLL 四形态共享同一内核。本次发布含识别工作
 
 ## 下载与校验
 
-- `OCR_qf-v1.0.6-win64.zip`（约 85MB）
-- SHA256：`{{certutil -hashfile 输出}}`
+- `OCR_qf-v1.0.6-win64.zip`（约 44MB）
+- SHA256：`4E90E515FA76A59F31A7DDA44F5356FAA91AE8DB34F95DB3681AEF8489489515`
 
 ## 包内容
 
