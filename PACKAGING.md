@@ -54,6 +54,7 @@ OCR_qf-vX.Y.Z-win64/
 │   ├── DEVELOPMENT.md            # 开发指南：仓库布局/构建/测试/提交约定/已知坑
 │   ├── decisions-capture-capability.md  # 决策记录：无头抓屏能力接入
 │   ├── decisions-engine-path.md
+│   ├── decisions-memory-creep.md  # 决策记录：GUI 逐流内存爬升定性
 │   └── engines/onnx/README.md    # docs 内相对链接指向它
 └── LICENSE
 ```

@@ -218,7 +218,8 @@ bool findWindowRect(const std::string& titleSubstring, int& x, int& y, int& w, i
 // ── regionToBmp ──
 std::vector<unsigned char> regionToBmp(const unsigned char* dib,
                                        int dibW, int dibH,
-                                       int x, int y, int w, int h) {
+                                       int x, int y, int w, int h,
+                                       int dibStride) {
     std::vector<unsigned char> bmp;
     if (!dib || dibW <= 0 || dibH <= 0) return bmp;
 
@@ -230,10 +231,11 @@ std::vector<unsigned char> regionToBmp(const unsigned char* dib,
     const int rowBytes = ow * 3;
     const int paddedRow = (rowBytes + 3) & ~3;
 
-    // 逐行拷贝：源行跨度是 dibW*3（整幅 DIB），目标行跨度是 paddedRow
+    // 源行跨度 = dibStride（未传则 dibW*3）；GetDIBits 对齐 DIB 须传 paddedRow。
+    const int srcStride = (dibStride > 0) ? dibStride : dibW * 3;
     std::vector<unsigned char> rows(static_cast<size_t>(paddedRow) * oh);
     for (int row = 0; row < oh; ++row) {
-        const unsigned char* src = dib + static_cast<size_t>(oy + row) * dibW * 3
+        const unsigned char* src = dib + static_cast<size_t>(oy + row) * srcStride
                                        + static_cast<size_t>(ox) * 3;
         std::memcpy(rows.data() + static_cast<size_t>(row) * paddedRow, src,
                     static_cast<size_t>(rowBytes));

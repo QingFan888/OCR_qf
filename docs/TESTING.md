@@ -9,7 +9,7 @@
 
 ## 1. 测试总览
 
-> **CTest 注册情况**：下表中标注「无（纯逻辑）」/「无（纯几何）」/「无（Win32）」/「无头抓屏」的 **16 项**无条件注册进 CTest；`session_json_test` / `enhance_crop_test` 两项依赖 OpenCV 运行库，**仅在 configure 时检测到 `engines/onnx/runtime/` 下的运行时 dll 才注册**（缺失则跳过，见 §3.1 首次克隆提示）；`capture_cancel_test` / `ocr_qf_dll_test` / `ocr_qf_bench` 依赖真实输入或引擎运行时，**不注册 CTest**，需手动运行（原因见 §4）。故本地 dll 齐全时 `ctest` 共跑 **18 项**，CI（无 dll）跑 16 项。
+> **CTest 注册情况**：下表中标注「无（纯逻辑）」/「无（纯几何）」/「无（Win32）」/「无头抓屏」的 **18 项**无条件注册进 CTest；`session_json_test` / `enhance_crop_test` 两项依赖 OpenCV 运行库，**仅在 configure 时检测到 `engines/onnx/runtime/` 下的运行时 dll 才注册**（缺失则跳过，见 §3.1 首次克隆提示）；`capture_cancel_test` / `ocr_qf_dll_test` / `ocr_qf_bench` 依赖真实输入或引擎运行时，**不注册 CTest**，需手动运行（原因见 §4）。故本地 dll 齐全时 `ctest` 共跑 **20 项**，CI（无 dll）跑 18 项。
 
 | 测试目标 | 源文件 | 依赖 | 用例数 | 覆盖内容 |
 |---|---|---|---|---|
@@ -25,6 +25,7 @@
 | `instance_control_test` | `tests/unit/instance_control_test.cpp` | 无（Win32） | 19 断言 | 单实例控制判定路径（无互斥体/交信号接管/枚举活窗口、交信号事件置位复位与跨句柄存活） |
 | `status_layout_test` | `tests/unit/status_layout_test.cpp` | 无（纯逻辑） | 32 断言 | `statusFontSize`（跟随全局字号无上限钳制）/ `scrollHeightFor`（字号变大滚动区单调变小）/ `estimateTextWidth` / `truncateToWidth`（状态行布局纯函数） |
 | `settings_nav_tier_test` | `tests/unit/settings_nav_tier_test.cpp` | `app/ui/settings_nav_tier.hpp` | 21 断言 | `settingsNavTier` 三档边界（1000/760）/ 标签宽钳制 / 图标开关 / 行数 460 断点 / 脚注位置（设置标签带纯函数） |
+| `ui_state_defaults_test` | `tests/unit/ui_state_defaults_test.cpp` | `app/ui/ui_state.hpp`（header-only） | 9 断言 | `AppState` / `RenderState` 折叠默认值守护（配置卡与性能指标默认折叠；预览 / AI 快捷配置 / 原文译文区默认展开；RenderState 快照默认与 AppState 一致，2026-12-13 mockup P1 ③） |
 | `cli_utils_test` | `tests/unit/cli_utils_test.cpp` | 无（纯逻辑） | 20 断言 | `cli::jsonStr` / `jsonEscape`（JSON 转义，P2-6） |
 | `http_util_test` | `tests/unit/http_util_test.cpp` | 无（纯逻辑） | 115 断言 | `http::base64Decode` / `base64LooksMalformed` / `parseBody` / `findHeaderLineStart` / `contentLength` 三态 / `headerValue` / `queryParam` / `tokenOk` / `parseRequest` / `jsonError` / `httpResponse`（HTTP 纯函数工具集，T2：含 P0-2/P0-3/S1 回归、S2 base64 阈值、C3 JSON 字面量校验） |
 | `compat_layer_test` | `tests/unit/compat_layer_test.cpp` | 无（纯逻辑） | 74 断言 | `compat::stripDataUriPrefix` / `extractOpenAiImageBase64` / `extractOpenAiModel` / `toUmiJson` / `sessionToUmiJson` / `toOpenAiJson` / `toOpenAiErrorJson` / `makeChatCmplId`（Umi-OCR / OpenAI 对外契约：字段名、类型、状态码、ms→秒换算） |
@@ -118,6 +119,8 @@
 5. **`grabScreenRegion`（12 例）**：端到端三种 source——Full（尺寸=屏幕、BMP 有效、error_code=kOk）/ Rect（合法区域尺寸匹配、越界钳制、完全越界与零宽返回 kBadRect）/ Window（标题不存在与空标题返回 kTargetNotFound）/ Monitor（未实现返回 kTargetNotFound，不静默回落主屏）；连续 20 次调用全部成功（无状态累积 / GDI 不泄漏）。
 
 > **实机用例只断言 `ok` + 尺寸，不断言像素内容**：CI runner 的虚拟显卡可能抓到空白桌面，断言像素会产生假失败。纯函数部分（clampRect / regionToBmp）任意机器可跑，实机部分（findWindowRect / grabFullScreen / grabScreenRegion）在无桌面会话环境下打印 SKIP 不计失败，故可安全注册进 ctest。
+>
+> **注（2026-12-15）**：`regionToBmp` 新增第 7 参 `dibStride`（0 = 默认 `dibW*3`，向后兼容）——GetDIBits 产出的 DIB 行按 4 字节对齐，`app/screen_capture.cpp` 按 `rh*paddedRow` 分配 DIB 并传 `paddedRow=(rw*3+3)&~3`，修复 24bit 行对齐溢出闪退。既有 26 例走默认路径，未断言该参数。
 
 ### 2.3g compat_layer_test（外部客户端兼容层契约）
 
@@ -130,6 +133,10 @@
 5. `makeChatCmplId`：前缀 / 唯一性。
 
 第三方客户端（StarPie 等）按文档字段直连，字段名或类型一变即破坏兼容——契约测试把字段钉死防回归。零外部依赖（不链接引擎 / OpenCV / Winsock），任意机器可跑。
+
+### 2.3h ui_state_defaults_test（折叠默认值守护）
+
+守护 `app/ui/ui_state.hpp` 的 `AppState` / `RenderState` 默认值（9 断言，2026-12-13 mockup P1 ③ commit C）：配置卡与性能指标详细默认折叠（首屏留给结果卡，卡头状态条常显）；预览 / AI 快捷配置 / 原文译文区默认展开；`RenderState` 快照字段默认值与 `AppState` 一致。纯结构体默认值断言，header-only 无依赖，任意机器可跑。
 
 ### 2.4 capture_cancel_test（截图取消逻辑）
 
@@ -170,18 +177,20 @@
 
 ### 3.1 构建（需先导出 MSVC/SDK 环境变量，见 [`USAGE_GUIDE.md`](USAGE_GUIDE.md) §8.2）
 
-> **⚠️ 首次克隆必读（运行时 dll）**：`session_json_test` / `enhance_crop_test` 静态链接 `opencv_world455.lib`，启动即需 `opencv_world455.dll` 等运行时库，而 `engines/onnx/runtime/*.dll` 被 `.gitignore` 忽略**不入库**。首次克隆后这些 dll 缺失，configure 会跳过这两个测试的 ctest 注册（只跑 16 个而非 18 个），且构建产物目录不会自动部署 dll。请先从内部渠道获取 `opencv_world455.dll`、`onnxruntime.dll`、`onnxruntime_providers_shared.dll` 三个文件放入 `engines/onnx/runtime/`，再执行 configure——configure 会探测到它们并自动注册这两个测试、自动把 dll 部署到各产物目录。CI 环境无 dll，正是按「跳过这两个测试」的路径跑的。
+> **⚠️ 首次克隆必读（运行时 dll）**：`session_json_test` / `enhance_crop_test` 静态链接 `opencv_world455.lib`，启动即需 `opencv_world455.dll` 等运行时库，而 `engines/onnx/runtime/*.dll` 被 `.gitignore` 忽略**不入库**。首次克隆后这些 dll 缺失，configure 会跳过这两个测试的 ctest 注册（只跑 18 个而非 20 个），且构建产物目录不会自动部署 dll。请先从内部渠道获取 `opencv_world455.dll`、`onnxruntime.dll`、`onnxruntime_providers_shared.dll` 三个文件放入 `engines/onnx/runtime/`，再执行 configure——configure 会探测到它们并自动注册这两个测试、自动把 dll 部署到各产物目录。CI 环境无 dll，正是按「跳过这两个测试」的路径跑的。
 
 ```bash
 cd build
 MSYS2_ARG_CONV_EXCL="*" cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..
-# 一次编译全部 18 个单元测试（聚合目标，CI 用同一目标）
+# 一次编译全部 20 个单元测试（聚合目标，CI 用同一目标）
 ninja tests
 # 截图类与 DLL 宿主测试不在聚合目标内，按需单独构建
 ninja capture_cancel_test ocr_qf_dll_test
 ```
 
-> **`tests` 聚合目标**（`CMakeLists.txt` 的 `add_custom_target(tests DEPENDS ...)`）：一次编译 `OCRQF_TEST_TARGETS` 列出的 18 个测试可执行文件，避免重复罗列 `-t` 参数。与 `ctest` 的分工——**目标只负责编译，ctest 负责运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。`screen_grab_test`（无头抓屏）已纳入聚合目标。
+> **`tests` 聚合目标**（`CMakeLists.txt` 的 `add_custom_target(tests DEPENDS ...)`）：一次编译 `OCRQF_TEST_TARGETS` 列出的 20 个测试可执行文件，避免重复罗列 `-t` 参数。与 `ctest` 的分工——**目标只负责编译，ctest 负责运行**。不含 `capture_*`（依赖真实鼠标输入）与 `ocr_qf_dll_test`（需引擎运行时 + 测试图）。`screen_grab_test`（无头抓屏）已纳入聚合目标。
+>
+> **交互测试链接（2026-12-15 修复）**：`ocr_qf_add_interactive_test` 助手已链 `ocr_qf_screen_grab`——`app/screen_capture.cpp` 调用 `grab::regionToBmp` / `grab::grabFullScreen`（core/screen_grab），此前缺链导致三个交互测试（capture / capture_cancel / capture_phys）全量构建 LNK2019。新交互测试无需另加链接。
 >
 > **无 EUI-NEO SDK 的环境**：configure 时加 `-DOCRQF_BUILD_GUI=OFF` 跳过 GUI 目标与 SDK 查找，测试照常构建运行（CI 就是这么跑的）。
 
@@ -193,7 +202,7 @@ ninja capture_cancel_test ocr_qf_dll_test
 
 ```bash
 cd build
-ctest --output-on-failure          # 本地 dll 齐全：期望 18/18；CI（无 dll）：16/16，耗时 < 1s
+ctest --output-on-failure          # 本地 dll 齐全：期望 20/20；CI（无 dll）：18/18，耗时 < 1s
 ```
 
 **逐个运行**：
@@ -216,6 +225,8 @@ cd build
 ./settings_input_test.exe   # 期望：全部断言通过，退出码 0
 ./instance_control_test.exe # 期望：全部断言通过，退出码 0
 ./status_layout_test.exe    # 期望：全部断言通过，退出码 0
+./settings_nav_tier_test.exe # 期望：全部断言通过，退出码 0
+./ui_state_defaults_test.exe # 期望：全部断言通过，退出码 0
 ./compat_layer_test.exe     # 期望：74/74 通过，退出码 0
 ./screen_grab_test.exe     # 期望：58/58 PASS（无头抓屏，实机用例无桌面会话时 SKIP 不计失败），退出码 0
 ./capture_cancel_test.exe  # 期望：2 场景均 PASS，退出码 0
@@ -232,13 +243,13 @@ cd build
 |---|---|---|
 | 环境 | `ilammy/msvc-dev-cmd@v1`（arch x64） | `windows-latest` 自带 MSVC + Windows SDK |
 | 配置 | `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DOCRQF_BUILD_GUI=OFF` | 跳过 GUI 目标与 EUI-NEO 依赖 |
-| 编译 | `cmake --build build --config Release --target tests` | 18 个测试目标 |
+| 编译 | `cmake --build build --config Release --target tests` | 20 个测试目标 |
 | 运行 | `ctest --output-on-failure -C Release` | 任一失败即 job 失败 |
 | 警告检查 | 干净全量编译后 `grep -aE "warning C[0-9]+"`（排除 `clipper.cpp`） | **自有代码警告数 > 0 即失败** |
 
 **覆盖范围与已知缺口**：
 
-- ✅ 覆盖：16 个纯逻辑 / 低依赖测试目标（CI 无运行时 dll，故 `session_json` / `enhance_crop` 两个 OpenCV 测试不注册；本地 dll 齐全时为 18 个），以及全量 `/W4` 警告门禁。
+- ✅ 覆盖：18 个纯逻辑 / 低依赖测试目标（CI 无运行时 dll，故 `session_json` / `enhance_crop` 两个 OpenCV 测试不注册；本地 dll 齐全时为 20 个），以及全量 `/W4` 警告门禁。
 - ❌ **不覆盖 GUI 目标 `OCR_qf`**：它依赖 EUI-NEO 二进制 SDK（约 28MB，仓库外、无公开下载地址），GitHub runner 上无法获取。故 `app/` 下（`main.cpp` / `ui_*.cpp` / `screen_capture.cpp` / `tray.cpp` / `launcher.cpp`）的编译错误 CI 抓不到，**须靠本地构建发现**；GUI 行为变更须手动冒烟（§3.4）。
 - ❌ 不覆盖 `capture_*`（依赖真实鼠标输入与桌面会话）与 `ocr_qf_dll_test` / `ocr_qf_bench`（需引擎运行时与测试图），须手动运行（见 §3.2 逐个运行清单）。
 - 核心逻辑（约 21k 行中的绝大部分）已被完整覆盖，日常改动的回归风险主要由 CI 承担。
@@ -248,10 +259,10 @@ cd build
 - 改动 `core/types.hpp`（排序/拼接/分段）→ 跑 `reading_order_test`；
 - 改动 `core/text_fix.*` → 跑 `text_fix_test`；
 - 改动 `engines/onnx/det_tile.*` 或分块逻辑 → 跑 `tile_dedup_test`；
-- 改动 `core/refine_select.hpp` 或 `ort_engine.cpp` 的 `refineBlocks` / `enhanceCrop` → 跑 `refine_select_test`；`rec.enhance` 增强路径另做端到端对比（见 §2.3d，用 `make_lowcontrast_img` 生成的低对比度图）；
+- 改动 `core/refine_select.hpp` 或 `ort_refine.cpp` 的 `refineBlocks` / `enhanceCrop` → 跑 `refine_select_test`；`rec.enhance` 增强路径另做端到端对比（见 §2.3d，用 `make_lowcontrast_img` 生成的低对比度图）；
 - 改动 `core/block_dedup.hpp` 或 `ort_engine.cpp` 的 `dedupByText` 接入 → 跑 `block_dedup_test`；
 - 改动 `core/ctc_decode.hpp` 或 `ort_engine.cpp` 的 `ctcDecode` 转发 → 跑 `ctc_decode_test`；
-- 改动 `core/refine_crop.hpp` 或 `ort_engine.cpp` 的 `refineBlocks` 裁剪循环 → 跑 `refine_crop_test`；
+- 改动 `core/refine_crop.hpp` 或 `ort_refine.cpp` 的 `refineBlocks` 裁剪循环 → 跑 `refine_crop_test`；
 - 改动 `engines/onnx/enhance_crop.hpp` → 跑 `enhance_crop_test`；
 - 改动 `config/app_config.*` 或设置页数值输入钳制 → 跑 `validate_config_test`；
 - 改动 `core/screen_grab/*`（无头抓屏）→ 跑 `screen_grab_test`；

@@ -32,7 +32,7 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 - **截图取景更亮**：框选覆盖窗的选区外暗化系数由 100 调整为 150（约 0.59 亮度），保留「选区明亮、选区外变暗」对比的同时不遮挡取景
 - **引擎热缓存**：常驻引擎避免重复初始化，第二次调用耗时降低约 90%
 - **线程安全**：互斥锁 + 每请求本地配置副本，支持并发请求
-- **统一错误码**：CLI 退出码 / DLL 返回值 / HTTP `error_code` 三处一致（0/2/4/5/6/7）
+- **统一错误码**：CLI 退出码 / DLL 返回值 / HTTP `error_code` 三处一致（0/2/4/5/6/7/8）
 - **HTTP 接口标准化（2026-12-09）**：除自有 `/ocr` 外，新增 **Umi-OCR 兼容**（`POST /api/ocr`）与 **OpenAI 兼容**（`POST /v1/chat/completions`）两条路由——StarPie 等第三方工具不改代码即可直连。注意 OCR_qf 是 OCR 引擎而非视觉大模型，OpenAI 端点只返回识别文本。契约见 [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) §1.12 / §1.13
 - **零外部依赖**：HTTP 服务仅依赖 Winsock（`ws2_32`），CLI/DLL 仅依赖 WinHTTP（`winhttp`）
 - **应用重启**：设置页「应用」卡与系统托盘菜单（显示 / 重启 / 退出）均提供重启入口，安全保存配置后重启应用，让会话级设置（推理线程数 / 图优化等级 / 分块块大小）重新加载
@@ -50,7 +50,7 @@ OCR_qf 是一个基于 C++17 的多形态 OCR + 翻译工具，提供 **GUI / CL
 > **没有 EUI-NEO SDK 也能构建**：GUI 目标 `OCR_qf` 是全项目唯一依赖 EUI-NEO 的目标，
 > 但 `find_package` 在 configure 阶段就生效，SDK 缺失会导致整个工程无法配置。
 > 故提供开关 `OCRQF_BUILD_GUI`（默认 `ON`）：传 `-DOCRQF_BUILD_GUI=OFF` 即跳过
-> SDK 查找与 GUI 目标，只构建 CLI / HTTP / DLL / bench 与 18 个单元测试。
+> SDK 查找与 GUI 目标，只构建 CLI / HTTP / DLL / bench 与 20 个单元测试。
 > CI（GitHub Actions）就是这么跑的。开关为 `ON` 却找不到 SDK 时**显式报错**而非静默跳过。
 
 ### 构建步骤
@@ -77,18 +77,27 @@ ninja ocr_qf_http     # HTTP 服务
 ninja ocr_qf_api      # DLL
 ninja ocr_qf_dll_test # DLL 验证宿主
 ninja ocr_qf_bench    # 分段性能基准（start/recognize/stop 三段计时）
-ninja tests           # 一次编译全部 18 个单元测试（CI 用同一目标）
+ninja tests           # 一次编译全部 20 个单元测试（CI 用同一目标）
 ```
+
+### 一键打包
+
+```bash
+cd build
+MSYS2_ARG_CONV_EXCL="*" cmake --install . --prefix "../OCR_qf-vX.Y.Z-win64"   # 产出发布包布局（见 PACKAGING.md §1）
+```
+
+`install()` 装入四产物（GUI / CLI / HTTP / DLL+.lib）、运行时 dll（探测到才装）、assets（字体 / 图标 / models）、docs/ 整目录与顶层文档；`ocr_qf_bench` 不进包。三处缺口仍需手动补（Font Awesome 字体、config.ini 生成、VC++ redist）——详见 [PACKAGING.md](PACKAGING.md) §4.1。
 
 ### 测试
 
 ```bash
 cd build
-ctest --output-on-failure        # 18 个测试（本地 dll 齐全），全部应通过
+ctest --output-on-failure        # 20 个测试（本地 dll 齐全），全部应通过
 # 或逐个运行：./validate_config_test.exe 等，详见 docs/TESTING.md
 ```
 
-CI 覆盖 18 个测试目标 + 全量 `/W4` 警告检查（自有代码警告数 > 0 即失败）；
+CI 覆盖 20 个测试目标 + 全量 `/W4` 警告检查（自有代码警告数 > 0 即失败）；CI 无运行时 dll，ctest 实跑 18 项（session_json / enhance_crop 不注册）；
 **GUI 目标不参与 CI 回归**（runner 上拿不到私有 SDK），`app/` 下的编译错误须靠本地构建发现。
 
 ### 部署目录结构
@@ -310,16 +319,18 @@ OCR_qf/
 │   ├── make_repeat_test_img.cpp  # 连续重复字符测试图（CTC 解码回归验证；2026-12-13 自 app/ 迁入）
 │   └── make_ico.py / palette_check.py / probe_vlm.py  # 辅助脚本
 ├── tests/            # 测试（2026-12-13 起不再混居 app/）
-│   ├── unit/              # 18 个纯逻辑单元测试（ctest 回归；tests 聚合目标一次编译）
+│   ├── unit/              # 20 个纯逻辑单元测试（ctest 回归；tests 聚合目标一次编译）
 │   └── interactive/       # 3 个截图管线交互测试（capture / capture_cancel / capture_phys，需桌面会话，手动跑）
 ├── docs/             # 文档
 │   ├── USAGE_GUIDE.md       # 主使用文档：四形态完整指南
 │   ├── ARCHITECTURE.md      # 架构文档：分层 / 模块 / 数据流 / 关键常量
 │   ├── TESTING.md           # 测试文档：单元测试清单、ctest 运行方式、CI 覆盖范围
+│   ├── API_REFERENCE.md     # 接口契约：HTTP / DLL / CLI
 │   ├── DEVELOPMENT.md       # 开发指南：仓库布局 / 构建 / 测试 / 提交约定 / 已知坑
 │   ├── decisions-engine-path.md  # 决策记录：引擎路径存原始相对值
-│   └── decisions-capture-capability.md  # 决策记录：无头抓屏能力接入
-├── .github/workflows/ci.yml  # CI：18 个测试目标 + /W4 警告门禁（GUI 目标不参与）
+│   ├── decisions-capture-capability.md  # 决策记录：无头抓屏能力接入
+│   └── decisions-memory-creep.md  # 决策记录：GUI 逐流内存爬升定性
+├── .github/workflows/ci.yml  # CI：20 个测试目标 + /W4 警告门禁（GUI 目标不参与）
 ├── config.ini        # 默认配置（逐行注释）
 └── CMakeLists.txt    # 构建配置（含 OCRQF_BUILD_GUI 开关与 tests 聚合目标）
 ```
@@ -375,5 +386,8 @@ OCR_qf/
 | [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) | **API 参考**：HTTP 路由 / DLL 纯 C ABI / CLI 参数的完整契约、错误码、响应 JSON 字段表 |
 | [`docs/TESTING.md`](docs/TESTING.md) | **测试文档**：单元测试清单、`ctest` 构建与运行方式、CI 覆盖范围与已知缺口 |
 | [`docs/decisions-engine-path.md`](docs/decisions-engine-path.md) | 决策记录：引擎路径存「原始相对值」，仅在真正使用时解析 |
+| [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) | **开发指南**：仓库布局 / 构建 / 测试 / 提交约定 / 已知坑 |
+| [`docs/decisions-capture-capability.md`](docs/decisions-capture-capability.md) | 决策记录：无头抓屏能力接入 |
+| [`docs/decisions-memory-creep.md`](docs/decisions-memory-creep.md) | 决策记录：GUI 逐流内存爬升定性（碎片 / arena 饱和型次线性增长） |
 | [`engines/onnx/README.md`](engines/onnx/README.md) | Onnx 引擎说明（设计、依赖、det/rec 管线、分块检测、二次识别、性能、验证） |
 | [`PACKAGING.md`](PACKAGING.md) | **发布打包清单**（面向开发者）：包结构、config 生成规则、必须剔除的文件、构建命令与发布自检 |

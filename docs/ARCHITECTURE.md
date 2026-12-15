@@ -44,7 +44,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | **引擎实现** | `engines/{ai,onnx}` | 各自实现 `IOcrEngine`；onnx 另有 `det_tile.*`（分块几何）、`enhance_crop.hpp`（增强预处理）纯逻辑辅助；`core/pipe_utils.*`（base64/utf8ToWide 共享实现，ai/翻译引擎使用）。历史：`core/pipe_reader.*`（带超时管道读）随 tiny/paddle 子进程路线于 2026-12-09 移除 |
 | **后处理** | `core/types.hpp`、`core/text_fix.cpp` | `OcrResult`（阅读顺序排序 `sortInReadingOrder`、分段渲染 `buildSegmented`）、`looksLikeOneForEll`（l/1 混淆检测） |
 | **纯逻辑单元** | `core/ctc_decode.hpp`、`core/refine_crop.hpp`、`core/refine_select.hpp`、`core/block_dedup.hpp`、`core/json_extract.hpp` | 从 `ort_engine.cpp` 抽出的无 ORT/UI 依赖单元：CTC 解码、refine 放大裁剪几何、二次识别候选选择/合并、文本级去重；`json_extract`（M1）收敛各引擎重复的 JSON 字段提取；各有独立测试目标 |
-| **无头抓屏** | `core/screen_grab/screen_grab.{hpp,cpp}` | **无交互**抓屏模块（2026-12-09 新增，CLI/HTTP/DLL 共用）：从 `app/screen_capture.cpp` 提取 `grabScreen` / `regionToBmp` 为可独立单测的纯函数，提供 `grabScreenRegion`（整屏/窗口/矩形）+ `clampRect` / `findWindowRect` / `grabFullScreen`。零 EUI-NEO 依赖，只依赖 Win32（user32/gdi32）+ 标准库；不依赖 core/session（避免循环依赖），调用方自己把 `Shot::bmp` 喂给 `runOcrAndTranslate`。与 `app/screen_capture.cpp`（**有交互**框选，覆盖层 + 消息循环）分工明确 |
+| **无头抓屏** | `core/screen_grab/screen_grab.{hpp,cpp}` | **无交互**抓屏模块（2026-12-09 新增，CLI/HTTP/DLL 共用）：从 `app/screen_capture.cpp` 提取 `grabScreen` / `regionToBmp` 为可独立单测的纯函数，提供 `grabScreenRegion`（整屏/窗口/矩形）+ `clampRect` / `findWindowRect` / `grabFullScreen`。零 EUI-NEO 依赖，只依赖 Win32（user32/gdi32）+ 标准库；不依赖 core/session（避免循环依赖），调用方自己把 `Shot::bmp` 喂给 `runOcrAndTranslate`。与 `app/screen_capture.cpp`（**有交互**框选，覆盖层 + 消息循环）分工明确。2026-12-15 A1 起 `app/screen_capture.cpp` 也复用 `grab::regionToBmp` / `grabFullScreen`（本地拷贝与 `g_screenW`/`g_screenH` 已删）；`regionToBmp` 增第 7 参 `dibStride`（0 = 默认 `dibW*3`，供传 GetDIBits 的 4 字节对齐行跨度） |
 | **外壳层** | `app/`（GUI）、`cli/`、`http/`、`dll/` | 四种形态各自的入口，复用核心层 |
 
 ### 2.1 配置键（`config/app_config.cpp`）
@@ -62,7 +62,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | 内存 | `rec.arena_limit_mb` | onnx 内存 arena 上限（MB，**默认 2048**，256~16384；`0`=关闭上界恢复旧行为）：>0 时注册带上限的共享 arena 并 `DisableCpuMemArena` 关掉 session 默认 arena（2026-12-10 新增，A/B 实测定理：只注册 env 级 allocator 不关 session arena 拦不住 mem_pattern 的暴涨）；改后需重启引擎 |
 | 外部入口 | `external.*` | CLI/HTTP/DLL 开关 + HTTP 端口/绑定地址/访问令牌（`external.http.token`，非回环 bind 时必填，fail-closed）+ **抓屏开关与超时**（`external.http.interactive_capture` 默认关、`external.http.capture_timeout_sec` 默认 60 秒，合法域 10~300，2026-12-09 新增，为第二步覆盖层接入预留） |
 | 安全 | `security.allow_invalid_cert` | TLS 证书校验放宽开关（默认 `0`=严格校验；`1` 仅企业代理/自签场景，只影响 HTTPS。P0-SEC1 修复：旧代码无条件忽略证书错误） |
-| 诊断 | `diag.enabled` | 诊断日志开关（默认 `0`=关）。开启后写 `OCR_qf_diagnose.log`，单文件超 2MB 自动轮转（P2-5） |
+| 诊断 | `diag.enabled` | 诊断日志开关（默认 `0`=关）。开启后写 `OCR_qf_diagnose.log`，单文件超 2MB 自动轮转（P2-5）。2026-12-15 B5 归一：`diag::dlog`（`diag::log` 别名，`app/diag_log.hpp`）为全项目诊断日志单一入口；`core/diag_switch.hpp` 只留跨层共享开关（`diagEnabledSlot`/`setDiagEnabled`/`isDiagEnabled`）+ 轮转常量；`engines/onnx/ort_refine.cpp` 的 `refineDiagLog` 改转发 `diag::dlog`（删自带 writer） |
 
 > **路径不污染原则**（见 `docs/decisions-engine-path.md`）：`cfg` 保留**原始相对值**；仅在真正需要绝对路径处（引擎可用性检测、`doWork` 启动引擎）用 `resolvedEnginePaths()` 临时解析。`saveConfig` 永远写相对值，config.ini 不被绝对路径污染，目录搬迁后仍可用。
 
@@ -83,7 +83,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 | `app/main.cpp` | 入口：`dslAppConfig`（托盘开关读取、单实例互斥体 + `releaseInstanceMutex()`）、`compose` 骨架、侧边栏、三个 `renderXxxPage()` 分派、托盘重启/退出请求消费 |
 | `app/launcher.cpp` | 统一入口 `OCR_qf.exe`：默认 GUI，`--cli` / `--http` 用 `CreateProcessW` 转发（透传 stdout/退出码） |
 | `app/tray.cpp` | 自写 Win32 系统托盘（`NIF_MESSAGE` 回调模式，中文菜单「显示/重启/退出」，左键恢复），shadow 掉 SDK 内置托盘；`g_restartRequested` / `g_exitRequested` 两个 atomic 标志 + `eui_tray_consume/peek_restart_requested()` / `eui_tray_consume/peek_exit_requested()` C 桥接 |
-| `app/screen_capture.{hpp,cpp}` | 屏幕截图 + 框选覆盖窗（支持取消）；选区外暗化系数 `kDim = 150` |
+| `app/screen_capture.{hpp,cpp}` | 屏幕截图 + 框选覆盖窗（支持取消）；选区外暗化系数 `kDim = 150`。2026-12-15 A1 选区直抓：全屏抓屏仅供覆盖层暗化预览（`grab::grabFullScreen` → `g_screenBmp`，`PreviewBmpGuard` 会话结束即释，idle 基线 −11MB）；覆盖窗销毁后 `grabRegionToBmp` 对屏幕 DC 直接 BitBlt 选区尺寸区域 → GetDIBits 24bit（行跨度 `paddedRow=(rw*3+3)&~3`，修 4 字节对齐溢出闪退）→ `grab::regionToBmp` 恒等裁切编码，不再整屏快照 + 裁切。固有取舍：预览 = 冻结快照（会话开始抓），最终输出 = 实时像素（选区结束瞬间抓） |
 | `app/ui/ui_state.{hpp,cpp}` | `AppState` / `RenderState`、状态锁 `g_stateMtx`、引擎缓存 `g_engine`、配置加载、`engineAvailable` 检测、阈值常量 |
 | `app/ui/ui_flow.{hpp,cpp}` | `runFlow` / `doWork`（OCR 主流程）、`restartApp()`（保存配置/关引擎/释放互斥体/启新进程/退出旧进程）、`exitApp()`（保存配置/关引擎/释放互斥体/退出，2026-12-10 新增）、剪贴板、Toast 弹窗、刷新线程 |
 | `app/ui/ui_theme.{hpp,cpp}` | 语义化主题系统：`UiThemeName`（6 套配色枚举）、`UiTheme`/`UiPalette`/`ThemeColor`/`ToastColors`（应用自有颜色类型，**不依赖 SDK 头**，见 §3.4）、`resolveUiTheme()`、名称↔字符串互转 |
@@ -139,6 +139,7 @@ OCR_qf 的核心思想是 **"一套核心逻辑，多种部署形态"**：
 ```
 图像（文件/剪贴板/截图/无头抓屏）
   → [无头抓屏分支] grab::grabScreenRegion(req) → Shot.bmp（BMP 字节，2026-12-09）
+  → [GUI 截图分支] captureScreenRegion() → 覆盖窗框选 → grabRegionToBmp 选区直抓（A1，2026-12-15）
   → OcrSession::runOcr（门面：加载配置、启动引擎、计时）
   → OnnxEngine::recognize(img)
       ├─ det：整图 或 分块滑窗（det.tile_size>0 且 宽/高>1200px）
@@ -301,7 +302,7 @@ HTTP 服务基于 Winsock 原生 socket，零外部依赖。2026-12-08 三项 P0
 | `status_layout_test` | EXE | `app/ui/status_layout.hpp` | 状态行布局纯函数：`statusFontSize` / `scrollHeightFor` / `estimateTextWidth` / `truncateToWidth`（32 断言） |
 | `compat_layer_test` | EXE | `http/compat_layer.cpp` | Umi-OCR / OpenAI 对外契约：data URI 剥前缀、base64 提取、JSON 字段名/类型/状态码（74 断言） |
 | `settings_nav_tier_test` | EXE | `app/ui/settings_nav_tier.hpp` | 设置标签带三档纯函数：档位边界 / 标签宽钳制 / 图标开关 / 行数断点 / 脚注位置（21 断言） |
-| `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑（2 场景；交互测试，不入 tests 聚合，手动跑） |
+| `capture_cancel_test` | EXE | `app/screen_capture.cpp` | 截图取消逻辑（2 场景；交互测试，不入 tests 聚合，手动跑；3 个交互测试共用 `ocr_qf_add_interactive_test`，2026-12-16 补链 `ocr_qf_screen_grab` 修 LNK2019） |
 | `capture_test` / `capture_phys_test` | EXE | `app/` | 截图管线独立测试（交互，不入 tests 聚合，手动跑） |
 | `make_lowcontrast_img` | EXE | `tools/make_lowcontrast_img.cpp` | 低对比度测试图生成（`rec.enhance` 端到端验证用） |
 | `tests` | 聚合目标 | 18 个单元测试可执行文件（`tests/unit/`） | `add_custom_target(tests DEPENDS ...)`，一次编译全部单测（只管编译，运行交给 `ctest`）。CI 与本地共用 |

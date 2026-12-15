@@ -140,7 +140,10 @@ std::vector<unsigned char> grabRegionToBmp(const RECT& r) {
     bi.bmiHeader.biBitCount = 24;
     bi.bmiHeader.biCompression = BI_RGB;
  
-    std::vector<unsigned char> dib((size_t)rw * rh * 3);
+    // GetDIBits 24bit 每行补齐到 4 字节：paddedRow=(rw*3+3)&~3，实写 rh*paddedRow。
+    // 按未对齐的 rw*rh*3 分配会在 rw*3 非 4 倍数时溢出（闪退根因）。
+    const int paddedRow = (rw * 3 + 3) & ~3;
+    std::vector<unsigned char> dib((size_t)paddedRow * rh);
     int got = GetDIBits(mem, bmp, 0, rh, dib.data(), &bi, 0);
  
     SelectObject(mem, old);
@@ -149,8 +152,8 @@ std::vector<unsigned char> grabRegionToBmp(const RECT& r) {
     ReleaseDC(nullptr, screen);
  
     if (!ok || got == 0) return {};
-    // 恒等裁切：DIB 已是选区本身，整体编码。
-    return grab::regionToBmp(dib.data(), rw, rh, 0, 0, rw, rh);
+    // 恒等裁切：DIB 已是选区本身，整体编码；行跨度传 paddedRow（GetDIBits 对齐后）。
+    return grab::regionToBmp(dib.data(), rw, rh, 0, 0, rw, rh, paddedRow);
 }
  
 // 预览缓冲生命周期守卫（A1）：captureScreenRegion 返回（任一路径）时释放

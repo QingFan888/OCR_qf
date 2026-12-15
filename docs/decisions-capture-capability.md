@@ -1,6 +1,6 @@
 # 决策记录：非 GUI 入口的截图识别能力
 
-> 状态：**已评审通过**（2026-12-09 起草，同日用户确认三项开放问题，见 §9）
+> 状态：**已评审通过**（2026-12-09 起草，同日用户确认三项开放问题，见 §9；决策后的实施变更见 §10）
 > 关联：`docs/ARCHITECTURE.md`、`docs/USAGE_GUIDE.md`、`docs/TESTING.md`
 > 决策来源：用户提问「非 ui 版本，没有截图识别的能力。你认为这个怎么解决？」
 
@@ -175,9 +175,13 @@ bool findWindowRect(const std::string& titleSubstring, int& x, int& y, int& w, i
 
 // 从 24 位 DIB 裸像素裁剪出指定区域并编码为 BMP 文件字节。
 // 与 app/screen_capture.cpp:105 的 regionToBmp 同算法，提取为可测函数。
+// dibStride = 源 DIB 行跨度（字节）；0 = 默认 dibW*3（未对齐 DIB）。
+// GetDIBits 产出的 DIB 行按 4 字节对齐，未对齐宽度须显式传 paddedRow。
+// （2026-12-16 更新：增第 7 参 dibStride，默认 0 向后兼容，见 §10.3）
 std::vector<unsigned char> regionToBmp(const unsigned char* dib,
                                        int dibW, int dibH,
-                                       int x, int y, int w, int h);
+                                       int x, int y, int w, int h,
+                                       int dibStride = 0);
 } // namespace grab
 } // namespace ocr_qf
 ```
@@ -753,3 +757,35 @@ external.http.capture_timeout_sec=60
    原设计写死 `timeoutMs = 60000`。现改为读 `external.http.capture_timeout_sec`，
    钳制域 10~300，默认 60。命令行 `--enable-interactive-capture` 仍保留
    （优先级高于配置），用于「临时开一次而不改配置」的场景。
+
+---
+
+## 10. 决策后的实施变更（2026-12-15 ~ 12-16）
+
+> 本节记录决策评审通过后的实施变更。正文 §1~§9 保持原决策记录不动；两处冲突时以本节为准。
+
+### 10.1 A1 选区直抓（922cf97，2026-12-15）
+
+`app/screen_capture.cpp` 的 `captureScreenRegion()` 不再走「整屏快照 + `regionToBmp` 裁切」：
+
+1. **预览**：`grab::grabFullScreen` 抓全屏，仅供覆盖层暗化预览（`g_screenBmp`）；
+2. **框选**：覆盖窗交互框选不变；
+3. **最终输出**：覆盖窗销毁后 `grabRegionToBmp(g_selRect)` 对屏幕 DC 直接 BitBlt 选区尺寸区域（源矩形 = 选区，部分出屏自动裁剪）→ GetDIBits 24bit → `grab::regionToBmp` 恒等裁切编码。
+
+配套变化：
+
+- 新增 `PreviewBmpGuard`（析构 clear `g_screenBmp` + `shrink_to_fit`）：预览位图会话结束即释，idle 基线 −11MB，不跨流常驻；
+- 删本地 `grabScreen` / `regionToBmp` / `g_screenW` / `g_screenH`——**§4.1「第二步（B）会怎么处理这份重复」提前兑现**（拷贝已删、改调 `grab::regionToBmp`/`grabFullScreen`），但 §5.1 的模块搬迁与 §5.2 的 `CaptureOptions`/`CancelToken` 改造**仍未实施**；
+- 固有取舍：预览 = 冻结快照（会话开始抓），最终输出 = 实时像素（选区结束瞬间抓）；选区期间屏幕变化则两者略有差异。
+
+### 10.2 B5 诊断日志归一（0abb9a5，2026-12-15）
+
+- `app/diag_log.hpp` 新增 `inline dlog()`（`log()` 别名），为全项目诊断日志单一入口；
+- `core/diag_switch.hpp` 只留跨层共享开关（`diagEnabledSlot`/`setDiagEnabled`/`isDiagEnabled`，默认关）+ 轮转常量 `kDiagMaxLogBytes=2MB`；Win32 细节归 `app/diag_log.hpp`；
+- `engines/onnx/ort_refine.cpp` 的 `refineDiagLog` 删自带 writer（fopen_s/轮转/时间戳）改转发 `diag::dlog`。
+
+### 10.3 `regionToBmp` 第 7 参 `dibStride` + GetDIBits 对齐闪退修复（未提交，2026-12-16）
+
+- `grab::regionToBmp` 增第 7 参 `int dibStride = 0`（0 = 默认 `dibW*3`，向后兼容）；实现 `srcStride = (dibStride > 0) ? dibStride : dibW * 3`；
+- `app/screen_capture.cpp` 的 `grabRegionToBmp` 按 `rh*paddedRow` 分配 DIB（`paddedRow=(rw*3+3)&~3`）并传 `paddedRow`——修 `rw*3` 非 4 倍数时 GetDIBits 24bit 每行实写 `rh*paddedRow` 溢出的闪退；
+- `CMakeLists.txt` 的 `ocr_qf_add_interactive_test` 补链 `ocr_qf_screen_grab`（`app/screen_capture.cpp` 调 `grab::regionToBmp`/`grabFullScreen`，修 3 个交互测试 LNK2019）。

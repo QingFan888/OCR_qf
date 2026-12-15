@@ -32,7 +32,7 @@ OCR_qf 是一个基于 C++17 的 **OCR + 翻译** 工具，核心思想是 **"�
 ## 第一步：GUI
 
 双击 `OCR_qf.exe` 启动图形界面（EUI-NEO）。截图 → 选引擎（ai/onnx，仅列出已安装的）→ 识别 → 翻译 → 复制到剪贴板。
-在「设置」页可调整字体大小、引擎路径（含 onnx 模型目录 / onnxruntime.dll 路径）、大图分块检测、低置信度二次识别与推理线程数；末尾「应用」卡提供**重启**按钮（保存配置并重启应用，让会话级设置生效）。系统托盘右键菜单为「显示 / 重启 / 退出」。
+「设置」页为窗内化形态（图标栏侧栏 + 横排标签带），可调整字体大小、引擎路径（含 onnx 模型目录 / onnxruntime.dll 路径）、大图分块检测、低置信度二次识别与推理线程数；「应用」卡提供**重启**与**退出**按钮（保存配置并重启应用，让会话级设置生效）。系统托盘右键菜单为「显示 / 重启 / 退出」。
 
 ## 第二步：CLI（最快上手）
 
@@ -106,9 +106,10 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 [`docs/USAGE
 - `engine=Onnx`：默认引擎
 - `paths.onnx_model_dir=assets/models/PP-OCRv6_tiny`：onnx 模型目录（需含 `det/det.onnx` + `rec/rec.onnx`）
 - `paths.onnx_runtime=`：onnxruntime.dll 路径（空时按 `runtime/` → `engines/onnx/runtime/` → 当前目录自动探测）
-- `det.tile_size=0`：onnx 大图分块检测（`0` 关闭；`512` 推荐，设置页「大图分块检测」开关）
-- `rec.refine=0` / `rec.refine_threshold=0.75` / `rec.enhance=0`：低置信度二次识别与定向增强（见设置页「引擎路径」卡）
-- `rec.intra_threads=0` / `rec.graph_opt=0`：ORT 推理线程数与图优化等级（物理核多的机器建议显式设 4~8 线程，需重启引擎）
+- `det.tile_size=384`：onnx 大图分块检测（`0` 关闭；默认 `384`，设置页「大图分块检测」开关）
+- `rec.refine=1` / `rec.refine_threshold=0.75` / `rec.enhance=1`：低置信度二次识别与定向增强（默认开启；见设置页「引擎路径」卡）
+- `rec.intra_threads=0` / `rec.graph_opt=1`：ORT 推理线程数与图优化等级（`0` = 自动，引擎按 min(逻辑核数, 8) 显式设线程；图优化默认开启；需重启引擎）
+- `rec.arena_limit_mb=2048`：ORT CPU 内存 arena 上限（MB，默认 2048）
 - `external.cli.enabled` / `external.http.enabled` / `external.dll.enabled`：外部入口开关（由 `OCR_qf.exe --cli` / `--http` 在转发前检查；直接调用 `ocr_qf_cli.exe` / `ocr_qf_http.exe` 会绕过，开关不生效）
 - `external.http.port=8080` / `external.http.bind=127.0.0.1` / `external.http.token=`：HTTP 端口（须 1~65535 纯数字）/ 绑定地址（非回环值必须配令牌）/ 访问令牌
 - `translate.*` / `ai.*`：翻译后端与 AI 服务商参数
@@ -120,7 +121,7 @@ DLL 场景需同目录 `vcruntime140.dll` + `msvcp140.dll`。详见 [`docs/USAGE
 ```bash
 cd build
 cmake -G Ninja -DCMAKE_CXX_FLAGS="/MD /EHsc" ..   # 无 EUI-NEO SDK 时加 -DOCRQF_BUILD_GUI=OFF
-ninja tests && ctest --output-on-failure          # 18 个单元测试目标（ctest 18 项）
+ninja tests && ctest --output-on-failure          # 20 个单元测试目标（本地 ctest 20 项；CI 无运行时 dll，ctest 18 项）
 ```
 
 `OCRQF_BUILD_GUI=OFF` 会跳过 GUI 目标（`OCR_qf.exe` 不生成），其余 CLI/HTTP/DLL 与全部单元测试照常构建——CI 用的就是这个组合。

@@ -386,7 +386,9 @@ function(ocr_qf_add_interactive_test _target)
         tests/interactive/${_target}.cpp
         app/screen_capture.cpp
     )
-    target_link_libraries(${_target} PRIVATE ocr_qf_common user32 gdi32)
+    # app/screen_capture.cpp 调用 grab::regionToBmp / grab::grabFullScreen
+    # （core/screen_grab），须链 ocr_qf_screen_grab，否则全量构建 LNK2019。
+    target_link_libraries(${_target} PRIVATE ocr_qf_common ocr_qf_screen_grab user32 gdi32)
 endfunction()
 
 enable_testing()

@@ -95,9 +95,12 @@ bool findWindowRect(const std::string& titleSubstring, int& x, int& y, int& w, i
 // BMP 文件字节（24 位、biHeight 为负 = 自上而下、行按 4 字节对齐）。
 // 与 app/screen_capture.cpp:105 的 regionToBmp 同算法，提取为可测函数。
 // 区域越界时自动钳制到 DIB 范围内；钳制后为空返回空 vector。
+// dibStride = 源 DIB 行跨度（字节）；0 = 默认 dibW*3（未对齐 DIB）。
+// GetDIBits 产出的 DIB 行按 4 字节对齐，未对齐宽度须显式传 paddedRow。
 std::vector<unsigned char> regionToBmp(const unsigned char* dib,
                                        int dibW, int dibH,
-                                       int x, int y, int w, int h);
+                                       int x, int y, int w, int h,
+                                       int dibStride = 0);
 
 // 抓取整个主屏为 24 位 DIB 裸像素（自上而下）。
 // 与 app/screen_capture.cpp:151 的 grabScreen 同实现，但不写全局状态

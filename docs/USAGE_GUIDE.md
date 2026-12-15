@@ -108,7 +108,7 @@ OCR_qf.exe（WINDOWS 子系统，EUI-NEO）
 
 ### 3.3 交互流程
 
-1. **选择输入源**：截图（框选覆盖窗 → 捕获，支持取消；选区外按 `kDim = 150` 暗化，兼顾「突出选区」与「看清取景」）、粘贴图片（`CF_BITMAP`/`CF_DIB`）、粘贴文本（`CF_UNICODETEXT`）。识别页也可用「AI 快捷配置」区预先填好 AI URL/Key/模型名（选服务商自动回填，与设置页 AI 卡互通）。
+1. **选择输入源**：截图（框选覆盖窗 → 捕获，支持取消；选区外按 `kDim = 150` 暗化，兼顾「突出选区」与「看清取景」；最终图像在选区结束瞬间抓取（实时像素），覆盖层预览是会话开始时的冻结快照——选区期间屏幕变化则两者略有差异（2026-12-15 起选区直抓））、粘贴图片（`CF_BITMAP`/`CF_DIB`）、粘贴文本（`CF_UNICODETEXT`）。识别页也可用「AI 快捷配置」区预先填好 AI URL/Key/模型名（选服务商自动回填，与设置页 AI 卡互通）。
 2. **引擎常驻复用**：`doWork` 中比较「引擎类型 + 模型路径 + Python 解释器」，一致则复用常驻引擎（`g_engine`），仅配置变化时重建。第二次起引擎启动 ≈ 0ms。
 3. **识别**：`g_engine->recognize(img)` 返回 `OcrResult`（`blocks` + `fullText()`）。blocks 先经 `sortInReadingOrder()` 按阅读顺序重排（行聚类 → 行内按 x → 行按 y），`fullText()` 再按段落聚合拼接（同行直拼、跨行换行）。onnx 引擎开启「低置信度二次识别」（`rec.refine`）时，置信度低于阈值的块会放大后重识别一次，更可信才替换；开启「低置信块增强预处理」（`rec.enhance`）时，二次识别的 crop 先做灰度化 + CLAHE 增强；开启「低置信块 AI 复核」（`ai.refine_enabled`，2026-12-10 新增，默认关）时，二次识别后仍低于 `ai.refine_threshold` 的块裁成小图（外扩 4px 边距）一次性交给 AI 视觉模型重读（`AIEngine::recognizeRegions`，一次请求带全部图片、按编号逐张输出），结果替换原块文本并标记 `reviewedByAI`（AI 无置信度，复核块 confidence 置 0），状态栏与结果卡横幅提示复核块数（见 §5.1 配置表）。**复核未生效的三种场景均有提示**（2026-12-10 提示补全）：① 开关开但 `ai.api_url` 未配置 → 状态栏「AI 复核已开启但未配置 AI 地址，已跳过」，设置页就地黄字提醒；② 复核请求失败（网络/超时/无 content）→ 状态栏「AI 复核失败: <原因>」（此前该提示被状态行重新赋值覆盖，属修复）；③ 无低置信块 → 静默（无需提示，复核未触发是正常状态）。
 4. **翻译**（`enable_translate` 开启时）：`createTranslator(cfg)` 逐次 start/stop，得到译文。
@@ -843,7 +843,7 @@ OCR_qf/
 │   ├── launcher.cpp        # OCR_qf.exe：默认 GUI，--cli / --http 转发
 │   ├── main.cpp            # EUI-NEO GUI 入口：compose 骨架 + 侧边栏 + 单实例
 │   ├── ui/                 # GUI 页面与构件（ui_state / ui_flow / ui_widgets / 三个页面）
-│   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗（选区外暗化 kDim=150）
+│   ├── screen_capture.cpp/.hpp  # 屏幕截图 + 覆盖窗（选区外暗化 kDim=150；2026-12-15 起选区直抓）
 │   ├── tray.cpp            # 自写 Win32 系统托盘（中文菜单「显示/重启/退出」、左键恢复）
 │   ├── instance_control.cpp/.hpp  # 单实例控制（互斥体/窗口激活/重启交接）
 │   └── diag_log.hpp        # 诊断日志
