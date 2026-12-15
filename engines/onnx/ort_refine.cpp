@@ -1,6 +1,7 @@
 // engines/onnx/ort_refine.cpp
 // onnx 引擎二次识别（rec refine）：对低置信度块放大后重识别，取更可信的
-// 结果替换。含诊断日志 refineDiagLog（受 core/diag_switch.hpp 全局开关控制）。
+// 结果替换。含诊断日志 refineDiagLog（B5 归一：转发 app/diag_log.hpp 的单一
+// writer diag::dlog；开关仍受 core/diag_switch.hpp 全局开关控制）。
 //
 // 2026-12-09 从 ort_engine.cpp 拆出（R 大文件治理）：与主流程、det/rec 管线、
 // 生命周期分离，本文件只负责「二次识别」这一可选增强路径。
@@ -15,12 +16,10 @@
 #include "../../core/refine_select.hpp"
 #include "../../core/refine_crop.hpp"
 #include "../../core/ctc_decode.hpp"
-#include "../../core/diag_switch.hpp"   // 诊断日志开关（P2-5）
+#include "../../app/diag_log.hpp"      // 诊断日志单 writer（B5：refineDiagLog 转发 diag::dlog）
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <ctime>
 #include <string>
 #include <vector>
 #include <utility>
@@ -35,44 +34,12 @@ namespace ocr_qf {
 // 前置约定：polys 与 result.blocks 一一对应（crop 全部成功的场景，
 // 即 crops.size()==polys.size()），refineBlocks 按块下标取对应 poly。
 
-// 诊断日志（追加到 exe 同目录 OCR_qf_diagnose.log，与 app/diag_log.hpp 同格式）。
-// P2-5：受 core/diag_switch.hpp 全局开关控制（默认关闭），单文件超过 2MB
-// 自动轮转为 .log.1，避免无限增长。
-static void refineDiagLog(const std::string& msg) {
-    if (!ocr_qf::isDiagEnabled()) return;
-    char path[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, path, MAX_PATH);
-    std::string s(path);
-    auto pos = s.find_last_of("\\/");
-    if (pos != std::string::npos) s = s.substr(0, pos + 1);
-    s += "OCR_qf_diagnose.log";
-    // 轮转检查（与 app/diag_log.hpp 同逻辑）
-    {
-        WIN32_FILE_ATTRIBUTE_DATA fd{};
-        if (GetFileAttributesExA(s.c_str(), GetFileExInfoStandard, &fd)) {
-            const long long size = (static_cast<long long>(fd.nFileSizeHigh) << 32)
-                                 | static_cast<long long>(fd.nFileSizeLow);
-            if (size >= ocr_qf::kDiagMaxLogBytes) {
-                const std::string bak = s + ".1";
-                DeleteFileA(bak.c_str());
-                MoveFileExA(s.c_str(), bak.c_str(), MOVEFILE_REPLACE_EXISTING);
-            }
-        }
-    }
-    // P2-1：fopen 在 MSVC 下触发 C4996 弃用警告，改用 fopen_s
-    FILE* f = nullptr;
-    if (fopen_s(&f, s.c_str(), "ab") != 0 || !f) return;
-    char ts[32] = {};
-    std::time_t now = std::time(nullptr);
-    std::tm tmv = {};
-    localtime_s(&tmv, &now);
-    std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tmv);
-    fprintf(f, "[%s] [pid=%lu tid=%lu] %s\n", ts,
-            (unsigned long)GetCurrentProcessId(),
-            (unsigned long)GetCurrentThreadId(), msg.c_str());
-    fflush(f);
-    fclose(f);
-}
+// 诊断日志：转发 app/diag_log.hpp 的单一 writer（diag::dlog → diag::log）。
+// B5 归一（2026-12-15）：原自带的 fopen/轮转检查代码删除；开关（diag.enabled）、
+// 2MB 轮转（.log.1）与路径（exe 同目录 OCR_qf_diagnose.log）全由
+// app/diag_log.hpp + core/diag_switch.hpp 负责。函数名保持不变，
+// 本文件两处调用点（refineBlocks）无需改动。
+static void refineDiagLog(const std::string& msg) { diag::dlog(msg); }
 
 // ── 增强预处理（低置信块定向增强，步骤 F）──
 // 实现已移至 engines/onnx/enhance_crop.hpp（纯 cv 变换，可独立单测）。

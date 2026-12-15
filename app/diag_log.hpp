@@ -7,6 +7,8 @@
 //  · 上限：单文件超过 2MB 自动轮转——旧文件改名为 .log.1（覆盖旧的），
 //    新日志从空文件开始，避免无限增长。
 //  · 旧版「始终开启」的行为由配置 diag.enabled=1 显式恢复。
+//  · B5（2026-12-15）归一：新增 dlog()（log() 别名）；engines/onnx/ort_refine.cpp
+//    的 refineDiagLog 转发至此，全项目诊断日志收敛为这一份单 writer。
 #pragma once
 
 #include <windows.h>
@@ -78,5 +80,11 @@ inline void logFormat(const char* fmt, ...) {
     va_end(args);
     log(std::string(buf));
 }
+
+// dlog：log() 的别名（B5 归一，2026-12-15）。
+// 引擎层调用点（engines/onnx/ort_refine.cpp 的 refineDiagLog）经此转发，
+// 收敛到上面的单一 writer log()；纯新增、不改已有签名
+// （app/screen_capture.cpp 匿名命名空间里的局部 dlog 助手不受影响）。
+inline void dlog(const std::string& m) { log(m); }
 
 } // namespace diag
