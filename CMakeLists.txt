@@ -520,3 +520,50 @@ foreach(_rt_target OCR_qf ocr_qf_cli ocr_qf_http ocr_qf_api ocr_qf_bench
         endforeach()
     endif()
 endforeach()
+
+# ════════════════ install() 规则（B4，2026-12-15）════════════════════════
+# `cmake --install build --prefix <dir>` 产出 PACKAGING.md §1 描述的包布局。
+# 三处 install() 填不了的缺口（打包时手动补，见 PACKAGING.md §4.1）：
+#   - Font Awesome 7 Free-Solid-900.otf：由 EUI-NEO SDK 的 eui_neo_copy_assets
+#     拷进 build/，仓库 assets/ 里没有 → install() 装不了，打包时从 build/ 取。
+#   - config.ini：打包时由 config.example.ini 生成（§2），install() 只装 example。
+#   - msvcp140.dll / vcruntime140.dll：VC++ 运行时 redist，不在 build/ → 手动补。
+# ocr_qf_bench 不进包（PACKAGING.md §1 未列），故不 install。
+
+# ── 可执行文件与 DLL（cli / http / api）──
+# ocr_qf_api 是 SHARED：.dll 落 RUNTIME/LIBRARY、导入 .lib 落 ARCHIVE，三者都指到
+# 包根，CMake 把产物放哪个桶都能装对。
+install(TARGETS ocr_qf_cli ocr_qf_http ocr_qf_api
+        RUNTIME       DESTINATION .
+        LIBRARY       DESTINATION .
+        ARCHIVE       DESTINATION .)
+
+# ── GUI 主程序（仅 GUI 构建时存在）──
+if(OCRQF_GUI_ENABLED)
+    install(TARGETS OCR_qf RUNTIME DESTINATION .)
+endif()
+
+# ── 运行时 DLL（opencv / onnxruntime）──
+# OCRQF_RUNTIME_DLLS 为空（CI 无 dll）时跳过，避免 install(FILES) 空列表报错。
+if(OCRQF_RUNTIME_DLLS)
+    install(FILES ${OCRQF_RUNTIME_DLLS} DESTINATION .)
+endif()
+
+# ── assets：字体 / 图标 / 模型 ──
+# 与 GUI 目标的 POST_BUILD 同布局：字体、图标拍平到 assets/，models 整目录保留。
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/msyh.ttc" DESTINATION assets)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/icon.png"
+              "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/icon.ico" DESTINATION assets)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/models/" DESTINATION assets/models)
+
+# ── 顶层文档与配置样例 ──
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/README.md"
+              "${CMAKE_CURRENT_SOURCE_DIR}/QuickStart.md"
+              "${CMAKE_CURRENT_SOURCE_DIR}/CHANGELOG.md"
+              "${CMAKE_CURRENT_SOURCE_DIR}/PACKAGING.md"
+              "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+              "${CMAKE_CURRENT_SOURCE_DIR}/config.example.ini"
+        DESTINATION .)
+
+# ── docs/ 整目录 ──
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/docs/" DESTINATION docs)

@@ -169,6 +169,23 @@ MSYS2_ARG_CONV_EXCL="*" cmake --build . --target OCR_qf ocr_qf_cli ocr_qf_http o
 > 注意：`OCR_qf.exe` 的 POST_BUILD 会自动把 `assets/fonts/msyh.ttc` 与 `assets/models/`（默认 ONNX 模型）拷到 `build/assets/`。
 > `assets/` 下其余文件（Font Awesome、icon.png 等）由 SDK 的 `eui_neo_copy_assets` 自动拷贝。
 
+### 4.1 一键 install（B4，2026-12-15）
+
+CMakeLists 末尾已加 `install()` 规则，`cmake --install` 可直接产出 §1 的包布局：
+
+```bash
+MSYS2_ARG_CONV_EXCL="*" cmake --install . --prefix "../OCR_qf-v1.0.6-win64"
+```
+
+装进去的：四个产物（OCR_qf.exe / ocr_qf_cli.exe / ocr_qf_http.exe / ocr_qf_api.dll+.lib）、运行时 dll（opencv / onnxruntime，探测到才装）、assets（msyh.ttc / icon.png / icon.ico / models/）、顶层文档（README / QuickStart / CHANGELOG / PACKAGING / LICENSE / config.example.ini）、docs/ 整目录。
+
+**install() 填不了的三处缺口**（仍需手动补，见 §1/§2）：
+- **Font Awesome 7 Free-Solid-900.otf**：由 SDK `eui_neo_copy_assets` 拷进 `build/`，仓库 `assets/` 里没有 → 打包时从 `build/assets/` 取。
+- **config.ini**：打包时由 `config.example.ini` 生成（§2），install() 只装 example。
+- **msvcp140.dll / vcruntime140.dll**：VC++ 运行时 redist，不在 `build/` → 手动补。
+
+> `ocr_qf_bench` 不进包（§1 未列），故 install() 不装它。
+
 ---
 
 ## 5. 发布产物
