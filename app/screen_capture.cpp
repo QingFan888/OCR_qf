@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <string>
 #include "diag_log.hpp"
+#include "core/screen_grab/screen_grab.hpp"   // A1: grab::grabFullScreen / grab::regionToBmp
 
 namespace ocr_qf {
 
@@ -40,9 +41,12 @@ std::string hwndStr(HWND h) {
 }
 
 // ── 一次截图会话的共享状态 ──
-std::vector<unsigned char> g_screenBmp;  // 24 位 DIB 裸像素（自上而下），供裁剪与暗化
-int g_screenW = 0;
-int g_screenH = 0;
+// A1 (2026-12-15): g_screenBmp 现在只服务覆盖层暗化预览（drawOverlay 读它）；
+// 最终输出改选区直抓（grabRegionToBmp），不再从本缓冲裁剪。会话结束即释放
+// （PreviewBmpGuard），不跨流常驻——idle 基线 −11MB。旧 g_screenW/g_screenH
+// 随本地 regionToBmp/grabScreen 一并删除——drawOverlay 用 g_ovW/g_ovH
+// （覆盖层尺寸 == 屏幕尺寸）做行跨度，不依赖这两个全局。
+std::vector<unsigned char> g_screenBmp;  // 24 位 DIB 裸像素（自上而下），供覆盖层暗化预览
 
 RECT g_selRect = {};
 bool g_selValid = false;
@@ -90,7 +94,7 @@ int g_ovH = 0;
 constexpr int kDim = 150;
 
 // ── 十字准星（解决「暗遮罩盖住系统光标」问题）──
-// 背景：grabScreen 用 BitBlt 抓屏，系统光标不会被抓进截图；覆盖窗铺满全屏暗化后，
+// 背景：抓屏用 BitBlt（grab::grabFullScreen），系统光标不会被抓进截图；覆盖窗铺满全屏暗化后，
 // 十字光标落在暗区上对比度低、显得发暗，影响用户判断。
 // 方案：在覆盖层上自绘高对比十字准星（白底 + 黑描边 + 中心圆环），实时跟随鼠标；
 // 并在准星中心留 4px 透明间隙，让系统十字光标完整露出。准星始终清晰，不依赖系统光标。
@@ -101,90 +105,63 @@ constexpr int kCrossThick  = 3;    // 准星线宽
 constexpr int kCrossGap    = 4;    // 中心透明间隙半宽（让系统光标露出）
 constexpr int kCrossRingR  = 7;    // 中心圆环半径
 
-// 把屏幕区域（24 位 DIB 像素）编码成 BMP 文件字节。
-std::vector<unsigned char> regionToBmp(int x, int y, int w, int h) {
-    std::vector<unsigned char> bmp;
-    if (w <= 0 || h <= 0) return bmp;
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x + w > g_screenW) w = g_screenW - x;
-    if (y + h > g_screenH) h = g_screenH - y;
-    if (w <= 0 || h <= 0) return bmp;
-
-    const int rowBytes = w * 3;
-    const int paddedRow = (rowBytes + 3) & ~3;
-    std::vector<unsigned char> rows((size_t)paddedRow * h);
-    for (int row = 0; row < h; ++row) {
-        const unsigned char* src = g_screenBmp.data() + (size_t)(y + row) * g_screenW * 3 + (size_t)x * 3;
-        std::memcpy(rows.data() + (size_t)row * paddedRow, src, rowBytes);
-    }
-
-    const unsigned int fileSize = 14 + 40 + paddedRow * h;
-    bmp.reserve(fileSize);
-    bmp.push_back('B'); bmp.push_back('M');
-    bmp.push_back(fileSize & 0xFF); bmp.push_back((fileSize >> 8) & 0xFF);
-    bmp.push_back((fileSize >> 16) & 0xFF); bmp.push_back((fileSize >> 24) & 0xFF);
-    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
-    // dataOffset = 14(文件头) + 40(DIB头) = 54，指向像素数据起点。
-    bmp.push_back(54); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);
-
-    // BITMAPINFOHEADER（40 字节）：biSize=40 必须在首字段，否则解码器偏移错位。
-    bmp.push_back(40); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);   // biSize
-    bmp.push_back(w & 0xFF); bmp.push_back((w >> 8) & 0xFF); bmp.push_back((w >> 16) & 0xFF); bmp.push_back((w >> 24) & 0xFF);  // biWidth
-    // biHeight 写负数：像素数据自上而下（grabScreen 用 biHeight=-h），正数会被解码成上下翻转。
-    const int negH = -h;
-    bmp.push_back(negH & 0xFF); bmp.push_back((negH >> 8) & 0xFF); bmp.push_back((negH >> 16) & 0xFF); bmp.push_back((negH >> 24) & 0xFF);  // biHeight
-    bmp.push_back(1); bmp.push_back(0);                                          // biPlanes
-    bmp.push_back(24); bmp.push_back(0);                                          // biBitCount
-    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);      // biCompression (BI_RGB)
-    bmp.push_back((paddedRow * h) & 0xFF); bmp.push_back(((paddedRow * h) >> 8) & 0xFF);
-    bmp.push_back(((paddedRow * h) >> 16) & 0xFF); bmp.push_back(((paddedRow * h) >> 24) & 0xFF);  // biSizeImage
-    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);      // biXPelsPerMeter
-    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);      // biYPelsPerMeter
-    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);      // biClrUsed
-    bmp.push_back(0); bmp.push_back(0); bmp.push_back(0); bmp.push_back(0);      // biClrImportant
-    bmp.insert(bmp.end(), rows.begin(), rows.end());
-    return bmp;
-}
-
-// 抓取整个屏幕为 24 位 DIB 裸像素（自上而下）。
-bool grabScreen(int& w, int& h) {
+// 选区直抓并编码成 BMP（A1，2026-12-15）。
+// 替代旧「全屏抓 + regionToBmp 裁切」路径：对屏幕 DC 直接 BitBlt 选区尺寸
+// 的区域（源矩形 = 选区），再经 grab::regionToBmp 恒等裁切编码。省掉一次
+// 全屏缓冲拷贝与一次裁切拷贝。
+//
+// 调用时机：覆盖窗销毁之后（此时屏幕 DC = 桌面，无反馈回路）。
+// 行为注记：预览是冻结快照（会话开始抓的 g_screenBmp），最终输出是实时像素
+// （选区结束瞬间抓）——选区直抓的固有取舍；选区期间屏幕若有变化（时钟/动画），
+// 输出与预览略有差异。
+std::vector<unsigned char> grabRegionToBmp(const RECT& r) {
+    const int rw = r.right - r.left;
+    const int rh = r.bottom - r.top;
+    if (rw <= 0 || rh <= 0) return {};
+ 
     HDC screen = GetDC(nullptr);
-    if (!screen) return false;
-
-    w = GetSystemMetrics(SM_CXSCREEN);
-    h = GetSystemMetrics(SM_CYSCREEN);
-    g_screenW = w;   // 记录真实屏幕尺寸，供 regionToBmp 裁剪时做边界钳制。
-    g_screenH = h;
-
-    HBITMAP bmp = CreateCompatibleBitmap(screen, w, h);
-    if (!bmp) { ReleaseDC(nullptr, screen); return false; }
+    if (!screen) return {};
+ 
+    HBITMAP bmp = CreateCompatibleBitmap(screen, rw, rh);
+    if (!bmp) { ReleaseDC(nullptr, screen); return {}; }
     HDC mem = CreateCompatibleDC(screen);
-    if (!mem) { DeleteObject(bmp); ReleaseDC(nullptr, screen); return false; }
+    if (!mem) { DeleteObject(bmp); ReleaseDC(nullptr, screen); return {}; }
     HBITMAP old = (HBITMAP)SelectObject(mem, bmp);
-
-    BOOL ok = BitBlt(mem, 0, 0, w, h, screen, 0, 0, SRCCOPY);
-
+ 
+    // 源矩形 = 选区（屏幕坐标）；目标 = 内存 DC 的 (0,0)。
+    // 源矩形部分出屏时 BitBlt 自动裁剪，无需显式钳制。
+    BOOL ok = BitBlt(mem, 0, 0, rw, rh, screen, r.left, r.top, SRCCOPY);
+ 
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;   // 负高度 = 自上而下
+    bi.bmiHeader.biWidth = rw;
+    bi.bmiHeader.biHeight = -rh;   // 负高度 = 自上而下（与 grab::regionToBmp 的 biHeight 约定一致）
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 24;
     bi.bmiHeader.biCompression = BI_RGB;
-
-    std::vector<unsigned char> buf((size_t)w * h * 3);
-    int got = GetDIBits(mem, bmp, 0, h, buf.data(), &bi, 0);
-
+ 
+    std::vector<unsigned char> dib((size_t)rw * rh * 3);
+    int got = GetDIBits(mem, bmp, 0, rh, dib.data(), &bi, 0);
+ 
     SelectObject(mem, old);
     DeleteDC(mem);
     DeleteObject(bmp);
     ReleaseDC(nullptr, screen);
-
-    if (!ok || got == 0) return false;
-    g_screenBmp = std::move(buf);
-    return true;
+ 
+    if (!ok || got == 0) return {};
+    // 恒等裁切：DIB 已是选区本身，整体编码。
+    return grab::regionToBmp(dib.data(), rw, rh, 0, 0, rw, rh);
 }
+ 
+// 预览缓冲生命周期守卫（A1）：captureScreenRegion 返回（任一路径）时释放
+// g_screenBmp，使 ~11MB 全屏缓冲不跨流常驻。声明于抓屏成功之后；析构在
+// 返回值构造之后运行，grabRegionToBmp 的结果不受影响（它不读 g_screenBmp）。
+struct PreviewBmpGuard {
+    ~PreviewBmpGuard() {
+        g_screenBmp.clear();
+        g_screenBmp.shrink_to_fit();
+    }
+};
 
 // 单击：取该点下最顶层窗口/元素的边界矩形；桌面则取点周围小块。
 bool pickWindowRect(POINT pt, RECT& out) {
@@ -494,9 +471,12 @@ std::vector<unsigned char> captureScreenRegion() {
          + " screen=" + std::to_string(w) + "x" + std::to_string(h));
 
     // 1) 先抓桌面（覆盖窗口尚未创建，不会拍到自身）。
+    // A1：grab::grabFullScreen（core/screen_grab）替代本地 grabScreen——同一
+    // BitBlt 全屏实现，但无全局状态；预览缓冲由 PreviewBmpGuard 会话结束释放。
     int gw = 0, gh = 0;
-    if (!grabScreen(gw, gh)) { dlog("grabScreen FAILED"); return {}; }
-    dlog("grabScreen ok, got " + std::to_string(gw * gh * 3) + " bytes");
+    if (!grab::grabFullScreen(g_screenBmp, gw, gh)) { dlog("grabFullScreen FAILED"); return {}; }
+    dlog("grabFullScreen ok, got " + std::to_string(gw * gh * 3) + " bytes");
+    [[maybe_unused]] PreviewBmpGuard previewGuard;   // 会话结束（任一返回路径）释放预览缓冲。
 
     // 2) 准备覆盖位图（32 位 ARGB）。
     g_ovW = w; g_ovH = h;
@@ -631,8 +611,8 @@ std::vector<unsigned char> captureScreenRegion() {
          + " selRect=(" + std::to_string(g_selRect.left) + "," + std::to_string(g_selRect.top)
          + "," + std::to_string(g_selRect.right) + "," + std::to_string(g_selRect.bottom) + ")");
     if (!g_selValid) return {};
-    return regionToBmp(g_selRect.left, g_selRect.top,
-                       g_selRect.right - g_selRect.left, g_selRect.bottom - g_selRect.top);
+    // A1：选区直抓（覆盖窗已销毁，屏幕 DC = 桌面）。
+    return grabRegionToBmp(g_selRect);
 }
 
 } // namespace ocr_qf
